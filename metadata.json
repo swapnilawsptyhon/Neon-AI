@@ -1,0 +1,6 @@
+{
+  "name": "Neon AI",
+  "description": "Neon AI studio powered by Gemini 4 Hydrogen with automatic fallback, live streaming, and multimodal intelligence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

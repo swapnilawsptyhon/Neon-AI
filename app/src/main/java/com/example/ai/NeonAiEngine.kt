@@ -1,0 +1,351 @@
+package com.example.ai
+
+import android.graphics.Bitmap
+import android.util.Log
+import com.example.model.EngineUsed
+import com.example.model.NeonPersona
+import com.example.model.RoutingMode
+import com.example.model.StructuredBlueprint
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+
+private const val TAG = "NeonAiEngine"
+private const val PRIMARY_MODEL_NAME = "gemini-4-hydrogen"
+private const val FALLBACK_MODEL_NAME = "gemini-3.5-flash-lite"
+private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded"
+)
+
+data class EngineExecutionResult<T>(
+    val value: T,
+    val engineUsed: EngineUsed,
+    val fallbackTriggered: Boolean,
+    val fallbackReason: String?,
+    val latencyMs: Long
+)
+
+class NeonAiEngine {
+
+    private val chatModelsByPersona = mutableMapOf<NeonPersona, Pair<GenerativeModel, GenerativeModel>>()
+
+    private val blueprintSchema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "title" to Schema.string(description = "Punchy futuristic title for the blueprint"),
+                "category" to Schema.string(description = "Short domain tag such as Architecture, AI System, Launch Plan, or Code Design"),
+                "complexity" to Schema.enumeration(
+                    values = listOf("Rapid", "Balanced", "Deep Stack"),
+                    description = "Estimated implementation complexity"
+                ),
+                "summary" to Schema.string(description = "Concise 2-3 sentence executive summary"),
+                "highlights" to Schema.array(
+                    items = Schema.string(),
+                    description = "3 to 5 key breakthroughs, components, or insights"
+                ),
+                "actionSteps" to Schema.array(
+                    items = Schema.string(),
+                    description = "3 to 5 concrete sequential execution steps"
+                )
+            )
+        )
+    }
+
+    private val primaryBlueprintModel by lazy {
+        createBlueprintModel(
+            modelName = PRIMARY_MODEL_NAME,
+            level = ThinkingLevel.LOW
+        )
+    }
+
+    private val fallbackBlueprintModel by lazy {
+        createBlueprintModel(
+            modelName = FALLBACK_MODEL_NAME,
+            level = ThinkingLevel.MINIMAL
+        )
+    }
+
+    private fun createChatModel(
+        modelName: String,
+        level: ThinkingLevel,
+        systemPrompt: String
+    ): GenerativeModel = Firebase.ai.generativeModel(
+        modelName = modelName,
+        generationConfig = generationConfig {
+            thinkingConfig = thinkingConfig {
+                thinkingLevel = level
+            }
+        },
+        systemInstruction = content {
+            text(systemPrompt)
+        }
+    )
+
+    private fun createBlueprintModel(
+        modelName: String,
+        level: ThinkingLevel
+    ): GenerativeModel = Firebase.ai.generativeModel(
+        modelName = modelName,
+        generationConfig = generationConfig {
+            responseMimeType = "application/json"
+            responseSchema = blueprintSchema
+            maxOutputTokens = 4096
+            thinkingConfig = thinkingConfig {
+                thinkingLevel = level
+            }
+        },
+        systemInstruction = content {
+            text(
+                "You are Neon AI Blueprint Synthesizer. Return crisp, practical, high-signal structured blueprints."
+            )
+        }
+    )
+
+    private fun getOrCreatePersonaModels(persona: NeonPersona): Pair<GenerativeModel, GenerativeModel> {
+        return chatModelsByPersona.getOrPut(persona) {
+            val primary = createChatModel(
+                modelName = PRIMARY_MODEL_NAME,
+                level = ThinkingLevel.LOW,
+                systemPrompt = persona.systemInstruction
+            )
+            val fallback = createChatModel(
+                modelName = FALLBACK_MODEL_NAME,
+                level = ThinkingLevel.MINIMAL,
+                systemPrompt = persona.systemInstruction
+            )
+            primary to fallback
+        }
+    }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) {
+            return true
+        }
+        if (e is ServerException) {
+            val message = e.message.orEmpty().lowercase()
+            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        }
+        return false
+    }
+
+    private fun describeFailoverReason(e: Exception): String = when (e) {
+        is TimeoutCancellationException -> "Primary timeout after ${PRIMARY_TIMEOUT_MS / 1000}s"
+        is RequestTimeoutException -> "Primary request timeout"
+        is QuotaExceededException -> "Primary rate limit (429)"
+        else -> {
+            val msg = e.message.orEmpty()
+            when {
+                "429" in msg || "quota" in msg.lowercase() -> "Primary rate limit (429)"
+                "503" in msg || "overload" in msg.lowercase() || "high demand" in msg.lowercase() ->
+                    "Primary service overloaded (503)"
+                "504" in msg || "deadline" in msg.lowercase() -> "Primary gateway timeout (504)"
+                else -> "Primary transient availability error"
+            }
+        }
+    }
+
+    private suspend fun <T> runWithNeonFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        routingMode: RoutingMode,
+        onAttemptEngine: (EngineUsed, Boolean, String?) -> Unit = { _, _, _ -> },
+        block: suspend (GenerativeModel, EngineUsed) -> T
+    ): EngineExecutionResult<T> {
+        val startMs = System.currentTimeMillis()
+        if (routingMode == RoutingMode.TURBO_BACKUP) {
+            onAttemptEngine(EngineUsed.NEON_BACKUP_LITE, false, null)
+            val value = withTimeout(FALLBACK_TIMEOUT_MS) {
+                block(fallback, EngineUsed.NEON_BACKUP_LITE)
+            }
+            return EngineExecutionResult(
+                value = value,
+                engineUsed = EngineUsed.NEON_BACKUP_LITE,
+                fallbackTriggered = false,
+                fallbackReason = null,
+                latencyMs = System.currentTimeMillis() - startMs
+            )
+        }
+
+        var failoverReason: String? = null
+        try {
+            onAttemptEngine(EngineUsed.GEMINI_4_HYDROGEN, false, null)
+            val value = withTimeout(PRIMARY_TIMEOUT_MS) {
+                block(primary, EngineUsed.GEMINI_4_HYDROGEN)
+            }
+            return EngineExecutionResult(
+                value = value,
+                engineUsed = EngineUsed.GEMINI_4_HYDROGEN,
+                fallbackTriggered = false,
+                fallbackReason = null,
+                latencyMs = System.currentTimeMillis() - startMs
+            )
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            failoverReason = describeFailoverReason(e)
+            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; switching to Neon Backup", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            failoverReason = describeFailoverReason(e)
+            Log.w(TAG, "Primary model hit transient failure ($failoverReason); switching to Neon Backup", e)
+        }
+
+        onAttemptEngine(EngineUsed.NEON_BACKUP_LITE, true, failoverReason)
+        val fallbackValue = withTimeout(FALLBACK_TIMEOUT_MS) {
+            block(fallback, EngineUsed.NEON_BACKUP_LITE)
+        }
+        return EngineExecutionResult(
+            value = fallbackValue,
+            engineUsed = EngineUsed.NEON_BACKUP_LITE,
+            fallbackTriggered = true,
+            fallbackReason = failoverReason,
+            latencyMs = System.currentTimeMillis() - startMs
+        )
+    }
+
+    suspend fun streamChatTurn(
+        history: List<Content>,
+        userText: String,
+        attachedImage: Bitmap?,
+        persona: NeonPersona,
+        routingMode: RoutingMode,
+        onStatusChange: (EngineUsed, Boolean, String?) -> Unit,
+        onChunkText: (String, EngineUsed, Boolean, String?) -> Unit
+    ): EngineExecutionResult<String> {
+        val (primary, fallback) = getOrCreatePersonaModels(persona)
+        val promptContent = content("user") {
+            if (attachedImage != null) {
+                image(attachedImage)
+            }
+            text(userText.ifBlank { "Analyze this image in detail." })
+        }
+
+        return runWithNeonFallback(
+            primary = primary,
+            fallback = fallback,
+            routingMode = routingMode,
+            onAttemptEngine = { engine, isFallback, reason ->
+                onStatusChange(engine, isFallback, reason)
+            }
+        ) { model, engine ->
+            val chat = model.startChat(history = history)
+            val accumulated = StringBuilder()
+            val isFallbackAttempt = routingMode == RoutingMode.AUTO_FAILOVER &&
+                engine == EngineUsed.NEON_BACKUP_LITE
+            val activeReason = if (isFallbackAttempt) "Switched automatically to Neon Backup" else null
+
+            chat.sendMessageStream(promptContent).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    accumulated.append(delta)
+                    onChunkText(accumulated.toString(), engine, isFallbackAttempt, activeReason)
+                }
+            }
+            accumulated.toString()
+        }
+    }
+
+    suspend fun generateStructuredBlueprint(
+        topic: String,
+        routingMode: RoutingMode
+    ): EngineExecutionResult<StructuredBlueprint> {
+        val prompt = """
+            Create an actionable, futuristic Neon Blueprint for the following request:
+            "$topic"
+        """.trimIndent()
+
+        val result = runWithNeonFallback(
+            primary = primaryBlueprintModel,
+            fallback = fallbackBlueprintModel,
+            routingMode = routingMode
+        ) { model, _ ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    buffer.append(delta)
+                }
+            }
+            buffer.toString()
+        }
+
+        val rawJson = result.value
+        if (rawJson.isBlank()) {
+            throw IllegalStateException("Model returned an empty blueprint response.")
+        }
+
+        val json = JSONObject(rawJson)
+        val highlightsArray = json.optJSONArray("highlights")
+        val highlights = buildList {
+            if (highlightsArray != null) {
+                for (i in 0 until highlightsArray.length()) {
+                    add(highlightsArray.getString(i))
+                }
+            }
+        }
+        val stepsArray = json.optJSONArray("actionSteps")
+        val actionSteps = buildList {
+            if (stepsArray != null) {
+                for (i in 0 until stepsArray.length()) {
+                    add(stepsArray.getString(i))
+                }
+            }
+        }
+
+        val blueprint = StructuredBlueprint(
+            title = json.optString("title", "Neon Blueprint"),
+            category = json.optString("category", "Architecture"),
+            complexity = json.optString("complexity", "Balanced"),
+            summary = json.optString("summary", ""),
+            highlights = highlights,
+            actionSteps = actionSteps,
+            engineUsed = result.engineUsed,
+            fallbackTriggered = result.fallbackTriggered,
+            fallbackReason = result.fallbackReason,
+            latencyMs = result.latencyMs
+        )
+
+        return EngineExecutionResult(
+            value = blueprint,
+            engineUsed = result.engineUsed,
+            fallbackTriggered = result.fallbackTriggered,
+            fallbackReason = result.fallbackReason,
+            latencyMs = result.latencyMs
+        )
+    }
+}
