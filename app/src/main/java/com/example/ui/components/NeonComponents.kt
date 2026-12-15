@@ -240,9 +240,9 @@ fun NeonTopHeader(
                         ) {
                             Text(
                                 text = if (routingMode == RoutingMode.AUTO_FAILOVER) {
-                                    "G4 + BACKUP"
+                                    "G4 + NEON"
                                 } else {
-                                    "BACKUP DIRECT"
+                                    "NEON DIRECT"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NeonCyan,
@@ -293,9 +293,9 @@ fun NeonEngineBadge(
     }
     val label = buildString {
         if (fallbackTriggered) {
-            append("NEON BACKUP • FLASH-LITE")
+            append("BACKUP • GEMINI 4 NEON")
         } else if (engineUsed.isBackup) {
-            append("FLASH-LITE DIRECT")
+            append("GEMINI 4 NEON")
         } else {
             append("GEMINI 4 HYDROGEN")
         }
@@ -621,9 +621,9 @@ fun NeonConnectingCard(
                 )
                 Text(
                     text = if (targetEngine.isBackup) {
-                        "Model: gemini-3.5-flash-lite • Failover active"
+                        "Model: gemini-4-neon • Failover active"
                     } else {
-                        "Model: gemini-4-hydrogen • Auto-backup armed"
+                        "Model: gemini-4-hydrogen • Gemini 4 Neon armed"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = accent

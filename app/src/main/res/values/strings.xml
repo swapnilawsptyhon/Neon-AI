@@ -1,13 +1,13 @@
 <resources>
     <string name="app_name">Neon AI</string>
     <string name="brand_title">NEON AI</string>
-    <string name="brand_subtitle">Gemini 4 Hydrogen • Auto Neon Backup</string>
+    <string name="brand_subtitle">Gemini 4 Hydrogen • Gemini 4 Neon Backup</string>
     <string name="tab_chat">Studio</string>
     <string name="tab_lab">Prompt Lab</string>
     <string name="tab_engine">Engine</string>
     <string name="hero_badge">LIVE NEON CORE</string>
     <string name="hero_headline">Next-Gen AI Studio</string>
-    <string name="hero_description">Streaming Gemini 4 Hydrogen intelligence with automatic Neon Flash-Lite failover and multimodal vision.</string>
+    <string name="hero_description">Streaming Gemini 4 Hydrogen intelligence with automatic Gemini 4 Neon backup failover and multimodal vision.</string>
     <string name="prompt_hint">Ask Neon AI anything or attach an image…</string>
     <string name="lab_prompt_hint">Describe an app, system, concept, or launch plan…</string>
     <string name="generate_blueprint">Generate Blueprint</string>

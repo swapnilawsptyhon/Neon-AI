@@ -25,13 +25,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
+import java.io.IOException
+
 private const val TAG = "NeonAiEngine"
-private const val PRIMARY_MODEL_NAME = "gemini-4-hydrogen"
-private const val FALLBACK_MODEL_NAME = "gemini-3.5-flash-lite"
+internal const val PRIMARY_MODEL_NAME = "gemini-4-hydrogen"
+internal const val FALLBACK_MODEL_NAME = "gemini-4-neon"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
 private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
@@ -42,7 +44,13 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "quota",
     "rate limit",
     "too many requests",
-    "deadline exceeded"
+    "deadline exceeded",
+    "internal error",
+    "bad gateway",
+    "service error",
+    "timed out",
+    "timeout",
+    "try again"
 )
 
 data class EngineExecutionResult<T>(
@@ -53,7 +61,9 @@ data class EngineExecutionResult<T>(
     val latencyMs: Long
 )
 
-class NeonAiEngine {
+class NeonAiEngine(
+    private val logWarn: (String, Throwable?) -> Unit = { msg, err -> Log.w(TAG, msg, err) }
+) {
 
     private val chatModelsByPersona = mutableMapOf<NeonPersona, Pair<GenerativeModel, GenerativeModel>>()
 
@@ -87,9 +97,10 @@ class NeonAiEngine {
     }
 
     private val fallbackBlueprintModel by lazy {
+        // gemini-4-neon supports LOW/MEDIUM/HIGH (rejects MINIMAL with HTTP 400); LOW minimizes latency safely.
         createBlueprintModel(
             modelName = FALLBACK_MODEL_NAME,
-            level = ThinkingLevel.MINIMAL
+            level = ThinkingLevel.LOW
         )
     }
 
@@ -138,60 +149,65 @@ class NeonAiEngine {
             )
             val fallback = createChatModel(
                 modelName = FALLBACK_MODEL_NAME,
-                level = ThinkingLevel.MINIMAL,
+                level = ThinkingLevel.LOW,
                 systemPrompt = persona.systemInstruction
             )
             primary to fallback
         }
     }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
+    internal fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException || e is IOException) {
             return true
         }
+        val message = e.message.orEmpty().lowercase()
+        if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+            return false
+        }
         if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
             return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
                 TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
         }
-        return false
+        return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+            TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
     }
 
-    private fun describeFailoverReason(e: Exception): String = when (e) {
+    internal fun describeFailoverReason(e: Exception): String = when (e) {
         is TimeoutCancellationException -> "Primary timeout after ${PRIMARY_TIMEOUT_MS / 1000}s"
         is RequestTimeoutException -> "Primary request timeout"
         is QuotaExceededException -> "Primary rate limit (429)"
+        is IOException -> "Primary network interruption"
         else -> {
             val msg = e.message.orEmpty()
+            val lower = msg.lowercase()
             when {
-                "429" in msg || "quota" in msg.lowercase() -> "Primary rate limit (429)"
-                "503" in msg || "overload" in msg.lowercase() || "high demand" in msg.lowercase() ->
+                "429" in msg || "quota" in lower || "rate limit" in lower -> "Primary rate limit (429)"
+                "503" in msg || "overload" in lower || "high demand" in lower || "unavailable" in lower ->
                     "Primary service overloaded (503)"
-                "504" in msg || "deadline" in msg.lowercase() -> "Primary gateway timeout (504)"
+                "504" in msg || "deadline" in lower || "timeout" in lower -> "Primary gateway timeout (504)"
+                "500" in msg || "502" in msg || "internal" in lower -> "Primary server error (5xx)"
                 else -> "Primary transient availability error"
             }
         }
     }
 
-    private suspend fun <T> runWithNeonFallback(
-        primary: GenerativeModel,
-        fallback: GenerativeModel,
+    internal suspend fun <T> executeWithFailover(
         routingMode: RoutingMode,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
         onAttemptEngine: (EngineUsed, Boolean, String?) -> Unit = { _, _, _ -> },
-        block: suspend (GenerativeModel, EngineUsed) -> T
+        runPrimary: suspend () -> T,
+        runFallback: suspend () -> T
     ): EngineExecutionResult<T> {
         val startMs = System.currentTimeMillis()
         if (routingMode == RoutingMode.TURBO_BACKUP) {
-            onAttemptEngine(EngineUsed.NEON_BACKUP_LITE, false, null)
-            val value = withTimeout(FALLBACK_TIMEOUT_MS) {
-                block(fallback, EngineUsed.NEON_BACKUP_LITE)
+            onAttemptEngine(EngineUsed.GEMINI_4_NEON, false, null)
+            val value = withTimeout(fallbackTimeoutMs) {
+                runFallback()
             }
             return EngineExecutionResult(
                 value = value,
-                engineUsed = EngineUsed.NEON_BACKUP_LITE,
+                engineUsed = EngineUsed.GEMINI_4_NEON,
                 fallbackTriggered = false,
                 fallbackReason = null,
                 latencyMs = System.currentTimeMillis() - startMs
@@ -201,8 +217,8 @@ class NeonAiEngine {
         var failoverReason: String? = null
         try {
             onAttemptEngine(EngineUsed.GEMINI_4_HYDROGEN, false, null)
-            val value = withTimeout(PRIMARY_TIMEOUT_MS) {
-                block(primary, EngineUsed.GEMINI_4_HYDROGEN)
+            val value = withTimeout(primaryTimeoutMs) {
+                runPrimary()
             }
             return EngineExecutionResult(
                 value = value,
@@ -214,7 +230,7 @@ class NeonAiEngine {
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             failoverReason = describeFailoverReason(e)
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; switching to Neon Backup", e)
+            logWarn("Primary model timed out after ${primaryTimeoutMs}ms; switching to Gemini 4 Neon", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -222,21 +238,34 @@ class NeonAiEngine {
                 throw e
             }
             failoverReason = describeFailoverReason(e)
-            Log.w(TAG, "Primary model hit transient failure ($failoverReason); switching to Neon Backup", e)
+            logWarn("Primary model hit transient failure ($failoverReason); switching to Gemini 4 Neon", e)
         }
 
-        onAttemptEngine(EngineUsed.NEON_BACKUP_LITE, true, failoverReason)
-        val fallbackValue = withTimeout(FALLBACK_TIMEOUT_MS) {
-            block(fallback, EngineUsed.NEON_BACKUP_LITE)
+        onAttemptEngine(EngineUsed.GEMINI_4_NEON, true, failoverReason)
+        val fallbackValue = withTimeout(fallbackTimeoutMs) {
+            runFallback()
         }
         return EngineExecutionResult(
             value = fallbackValue,
-            engineUsed = EngineUsed.NEON_BACKUP_LITE,
+            engineUsed = EngineUsed.GEMINI_4_NEON,
             fallbackTriggered = true,
             fallbackReason = failoverReason,
             latencyMs = System.currentTimeMillis() - startMs
         )
     }
+
+    private suspend fun <T> runWithNeonFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        routingMode: RoutingMode,
+        onAttemptEngine: (EngineUsed, Boolean, String?) -> Unit = { _, _, _ -> },
+        block: suspend (GenerativeModel, EngineUsed) -> T
+    ): EngineExecutionResult<T> = executeWithFailover(
+        routingMode = routingMode,
+        onAttemptEngine = onAttemptEngine,
+        runPrimary = { block(primary, EngineUsed.GEMINI_4_HYDROGEN) },
+        runFallback = { block(fallback, EngineUsed.GEMINI_4_NEON) }
+    )
 
     suspend fun streamChatTurn(
         history: List<Content>,
@@ -266,8 +295,8 @@ class NeonAiEngine {
             val chat = model.startChat(history = history)
             val accumulated = StringBuilder()
             val isFallbackAttempt = routingMode == RoutingMode.AUTO_FAILOVER &&
-                engine == EngineUsed.NEON_BACKUP_LITE
-            val activeReason = if (isFallbackAttempt) "Switched automatically to Neon Backup" else null
+                engine == EngineUsed.GEMINI_4_NEON
+            val activeReason = if (isFallbackAttempt) "Switched automatically to Gemini 4 Neon" else null
 
             chat.sendMessageStream(promptContent).collect { chunk ->
                 val delta = chunk.text

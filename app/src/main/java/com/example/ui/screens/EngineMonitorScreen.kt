@@ -93,7 +93,7 @@ fun EngineMonitorScreen(
                         )
                     }
                     Text(
-                        text = "Dual-core Firebase AI Logic routing with App Check attestation and automatic Neon Backup.",
+                        text = "Dual-core Firebase AI Logic routing with App Check attestation and automatic Gemini 4 Neon backup.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MistSlate
                     )
@@ -144,16 +144,16 @@ fun EngineMonitorScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = "  Auto-switch on Timeout / 429 / 503",
+                                text = "  Auto-switch on Error / Timeout / 429 / 503",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NeonAmber
                             )
                         }
 
                         EnginePipelineNode(
-                            title = "Neon Backup: Gemini 3.5 Flash-Lite",
-                            modelId = "gemini-3.5-flash-lite",
-                            spec = "ThinkingLevel.MINIMAL • 35s Recovery Window",
+                            title = "Backup: Gemini 4 Neon",
+                            modelId = "gemini-4-neon",
+                            spec = "ThinkingLevel.LOW • 35s Recovery Window",
                             accent = NeonMagenta,
                             isBackup = true,
                             isActive = true
@@ -298,7 +298,7 @@ fun EngineMonitorScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "No requests recorded yet. Send a prompt in Studio or Prompt Lab to inspect live Gemini 4 and Neon Backup telemetry.",
+                            text = "No requests recorded yet. Send a prompt in Studio or Prompt Lab to inspect live Gemini 4 Hydrogen and Gemini 4 Neon telemetry.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MistSlate,
                             modifier = Modifier.padding(16.dp)

@@ -107,7 +107,7 @@ fun PromptLabScreen(
                         )
                     }
                     Text(
-                        text = "Synthesizes strict JSON blueprints via Gemini 4 Hydrogen with automatic Flash-Lite Neon Backup.",
+                        text = "Synthesizes strict JSON blueprints via Gemini 4 Hydrogen with automatic Gemini 4 Neon backup.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MistSlate
                     )
@@ -275,7 +275,7 @@ fun PromptLabScreen(
                                         color = StarlightWhite
                                     )
                                     Text(
-                                        text = "Neon Backup will take over automatically if primary times out or throttles.",
+                                        text = "Gemini 4 Neon backup will take over automatically if primary errors, times out, or throttles.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MistSlate
                                     )

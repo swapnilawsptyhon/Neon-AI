@@ -15,9 +15,9 @@ enum class EngineUsed(val displayName: String, val modelId: String, val isBackup
         modelId = "gemini-4-hydrogen",
         isBackup = false
     ),
-    NEON_BACKUP_LITE(
-        displayName = "Gemini 4 Neon Backup (Flash-Lite)",
-        modelId = "gemini-3.5-flash-lite",
+    GEMINI_4_NEON(
+        displayName = "Gemini 4 Neon",
+        modelId = "gemini-4-neon",
         isBackup = true
     )
 }
@@ -71,11 +71,11 @@ enum class NeonPersona(
 enum class RoutingMode(val label: String, val description: String) {
     AUTO_FAILOVER(
         label = "Auto Failover (Recommended)",
-        description = "Runs Gemini 4 Hydrogen (25s budget) and switches automatically to Neon Backup on timeout, 429, or 503."
+        description = "Runs Gemini 4 Hydrogen (25s budget) and switches automatically to Gemini 4 Neon on error, timeout, 429, or 503."
     ),
     TURBO_BACKUP(
-        label = "Neon Backup Direct",
-        description = "Routes directly through Gemini 3.5 Flash-Lite for ultra-fast interactive responses."
+        label = "Gemini 4 Neon Direct",
+        description = "Routes directly through Gemini 4 Neon (gemini-4-neon) for backup or high-precision responses."
     )
 }
 

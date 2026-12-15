@@ -93,8 +93,8 @@ class NeonViewModel(
         ),
         StarterPrompt(
             title = "Explain Failover",
-            subtitle = "How Gemini 4 + Flash-Lite stay resilient",
-            prompt = "Explain how split-timeout failover between Gemini 4 Hydrogen and a Flash-Lite backup prevents dropped responses.",
+            subtitle = "How Gemini 4 Hydrogen + Neon stay resilient",
+            prompt = "Explain how split-timeout failover between Gemini 4 Hydrogen and Gemini 4 Neon backup prevents dropped responses.",
             persona = NeonPersona.EXPLAINER
         )
     )
@@ -184,7 +184,7 @@ class NeonViewModel(
         val activePersona = _selectedPersona.value
         val activeRouting = _routingMode.value
         val initialEngine = if (activeRouting == RoutingMode.TURBO_BACKUP) {
-            EngineUsed.NEON_BACKUP_LITE
+            EngineUsed.GEMINI_4_NEON
         } else {
             EngineUsed.GEMINI_4_HYDROGEN
         }
@@ -256,9 +256,9 @@ class NeonViewModel(
                     latencyMs = result.latencyMs
                 )
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Chat generation timed out after Neon Backup attempt", e)
+                Log.e(TAG, "Chat generation timed out after Gemini 4 Neon backup attempt", e)
                 _chatStreamState.value = ChatStreamState.Error(
-                    "Both Gemini 4 Hydrogen and Neon Backup timed out. Check connection and retry."
+                    "Both Gemini 4 Hydrogen and Gemini 4 Neon timed out. Check connection and retry."
                 )
             } catch (e: CancellationException) {
                 throw e
