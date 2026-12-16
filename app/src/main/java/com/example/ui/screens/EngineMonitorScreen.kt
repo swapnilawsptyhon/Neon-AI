@@ -126,7 +126,7 @@ fun EngineMonitorScreen(
                         EnginePipelineNode(
                             title = "Primary: Gemini 4 Neon",
                             modelId = "gemini-4-neon",
-                            spec = "ThinkingLevel.LOW • 25s Timeout Window",
+                            spec = "ThinkingLevel.LOW • 55s Timeout Window",
                             accent = NeonMint,
                             isBackup = false,
                             isActive = routingMode == RoutingMode.AUTO_FAILOVER
@@ -144,7 +144,7 @@ fun EngineMonitorScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = "  Auto-switch on Error / Timeout / 429 / 503",
+                                text = "  Auto-switch only after 55s timeout",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NeonAmber
                             )

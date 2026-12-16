@@ -71,7 +71,7 @@ enum class NeonPersona(
 enum class RoutingMode(val label: String, val description: String) {
     AUTO_FAILOVER(
         label = "Auto Failover (Recommended)",
-        description = "Runs Gemini 4 Neon (25s budget) and switches automatically to Gemini 4 Hydrogen on error, timeout, 429, or 503."
+        description = "Holds on Gemini 4 Neon for up to 55s (retrying transient errors) before switching to Gemini 4 Hydrogen backup."
     ),
     TURBO_BACKUP(
         label = "Gemini 4 Hydrogen Direct",

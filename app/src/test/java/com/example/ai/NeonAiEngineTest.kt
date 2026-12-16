@@ -39,12 +39,43 @@ class NeonAiEngineTest {
     }
 
     @Test
-    fun `auto failover switches to gemini-4-hydrogen on primary timeout`() = runTest {
+    fun `transient error does not instantly switch and recovers on gemini-4-neon within window`() = runTest {
+        var primaryAttempts = 0
+        var fallbackCalled = false
+
+        val result = engine.executeWithFailover(
+            routingMode = RoutingMode.AUTO_FAILOVER,
+            primaryTimeoutMs = 500L,
+            primaryRetryDelayMs = 25L,
+            fallbackTimeoutMs = 500L,
+            runPrimary = {
+                primaryAttempts++
+                if (primaryAttempts < 3) {
+                    throw IllegalStateException("HTTP 503 Service Unavailable")
+                }
+                "recovered-on-gemini-4-neon"
+            },
+            runFallback = {
+                fallbackCalled = true
+                "should-not-run"
+            }
+        )
+
+        assertFalse(fallbackCalled)
+        assertEquals(3, primaryAttempts)
+        assertEquals("recovered-on-gemini-4-neon", result.value)
+        assertEquals(EngineUsed.GEMINI_4_NEON, result.engineUsed)
+        assertFalse(result.fallbackTriggered)
+    }
+
+    @Test
+    fun `auto failover switches to gemini-4-hydrogen only after primary timeout expires`() = runTest {
         val statusChanges = mutableListOf<Pair<EngineUsed, Boolean>>()
 
         val result = engine.executeWithFailover(
             routingMode = RoutingMode.AUTO_FAILOVER,
-            primaryTimeoutMs = 50L,
+            primaryTimeoutMs = 80L,
+            primaryRetryDelayMs = 20L,
             fallbackTimeoutMs = 1_000L,
             onAttemptEngine = { used, isFallback, _ -> statusChanges.add(used to isFallback) },
             runPrimary = {
@@ -67,23 +98,25 @@ class NeonAiEngineTest {
     }
 
     @Test
-    fun `auto failover switches to gemini-4-hydrogen on transient 503 or 429 or IO errors`() = runTest {
-        val transientErrors = listOf(
-            IllegalStateException("HTTP 503 Service Unavailable"),
-            IllegalStateException("HTTP 429 quota exceeded"),
-            IOException("Connection reset")
+    fun `persistent transient errors stay on gemini-4-neon until timeout then switch to gemini-4-hydrogen`() = runTest {
+        var primaryAttempts = 0
+
+        val result = engine.executeWithFailover(
+            routingMode = RoutingMode.AUTO_FAILOVER,
+            primaryTimeoutMs = 90L,
+            primaryRetryDelayMs = 20L,
+            fallbackTimeoutMs = 1_000L,
+            runPrimary = {
+                primaryAttempts++
+                throw IOException("Temporary network blip")
+            },
+            runFallback = { "recovered-via-gemini-4-hydrogen" }
         )
 
-        for (error in transientErrors) {
-            val result = engine.executeWithFailover(
-                routingMode = RoutingMode.AUTO_FAILOVER,
-                runPrimary = { throw error },
-                runFallback = { "recovered-via-gemini-4-hydrogen" }
-            )
-            assertEquals("recovered-via-gemini-4-hydrogen", result.value)
-            assertEquals(EngineUsed.GEMINI_4_HYDROGEN, result.engineUsed)
-            assertTrue(result.fallbackTriggered)
-        }
+        assertTrue(primaryAttempts >= 2)
+        assertEquals("recovered-via-gemini-4-hydrogen", result.value)
+        assertEquals(EngineUsed.GEMINI_4_HYDROGEN, result.engineUsed)
+        assertTrue(result.fallbackTriggered)
     }
 
     @Test(expected = IllegalStateException::class)

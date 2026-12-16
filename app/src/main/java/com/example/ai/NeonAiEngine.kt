@@ -21,6 +21,7 @@ import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -30,7 +31,9 @@ import java.io.IOException
 private const val TAG = "NeonAiEngine"
 internal const val PRIMARY_MODEL_NAME = "gemini-4-neon"
 internal const val FALLBACK_MODEL_NAME = "gemini-4-hydrogen"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val PRIMARY_TIMEOUT_MS = 55_000L
+private const val PRIMARY_RETRY_DELAY_MS = 3_000L
+private const val MAX_PRIMARY_RETRY_DELAY_MS = 10_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
@@ -195,6 +198,7 @@ class NeonAiEngine(
         routingMode: RoutingMode,
         primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
         fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
+        primaryRetryDelayMs: Long = PRIMARY_RETRY_DELAY_MS,
         onAttemptEngine: (EngineUsed, Boolean, String?) -> Unit = { _, _, _ -> },
         runPrimary: suspend () -> T,
         runFallback: suspend () -> T
@@ -214,11 +218,31 @@ class NeonAiEngine(
             )
         }
 
-        var failoverReason: String? = null
+        var lastTransientFailure: Exception? = null
         try {
             onAttemptEngine(EngineUsed.GEMINI_4_NEON, false, null)
             val value = withTimeout(primaryTimeoutMs) {
-                runPrimary()
+                var retryDelayMs = primaryRetryDelayMs.coerceAtLeast(1L)
+                while (true) {
+                    try {
+                        return@withTimeout runPrimary()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (!isTransientAiFailure(e)) {
+                            throw e
+                        }
+                        lastTransientFailure = e
+                        logWarn(
+                            "Primary model ($PRIMARY_MODEL_NAME) hit transient error (${describeFailoverReason(e)}); staying on Gemini 4 Neon for up to ${primaryTimeoutMs / 1000}s",
+                            e
+                        )
+                        delay(retryDelayMs)
+                        retryDelayMs = (retryDelayMs * 2).coerceAtMost(MAX_PRIMARY_RETRY_DELAY_MS)
+                    }
+                }
+                @Suppress("UNREACHABLE_CODE")
+                error("Unreachable")
             }
             return EngineExecutionResult(
                 value = value,
@@ -229,29 +253,24 @@ class NeonAiEngine(
             )
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            failoverReason = describeFailoverReason(e)
+            val failoverReason = lastTransientFailure?.let {
+                "Primary stayed ${primaryTimeoutMs / 1000}s (${describeFailoverReason(it)})"
+            } ?: "Primary timeout after ${primaryTimeoutMs / 1000}s"
             logWarn("Primary model timed out after ${primaryTimeoutMs}ms; switching to Gemini 4 Hydrogen", e)
+            onAttemptEngine(EngineUsed.GEMINI_4_HYDROGEN, true, failoverReason)
+            val fallbackValue = withTimeout(fallbackTimeoutMs) {
+                runFallback()
+            }
+            return EngineExecutionResult(
+                value = fallbackValue,
+                engineUsed = EngineUsed.GEMINI_4_HYDROGEN,
+                fallbackTriggered = true,
+                fallbackReason = failoverReason,
+                latencyMs = System.currentTimeMillis() - startMs
+            )
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
-                throw e
-            }
-            failoverReason = describeFailoverReason(e)
-            logWarn("Primary model hit transient failure ($failoverReason); switching to Gemini 4 Hydrogen", e)
         }
-
-        onAttemptEngine(EngineUsed.GEMINI_4_HYDROGEN, true, failoverReason)
-        val fallbackValue = withTimeout(fallbackTimeoutMs) {
-            runFallback()
-        }
-        return EngineExecutionResult(
-            value = fallbackValue,
-            engineUsed = EngineUsed.GEMINI_4_HYDROGEN,
-            fallbackTriggered = true,
-            fallbackReason = failoverReason,
-            latencyMs = System.currentTimeMillis() - startMs
-        )
     }
 
     private suspend fun <T> runWithNeonFallback(
