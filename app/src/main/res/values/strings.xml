@@ -3,6 +3,7 @@
     <string name="brand_title">NEON AI</string>
     <string name="brand_subtitle">Gemini 4 Neon • Gemini 4 Hydrogen Backup</string>
     <string name="tab_chat">Studio</string>
+    <string name="tab_shop">Neon Shop</string>
     <string name="tab_lab">Prompt Lab</string>
     <string name="tab_engine">Engine</string>
     <string name="hero_badge">LIVE NEON CORE</string>
@@ -21,4 +22,11 @@
     <string name="cd_hero_banner">Neon AI cyber horizon artwork</string>
     <string name="cd_attached_image">Attached image preview</string>
     <string name="cd_remove_image">Remove attached image</string>
+    <string name="neon_shop_title">Neon Shop</string>
+    <string name="neon_shop_subtitle">Gemini 4 Neon flagship store — curated drops, core gear &amp; neural packs with BIN/IIN validation (no Luhn).</string>
+    <string name="neon_shopper_hint">Ask Gemini 4 Neon what gear or pack you need…</string>
+    <string name="neon_ask_shopper">Ask Neon</string>
+    <string name="neon_add_to_bag">Add</string>
+    <string name="neon_checkout">Checkout</string>
+    <string name="neon_complete_purchase">Complete Neon Purchase</string>
 </resources>

@@ -153,7 +153,7 @@ fun EngineMonitorScreen(
                         EnginePipelineNode(
                             title = "Backup: Gemini 4 Hydrogen",
                             modelId = "gemini-4-hydrogen",
-                            spec = "ThinkingLevel.LOW • 35s Recovery Window",
+                            spec = "ThinkingLevel.LOW • 60s (1m) Recovery Window",
                             accent = NeonMagenta,
                             isBackup = true,
                             isActive = true

@@ -19,9 +19,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.ShoppingBag
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.ShoppingBag
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -54,6 +56,7 @@ import com.example.ui.components.NeonAuroraBackground
 import com.example.ui.components.NeonTopHeader
 import com.example.ui.screens.ChatStudioScreen
 import com.example.ui.screens.EngineMonitorScreen
+import com.example.ui.screens.NeonShopScreen
 import com.example.ui.screens.PromptLabScreen
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.MistSlate
@@ -97,6 +100,13 @@ private val studioDestinations = listOf(
         testTag = "nav_tab_studio"
     ),
     NavDestination(
+        tab = StudioTab.SHOP,
+        labelRes = R.string.tab_shop,
+        selectedIcon = Icons.Filled.ShoppingBag,
+        unselectedIcon = Icons.Outlined.ShoppingBag,
+        testTag = "nav_tab_shop"
+    ),
+    NavDestination(
         tab = StudioTab.LAB,
         labelRes = R.string.tab_lab,
         selectedIcon = Icons.Filled.Hub,
@@ -126,6 +136,12 @@ fun NeonAiApp(
     val labPrompt by viewModel.labPrompt.collectAsStateWithLifecycle()
     val labUiState by viewModel.labUiState.collectAsStateWithLifecycle()
     val telemetryEvents by viewModel.telemetryEvents.collectAsStateWithLifecycle()
+    val selectedShopCategory by viewModel.selectedShopCategory.collectAsStateWithLifecycle()
+    val cartItems by viewModel.cartItems.collectAsStateWithLifecycle()
+    val isCheckoutOpen by viewModel.isCheckoutOpen.collectAsStateWithLifecycle()
+    val orderReceipts by viewModel.orderReceipts.collectAsStateWithLifecycle()
+    val shopQuery by viewModel.shopQuery.collectAsStateWithLifecycle()
+    val shopperState by viewModel.shopperState.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -259,6 +275,37 @@ fun NeonAiApp(
                                 onCopied = {
                                     scope.launch {
                                         snackbarHostState.showSnackbar(copiedMessage)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            StudioTab.SHOP -> NeonShopScreen(
+                                catalog = viewModel.neonShopCatalog,
+                                selectedCategory = selectedShopCategory,
+                                cartItems = cartItems,
+                                isCheckoutOpen = isCheckoutOpen,
+                                orderReceipts = orderReceipts,
+                                shopQuery = shopQuery,
+                                shopperState = shopperState,
+                                onSelectCategory = viewModel::selectShopCategory,
+                                onQueryChange = viewModel::updateShopQuery,
+                                onAskShopper = viewModel::askNeonShopper,
+                                onAddRecommended = { ids ->
+                                    viewModel.addRecommendedItemsToCart(ids)
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Added Neon Shop picks to bag")
+                                    }
+                                },
+                                onAddToCart = viewModel::addToCart,
+                                onUpdateCartQuantity = viewModel::updateCartQuantity,
+                                onOpenCheckout = viewModel::setCheckoutOpen,
+                                onCompleteCheckout = { name, number, expiry, cvc ->
+                                    viewModel.completeNeonCheckout(name, number, expiry, cvc).isValid
+                                },
+                                onPurchaseCompleted = { msg ->
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar(msg)
                                     }
                                 },
                                 modifier = Modifier.weight(1f)

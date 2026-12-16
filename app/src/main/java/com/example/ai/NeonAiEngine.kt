@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.util.Log
 import com.example.model.EngineUsed
 import com.example.model.NeonPersona
+import com.example.model.NeonProduct
 import com.example.model.RoutingMode
 import com.example.model.StructuredBlueprint
 import com.google.firebase.Firebase
@@ -31,10 +32,10 @@ import java.io.IOException
 private const val TAG = "NeonAiEngine"
 internal const val PRIMARY_MODEL_NAME = "gemini-4-neon"
 internal const val FALLBACK_MODEL_NAME = "gemini-4-hydrogen"
-private const val PRIMARY_TIMEOUT_MS = 55_000L
+internal const val PRIMARY_TIMEOUT_MS = 55_000L
 private const val PRIMARY_RETRY_DELAY_MS = 3_000L
 private const val MAX_PRIMARY_RETRY_DELAY_MS = 10_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+internal const val FALLBACK_TIMEOUT_MS = 60_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -106,6 +107,44 @@ class NeonAiEngine(
             level = ThinkingLevel.LOW
         )
     }
+
+    private val shopConciergeSchema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "summary" to Schema.string(description = "Crisp Gemini 4 Neon Shopper pitch explaining why these items fit"),
+                "recommendedIds" to Schema.array(
+                    items = Schema.string(),
+                    description = "1 to 3 exact product IDs from the provided Neon Shop catalog"
+                )
+            )
+        )
+    }
+
+    private val primaryShopModel by lazy {
+        createShopModel(modelName = PRIMARY_MODEL_NAME, level = ThinkingLevel.LOW)
+    }
+
+    private val fallbackShopModel by lazy {
+        createShopModel(modelName = FALLBACK_MODEL_NAME, level = ThinkingLevel.LOW)
+    }
+
+    private fun createShopModel(
+        modelName: String,
+        level: ThinkingLevel
+    ): GenerativeModel = Firebase.ai.generativeModel(
+        modelName = modelName,
+        generationConfig = generationConfig {
+            responseMimeType = "application/json"
+            responseSchema = shopConciergeSchema
+            maxOutputTokens = 2048
+            thinkingConfig = thinkingConfig {
+                thinkingLevel = level
+            }
+        },
+        systemInstruction = content {
+            text("You are the Gemini 4 Neon Personal Shopper for Neon Shop. Recommend only IDs present in the catalog.")
+        }
+    )
 
     private fun createChatModel(
         modelName: String,
@@ -390,6 +429,64 @@ class NeonAiEngine(
 
         return EngineExecutionResult(
             value = blueprint,
+            engineUsed = result.engineUsed,
+            fallbackTriggered = result.fallbackTriggered,
+            fallbackReason = result.fallbackReason,
+            latencyMs = result.latencyMs
+        )
+    }
+
+    suspend fun recommendShopItems(
+        query: String,
+        catalog: List<NeonProduct>,
+        routingMode: RoutingMode
+    ): EngineExecutionResult<Pair<String, List<String>>> {
+        val catalogLines = catalog.joinToString("\n") { product ->
+            "- id=${product.id} | name=${product.name} | category=${product.category.label} | price=$${product.priceCents / 100.0} | ${product.subtitle}"
+        }
+        val prompt = """
+            User request: "$query"
+            Available Neon Shop catalog:
+            $catalogLines
+            Pick 1 to 3 matching product IDs and explain your Gemini 4 Neon curation concisely.
+        """.trimIndent()
+
+        val result = runWithNeonFallback(
+            primary = primaryShopModel,
+            fallback = fallbackShopModel,
+            routingMode = routingMode
+        ) { model, _ ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    buffer.append(delta)
+                }
+            }
+            buffer.toString()
+        }
+
+        val rawJson = result.value
+        if (rawJson.isBlank()) {
+            throw IllegalStateException("Neon Shopper returned an empty recommendation.")
+        }
+        val json = JSONObject(rawJson)
+        val summary = json.optString("summary", "Curated picks from Gemini 4 Neon:")
+        val idsArray = json.optJSONArray("recommendedIds")
+        val validCatalogIds = catalog.map { it.id }.toSet()
+        val pickedIds = buildList {
+            if (idsArray != null) {
+                for (i in 0 until idsArray.length()) {
+                    val id = idsArray.optString(i)
+                    if (id in validCatalogIds && id !in this) {
+                        add(id)
+                    }
+                }
+            }
+        }
+
+        return EngineExecutionResult(
+            value = summary to pickedIds,
             engineUsed = result.engineUsed,
             fallbackTriggered = result.fallbackTriggered,
             fallbackReason = result.fallbackReason,

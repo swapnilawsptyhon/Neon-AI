@@ -8,11 +8,18 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.NeonAiEngine
 import com.example.ai.decodeScaledBitmap
+import com.example.commerce.CardValidationResult
+import com.example.commerce.CardValidator
+import com.example.model.CartItem
 import com.example.model.ChatMessage
 import com.example.model.ChatStreamState
 import com.example.model.EngineUsed
 import com.example.model.LabUiState
+import com.example.model.NeonOrderReceipt
 import com.example.model.NeonPersona
+import com.example.model.NeonProduct
+import com.example.model.NeonShopCategory
+import com.example.model.NeonShopperState
 import com.example.model.RoutingMode
 import com.example.model.StarterPrompt
 import com.example.model.StudioTab
@@ -67,6 +74,75 @@ class NeonViewModel(
 
     private val _telemetryEvents = MutableStateFlow<List<TelemetryEvent>>(emptyList())
     val telemetryEvents: StateFlow<List<TelemetryEvent>> = _telemetryEvents.asStateFlow()
+
+    val neonShopCatalog: List<NeonProduct> = listOf(
+        NeonProduct(
+            id = "neon_shader_pack",
+            name = "Gemini 4 Neon Shader Pack",
+            subtitle = "Holographic Compose shaders, cyan-magenta glow modifiers & UI tokens",
+            category = NeonShopCategory.PACKS,
+            priceCents = 1900,
+            badge = "NEURAL PACK"
+        ),
+        NeonProduct(
+            id = "neon_desk_mat",
+            name = "Neon Core Neural Desk Mat",
+            subtitle = "900x400mm obsidian micro-weave mat with UV cyan edge trim",
+            category = NeonShopCategory.GEAR,
+            priceCents = 3400,
+            badge = "CORE GEAR"
+        ),
+        NeonProduct(
+            id = "neon_prompt_deck",
+            name = "Gemini 4 Neon Prompt Deck",
+            subtitle = "64 frontier architecture & synthesis blueprints tuned for Gemini 4 Neon",
+            category = NeonShopCategory.DROPS,
+            priceCents = 1400,
+            badge = "NEON DROP"
+        ),
+        NeonProduct(
+            id = "neon_horizon_print",
+            name = "Neon Horizon Holographic Print",
+            subtitle = "Archival metallic cyber-horizon poster (A2 gallery grade)",
+            category = NeonShopCategory.DROPS,
+            priceCents = 2900,
+            badge = "LIMITED"
+        ),
+        NeonProduct(
+            id = "neon_keycaps",
+            name = "Neon Translucent PBT Keycaps",
+            subtitle = "Obsidian & electric cyan/magenta legend mechanical keycap set",
+            category = NeonShopCategory.GEAR,
+            priceCents = 4800,
+            badge = "HARDWARE"
+        ),
+        NeonProduct(
+            id = "neon_audio_vault",
+            name = "Neon Synth Focus Stem Vault",
+            subtitle = "Royalty-free ambient focus loops & UI micro-sound effects",
+            category = NeonShopCategory.PACKS,
+            priceCents = 2400,
+            badge = "AUDIO PACK"
+        )
+    )
+
+    private val _selectedShopCategory = MutableStateFlow(NeonShopCategory.ALL)
+    val selectedShopCategory: StateFlow<NeonShopCategory> = _selectedShopCategory.asStateFlow()
+
+    private val _cartItems = MutableStateFlow<List<CartItem>>(emptyList())
+    val cartItems: StateFlow<List<CartItem>> = _cartItems.asStateFlow()
+
+    private val _isCheckoutOpen = MutableStateFlow(false)
+    val isCheckoutOpen: StateFlow<Boolean> = _isCheckoutOpen.asStateFlow()
+
+    private val _orderReceipts = MutableStateFlow<List<NeonOrderReceipt>>(emptyList())
+    val orderReceipts: StateFlow<List<NeonOrderReceipt>> = _orderReceipts.asStateFlow()
+
+    private val _shopQuery = MutableStateFlow("")
+    val shopQuery: StateFlow<String> = _shopQuery.asStateFlow()
+
+    private val _shopperState = MutableStateFlow<NeonShopperState>(NeonShopperState.Idle)
+    val shopperState: StateFlow<NeonShopperState> = _shopperState.asStateFlow()
 
     private val _lastFailedPrompt = MutableStateFlow<Pair<String, Bitmap?>?>(null)
 
@@ -318,6 +394,134 @@ class NeonViewModel(
     fun sendBlueprintToChat(topicSummary: String) {
         _selectedTab.value = StudioTab.STUDIO
         sendChatMessage("Expand on this Neon Blueprint with concrete implementation details:\n$topicSummary")
+    }
+
+    fun selectShopCategory(category: NeonShopCategory) {
+        _selectedShopCategory.value = category
+    }
+
+    fun updateShopQuery(value: String) {
+        _shopQuery.value = value
+    }
+
+    fun addToCart(product: NeonProduct) {
+        val current = _cartItems.value.toMutableList()
+        val existingIdx = current.indexOfFirst { it.product.id == product.id }
+        if (existingIdx >= 0) {
+            val item = current[existingIdx]
+            current[existingIdx] = item.copy(quantity = (item.quantity + 1).coerceAtMost(20))
+        } else {
+            current.add(CartItem(product = product, quantity = 1))
+        }
+        _cartItems.value = current
+    }
+
+    fun updateCartQuantity(productId: String, delta: Int) {
+        val updated = _cartItems.value.mapNotNull { item ->
+            if (item.product.id != productId) {
+                item
+            } else {
+                val nextQty = item.quantity + delta
+                if (nextQty <= 0) null else item.copy(quantity = nextQty.coerceAtMost(20))
+            }
+        }
+        _cartItems.value = updated
+        if (updated.isEmpty()) {
+            _isCheckoutOpen.value = false
+        }
+    }
+
+    fun setCheckoutOpen(open: Boolean) {
+        _isCheckoutOpen.value = open && _cartItems.value.isNotEmpty()
+    }
+
+    fun askNeonShopper(customQuery: String? = null) {
+        val query = (customQuery ?: _shopQuery.value).trim()
+        if (query.isEmpty()) return
+        if (customQuery != null) {
+            _shopQuery.value = customQuery
+        }
+
+        _shopperState.value = NeonShopperState.Loading
+        val activeRouting = _routingMode.value
+
+        viewModelScope.launch {
+            try {
+                val result = engine.recommendShopItems(
+                    query = query,
+                    catalog = neonShopCatalog,
+                    routingMode = activeRouting
+                )
+                val (summary, ids) = result.value
+                _shopperState.value = NeonShopperState.Success(
+                    summary = summary,
+                    recommendedIds = ids,
+                    engineUsed = result.engineUsed,
+                    fallbackTriggered = result.fallbackTriggered,
+                    latencyMs = result.latencyMs
+                )
+                recordTelemetry(
+                    feature = "Neon Shop Concierge",
+                    engineUsed = result.engineUsed,
+                    fallbackTriggered = result.fallbackTriggered,
+                    detail = result.fallbackReason ?: "Curated ${ids.size} Neon Shop item(s)",
+                    latencyMs = result.latencyMs
+                )
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "Neon Shopper timed out after fallback attempt", e)
+                _shopperState.value = NeonShopperState.Error(
+                    "Neon Shopper timed out. Please try again."
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Neon Shopper failed", e)
+                _shopperState.value = NeonShopperState.Error(
+                    e.localizedMessage ?: "Neon Shopper failed to curate items."
+                )
+            }
+        }
+    }
+
+    fun addRecommendedItemsToCart(ids: List<String>) {
+        val lookup = neonShopCatalog.associateBy { it.id }
+        ids.forEach { id ->
+            lookup[id]?.let { addToCart(it) }
+        }
+    }
+
+    fun completeNeonCheckout(
+        cardholderName: String,
+        cardNumberInput: String,
+        expiryInput: String,
+        cvcInput: String
+    ): CardValidationResult {
+        val validation = CardValidator.validate(
+            cardholderName = cardholderName,
+            cardNumberInput = cardNumberInput,
+            expiryInput = expiryInput,
+            cvcInput = cvcInput
+        )
+        if (!validation.isValid || _cartItems.value.isEmpty()) {
+            return validation
+        }
+
+        val currentCart = _cartItems.value
+        val totalCents = currentCart.sumOf { it.product.priceCents * it.quantity }
+        val itemsSummary = currentCart.joinToString(", ") { "${it.quantity}x ${it.product.name}" }
+        val receipt = NeonOrderReceipt(
+            orderId = "NEON-${UUID.randomUUID().toString().take(6).uppercase()}",
+            itemsSummary = itemsSummary,
+            totalCents = totalCents,
+            cardNetwork = validation.network.displayName,
+            maskedLast4 = "•••• ${validation.last4}",
+            binPrefix = validation.binPrefix,
+            timestamp = currentTimestamp()
+        )
+        _orderReceipts.value = listOf(receipt) + _orderReceipts.value.take(19)
+        _cartItems.value = emptyList()
+        _isCheckoutOpen.value = false
+        return validation
     }
 
     private fun recordTelemetry(

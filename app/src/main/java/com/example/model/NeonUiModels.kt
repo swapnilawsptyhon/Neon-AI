@@ -5,8 +5,53 @@ import android.net.Uri
 
 enum class StudioTab {
     STUDIO,
+    SHOP,
     LAB,
     ENGINE
+}
+
+enum class NeonShopCategory(val label: String) {
+    ALL("All"),
+    DROPS("Neon Drops"),
+    GEAR("Core Gear"),
+    PACKS("Neural Packs")
+}
+
+data class NeonProduct(
+    val id: String,
+    val name: String,
+    val subtitle: String,
+    val category: NeonShopCategory,
+    val priceCents: Int,
+    val badge: String
+)
+
+data class CartItem(
+    val product: NeonProduct,
+    val quantity: Int
+)
+
+data class NeonOrderReceipt(
+    val orderId: String,
+    val itemsSummary: String,
+    val totalCents: Int,
+    val cardNetwork: String,
+    val maskedLast4: String,
+    val binPrefix: String,
+    val timestamp: String
+)
+
+sealed interface NeonShopperState {
+    data object Idle : NeonShopperState
+    data object Loading : NeonShopperState
+    data class Success(
+        val summary: String,
+        val recommendedIds: List<String>,
+        val engineUsed: EngineUsed,
+        val fallbackTriggered: Boolean,
+        val latencyMs: Long
+    ) : NeonShopperState
+    data class Error(val message: String) : NeonShopperState
 }
 
 enum class EngineUsed(val displayName: String, val modelId: String, val isBackup: Boolean) {
@@ -75,7 +120,7 @@ enum class RoutingMode(val label: String, val description: String) {
     ),
     TURBO_BACKUP(
         label = "Gemini 4 Hydrogen Direct",
-        description = "Routes directly through Gemini 4 Hydrogen (gemini-4-hydrogen) for backup or fast interactive responses."
+        description = "Routes directly through Gemini 4 Hydrogen (gemini-4-hydrogen, 60s timeout) for backup or fast interactive responses."
     )
 }
 

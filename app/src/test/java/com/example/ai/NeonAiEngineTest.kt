@@ -19,6 +19,8 @@ class NeonAiEngineTest {
     fun `model constants use exact gemini-4-neon primary and gemini-4-hydrogen backup`() {
         assertEquals("gemini-4-neon", PRIMARY_MODEL_NAME)
         assertEquals("gemini-4-hydrogen", FALLBACK_MODEL_NAME)
+        assertEquals(55_000L, PRIMARY_TIMEOUT_MS)
+        assertEquals(60_000L, FALLBACK_TIMEOUT_MS)
         assertEquals("gemini-4-neon", EngineUsed.GEMINI_4_NEON.modelId)
         assertEquals("gemini-4-hydrogen", EngineUsed.GEMINI_4_HYDROGEN.modelId)
         assertFalse(EngineUsed.GEMINI_4_NEON.isBackup)
