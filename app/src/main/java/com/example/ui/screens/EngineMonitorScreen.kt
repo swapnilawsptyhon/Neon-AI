@@ -93,7 +93,7 @@ fun EngineMonitorScreen(
                         )
                     }
                     Text(
-                        text = "Dual-core Firebase AI Logic routing with App Check attestation and automatic Gemini 4 Neon backup.",
+                        text = "Dual-core Firebase AI Logic routing with App Check attestation and automatic Gemini 4 Hydrogen backup.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MistSlate
                     )
@@ -124,8 +124,8 @@ fun EngineMonitorScreen(
                         )
 
                         EnginePipelineNode(
-                            title = "Primary: Gemini 4 Hydrogen",
-                            modelId = "gemini-4-hydrogen",
+                            title = "Primary: Gemini 4 Neon",
+                            modelId = "gemini-4-neon",
                             spec = "ThinkingLevel.LOW • 25s Timeout Window",
                             accent = NeonMint,
                             isBackup = false,
@@ -151,8 +151,8 @@ fun EngineMonitorScreen(
                         }
 
                         EnginePipelineNode(
-                            title = "Backup: Gemini 4 Neon",
-                            modelId = "gemini-4-neon",
+                            title = "Backup: Gemini 4 Hydrogen",
+                            modelId = "gemini-4-hydrogen",
                             spec = "ThinkingLevel.LOW • 35s Recovery Window",
                             accent = NeonMagenta,
                             isBackup = true,
@@ -298,7 +298,7 @@ fun EngineMonitorScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "No requests recorded yet. Send a prompt in Studio or Prompt Lab to inspect live Gemini 4 Hydrogen and Gemini 4 Neon telemetry.",
+                            text = "No requests recorded yet. Send a prompt in Studio or Prompt Lab to inspect live Gemini 4 Neon and Gemini 4 Hydrogen telemetry.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MistSlate,
                             modifier = Modifier.padding(16.dp)

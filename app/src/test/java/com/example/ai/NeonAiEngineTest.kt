@@ -16,14 +16,17 @@ class NeonAiEngineTest {
     private val engine = NeonAiEngine(logWarn = { _, _ -> })
 
     @Test
-    fun `model constants use exact gemini-4-hydrogen and gemini-4-neon`() {
-        assertEquals("gemini-4-hydrogen", PRIMARY_MODEL_NAME)
-        assertEquals("gemini-4-neon", FALLBACK_MODEL_NAME)
+    fun `model constants use exact gemini-4-neon primary and gemini-4-hydrogen backup`() {
+        assertEquals("gemini-4-neon", PRIMARY_MODEL_NAME)
+        assertEquals("gemini-4-hydrogen", FALLBACK_MODEL_NAME)
         assertEquals("gemini-4-neon", EngineUsed.GEMINI_4_NEON.modelId)
+        assertEquals("gemini-4-hydrogen", EngineUsed.GEMINI_4_HYDROGEN.modelId)
+        assertFalse(EngineUsed.GEMINI_4_NEON.isBackup)
+        assertTrue(EngineUsed.GEMINI_4_HYDROGEN.isBackup)
     }
 
     @Test
-    fun `auto failover succeeds on primary when healthy`() = runTest {
+    fun `auto failover succeeds on primary gemini-4-neon when healthy`() = runTest {
         val result = engine.executeWithFailover(
             routingMode = RoutingMode.AUTO_FAILOVER,
             runPrimary = { "primary-ok" },
@@ -31,12 +34,12 @@ class NeonAiEngineTest {
         )
 
         assertEquals("primary-ok", result.value)
-        assertEquals(EngineUsed.GEMINI_4_HYDROGEN, result.engineUsed)
+        assertEquals(EngineUsed.GEMINI_4_NEON, result.engineUsed)
         assertFalse(result.fallbackTriggered)
     }
 
     @Test
-    fun `auto failover switches to gemini-4-neon on primary timeout`() = runTest {
+    fun `auto failover switches to gemini-4-hydrogen on primary timeout`() = runTest {
         val statusChanges = mutableListOf<Pair<EngineUsed, Boolean>>()
 
         val result = engine.executeWithFailover(
@@ -48,23 +51,23 @@ class NeonAiEngineTest {
                 delay(500L)
                 "late-primary"
             },
-            runFallback = { "gemini-4-neon-backup" }
+            runFallback = { "gemini-4-hydrogen-backup" }
         )
 
-        assertEquals("gemini-4-neon-backup", result.value)
-        assertEquals(EngineUsed.GEMINI_4_NEON, result.engineUsed)
+        assertEquals("gemini-4-hydrogen-backup", result.value)
+        assertEquals(EngineUsed.GEMINI_4_HYDROGEN, result.engineUsed)
         assertTrue(result.fallbackTriggered)
         assertEquals(
             listOf(
-                EngineUsed.GEMINI_4_HYDROGEN to false,
-                EngineUsed.GEMINI_4_NEON to true
+                EngineUsed.GEMINI_4_NEON to false,
+                EngineUsed.GEMINI_4_HYDROGEN to true
             ),
             statusChanges
         )
     }
 
     @Test
-    fun `auto failover switches to gemini-4-neon on transient 503 or 429 or IO errors`() = runTest {
+    fun `auto failover switches to gemini-4-hydrogen on transient 503 or 429 or IO errors`() = runTest {
         val transientErrors = listOf(
             IllegalStateException("HTTP 503 Service Unavailable"),
             IllegalStateException("HTTP 429 quota exceeded"),
@@ -75,10 +78,10 @@ class NeonAiEngineTest {
             val result = engine.executeWithFailover(
                 routingMode = RoutingMode.AUTO_FAILOVER,
                 runPrimary = { throw error },
-                runFallback = { "recovered-via-gemini-4-neon" }
+                runFallback = { "recovered-via-gemini-4-hydrogen" }
             )
-            assertEquals("recovered-via-gemini-4-neon", result.value)
-            assertEquals(EngineUsed.GEMINI_4_NEON, result.engineUsed)
+            assertEquals("recovered-via-gemini-4-hydrogen", result.value)
+            assertEquals(EngineUsed.GEMINI_4_HYDROGEN, result.engineUsed)
             assertTrue(result.fallbackTriggered)
         }
     }
@@ -102,7 +105,7 @@ class NeonAiEngineTest {
     }
 
     @Test
-    fun `direct backup mode routes directly to gemini-4-neon`() = runTest {
+    fun `direct backup mode routes directly to gemini-4-hydrogen`() = runTest {
         var primaryCalled = false
         val result = engine.executeWithFailover(
             routingMode = RoutingMode.TURBO_BACKUP,
@@ -110,12 +113,12 @@ class NeonAiEngineTest {
                 primaryCalled = true
                 "primary"
             },
-            runFallback = { "direct-neon" }
+            runFallback = { "direct-hydrogen" }
         )
 
         assertFalse(primaryCalled)
-        assertEquals("direct-neon", result.value)
-        assertEquals(EngineUsed.GEMINI_4_NEON, result.engineUsed)
+        assertEquals("direct-hydrogen", result.value)
+        assertEquals(EngineUsed.GEMINI_4_HYDROGEN, result.engineUsed)
         assertFalse(result.fallbackTriggered)
     }
 }

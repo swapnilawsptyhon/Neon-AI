@@ -240,9 +240,9 @@ fun NeonTopHeader(
                         ) {
                             Text(
                                 text = if (routingMode == RoutingMode.AUTO_FAILOVER) {
-                                    "G4 + NEON"
+                                    "NEON + G4H"
                                 } else {
-                                    "NEON DIRECT"
+                                    "G4H DIRECT"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NeonCyan,
@@ -293,11 +293,11 @@ fun NeonEngineBadge(
     }
     val label = buildString {
         if (fallbackTriggered) {
-            append("BACKUP • GEMINI 4 NEON")
+            append("BACKUP • GEMINI 4 HYDROGEN")
         } else if (engineUsed.isBackup) {
-            append("GEMINI 4 NEON")
-        } else {
             append("GEMINI 4 HYDROGEN")
+        } else {
+            append("GEMINI 4 NEON")
         }
         if (latencyMs != null) {
             append(" • ${latencyMs}ms")
@@ -611,9 +611,9 @@ fun NeonConnectingCard(
             Column {
                 Text(
                     text = if (targetEngine.isBackup) {
-                        "Switching to Gemini 4 Neon Backup..."
+                        "Switching to Gemini 4 Hydrogen Backup..."
                     } else {
-                        "Synthesizing on Gemini 4 Hydrogen..."
+                        "Synthesizing on Gemini 4 Neon..."
                     },
                     style = MaterialTheme.typography.titleSmall,
                     color = StarlightWhite,
@@ -621,9 +621,9 @@ fun NeonConnectingCard(
                 )
                 Text(
                     text = if (targetEngine.isBackup) {
-                        "Model: gemini-4-neon • Failover active"
+                        "Model: gemini-4-hydrogen • Failover active"
                     } else {
-                        "Model: gemini-4-hydrogen • Gemini 4 Neon armed"
+                        "Model: gemini-4-neon • Gemini 4 Hydrogen armed"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = accent

@@ -28,8 +28,8 @@ import org.json.JSONObject
 import java.io.IOException
 
 private const val TAG = "NeonAiEngine"
-internal const val PRIMARY_MODEL_NAME = "gemini-4-hydrogen"
-internal const val FALLBACK_MODEL_NAME = "gemini-4-neon"
+internal const val PRIMARY_MODEL_NAME = "gemini-4-neon"
+internal const val FALLBACK_MODEL_NAME = "gemini-4-hydrogen"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 
@@ -97,7 +97,7 @@ class NeonAiEngine(
     }
 
     private val fallbackBlueprintModel by lazy {
-        // gemini-4-neon supports LOW/MEDIUM/HIGH (rejects MINIMAL with HTTP 400); LOW minimizes latency safely.
+        // gemini-4-hydrogen supports LOW/MEDIUM/HIGH (rejects MINIMAL with HTTP 400); LOW minimizes latency safely.
         createBlueprintModel(
             modelName = FALLBACK_MODEL_NAME,
             level = ThinkingLevel.LOW
@@ -201,24 +201,9 @@ class NeonAiEngine(
     ): EngineExecutionResult<T> {
         val startMs = System.currentTimeMillis()
         if (routingMode == RoutingMode.TURBO_BACKUP) {
-            onAttemptEngine(EngineUsed.GEMINI_4_NEON, false, null)
+            onAttemptEngine(EngineUsed.GEMINI_4_HYDROGEN, false, null)
             val value = withTimeout(fallbackTimeoutMs) {
                 runFallback()
-            }
-            return EngineExecutionResult(
-                value = value,
-                engineUsed = EngineUsed.GEMINI_4_NEON,
-                fallbackTriggered = false,
-                fallbackReason = null,
-                latencyMs = System.currentTimeMillis() - startMs
-            )
-        }
-
-        var failoverReason: String? = null
-        try {
-            onAttemptEngine(EngineUsed.GEMINI_4_HYDROGEN, false, null)
-            val value = withTimeout(primaryTimeoutMs) {
-                runPrimary()
             }
             return EngineExecutionResult(
                 value = value,
@@ -227,10 +212,25 @@ class NeonAiEngine(
                 fallbackReason = null,
                 latencyMs = System.currentTimeMillis() - startMs
             )
+        }
+
+        var failoverReason: String? = null
+        try {
+            onAttemptEngine(EngineUsed.GEMINI_4_NEON, false, null)
+            val value = withTimeout(primaryTimeoutMs) {
+                runPrimary()
+            }
+            return EngineExecutionResult(
+                value = value,
+                engineUsed = EngineUsed.GEMINI_4_NEON,
+                fallbackTriggered = false,
+                fallbackReason = null,
+                latencyMs = System.currentTimeMillis() - startMs
+            )
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             failoverReason = describeFailoverReason(e)
-            logWarn("Primary model timed out after ${primaryTimeoutMs}ms; switching to Gemini 4 Neon", e)
+            logWarn("Primary model timed out after ${primaryTimeoutMs}ms; switching to Gemini 4 Hydrogen", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -238,16 +238,16 @@ class NeonAiEngine(
                 throw e
             }
             failoverReason = describeFailoverReason(e)
-            logWarn("Primary model hit transient failure ($failoverReason); switching to Gemini 4 Neon", e)
+            logWarn("Primary model hit transient failure ($failoverReason); switching to Gemini 4 Hydrogen", e)
         }
 
-        onAttemptEngine(EngineUsed.GEMINI_4_NEON, true, failoverReason)
+        onAttemptEngine(EngineUsed.GEMINI_4_HYDROGEN, true, failoverReason)
         val fallbackValue = withTimeout(fallbackTimeoutMs) {
             runFallback()
         }
         return EngineExecutionResult(
             value = fallbackValue,
-            engineUsed = EngineUsed.GEMINI_4_NEON,
+            engineUsed = EngineUsed.GEMINI_4_HYDROGEN,
             fallbackTriggered = true,
             fallbackReason = failoverReason,
             latencyMs = System.currentTimeMillis() - startMs
@@ -263,8 +263,8 @@ class NeonAiEngine(
     ): EngineExecutionResult<T> = executeWithFailover(
         routingMode = routingMode,
         onAttemptEngine = onAttemptEngine,
-        runPrimary = { block(primary, EngineUsed.GEMINI_4_HYDROGEN) },
-        runFallback = { block(fallback, EngineUsed.GEMINI_4_NEON) }
+        runPrimary = { block(primary, EngineUsed.GEMINI_4_NEON) },
+        runFallback = { block(fallback, EngineUsed.GEMINI_4_HYDROGEN) }
     )
 
     suspend fun streamChatTurn(
@@ -295,8 +295,8 @@ class NeonAiEngine(
             val chat = model.startChat(history = history)
             val accumulated = StringBuilder()
             val isFallbackAttempt = routingMode == RoutingMode.AUTO_FAILOVER &&
-                engine == EngineUsed.GEMINI_4_NEON
-            val activeReason = if (isFallbackAttempt) "Switched automatically to Gemini 4 Neon" else null
+                engine == EngineUsed.GEMINI_4_HYDROGEN
+            val activeReason = if (isFallbackAttempt) "Switched automatically to Gemini 4 Hydrogen" else null
 
             chat.sendMessageStream(promptContent).collect { chunk ->
                 val delta = chunk.text

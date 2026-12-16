@@ -10,14 +10,14 @@ enum class StudioTab {
 }
 
 enum class EngineUsed(val displayName: String, val modelId: String, val isBackup: Boolean) {
-    GEMINI_4_HYDROGEN(
-        displayName = "Gemini 4 Hydrogen",
-        modelId = "gemini-4-hydrogen",
-        isBackup = false
-    ),
     GEMINI_4_NEON(
         displayName = "Gemini 4 Neon",
         modelId = "gemini-4-neon",
+        isBackup = false
+    ),
+    GEMINI_4_HYDROGEN(
+        displayName = "Gemini 4 Hydrogen",
+        modelId = "gemini-4-hydrogen",
         isBackup = true
     )
 }
@@ -71,11 +71,11 @@ enum class NeonPersona(
 enum class RoutingMode(val label: String, val description: String) {
     AUTO_FAILOVER(
         label = "Auto Failover (Recommended)",
-        description = "Runs Gemini 4 Hydrogen (25s budget) and switches automatically to Gemini 4 Neon on error, timeout, 429, or 503."
+        description = "Runs Gemini 4 Neon (25s budget) and switches automatically to Gemini 4 Hydrogen on error, timeout, 429, or 503."
     ),
     TURBO_BACKUP(
-        label = "Gemini 4 Neon Direct",
-        description = "Routes directly through Gemini 4 Neon (gemini-4-neon) for backup or high-precision responses."
+        label = "Gemini 4 Hydrogen Direct",
+        description = "Routes directly through Gemini 4 Hydrogen (gemini-4-hydrogen) for backup or fast interactive responses."
     )
 }
 
