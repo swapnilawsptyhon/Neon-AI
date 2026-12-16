@@ -71,8 +71,10 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.model.ChatMessage
 import com.example.model.ChatStreamState
+import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.StarterPrompt
+import com.example.ui.components.NeonAccessQuotaBanner
 import com.example.ui.components.NeonConnectingCard
 import com.example.ui.components.NeonErrorBanner
 import com.example.ui.components.NeonMessageBubble
@@ -96,6 +98,8 @@ fun ChatStudioScreen(
     starterPrompts: List<StarterPrompt>,
     attachedImageUri: Uri?,
     attachedBitmap: Bitmap?,
+    membershipTier: NeonMembershipTier,
+    freePromptsUsed: Int,
     onSelectPersona: (NeonPersona) -> Unit,
     onLaunchStarter: (StarterPrompt) -> Unit,
     onAttachImage: (Uri?) -> Unit,
@@ -103,7 +107,9 @@ fun ChatStudioScreen(
     onSendPrompt: (String) -> Unit,
     onRetry: () -> Unit,
     onCopied: () -> Unit,
-    modifier: Modifier = Modifier
+    onUpgradeClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    backgroundExecutionEnabled: Boolean = true
 ) {
     var draftPrompt by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
@@ -177,6 +183,15 @@ fun ChatStudioScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    if (membershipTier == NeonMembershipTier.FREE) {
+                        item {
+                            NeonAccessQuotaBanner(
+                                membershipTier = membershipTier,
+                                freePromptsUsed = freePromptsUsed,
+                                onUpgradeClick = onUpgradeClick
+                            )
+                        }
+                    }
                     item {
                         NeonHeroBannerCard()
                     }
@@ -245,6 +260,34 @@ fun ChatStudioScreen(
                     }
 
                     item { Spacer(modifier = Modifier.height(6.dp)) }
+                }
+            }
+
+            val freeLimit = membershipTier.freeRequestLimit
+            if (freeLimit != null && freePromptsUsed >= freeLimit && (messages.isNotEmpty() || streamState !is ChatStreamState.Idle)) {
+                NeonAccessQuotaBanner(
+                    membershipTier = membershipTier,
+                    freePromptsUsed = freePromptsUsed,
+                    onUpgradeClick = onUpgradeClick,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                )
+            }
+
+            if (isBusy && backgroundExecutionEnabled) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = NeonCyan.copy(alpha = 0.1f),
+                    border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.background_safe_banner),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NeonCyan,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
                 }
             }
 

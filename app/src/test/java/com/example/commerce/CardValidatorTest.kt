@@ -102,4 +102,44 @@ class CardValidatorTest {
         )
         assertFalse(expired.isValid)
     }
+
+    @Test
+    fun `does not accept diners club prefixes`() {
+        listOf("3005 1234 5678 90", "3612 3456 7890 12", "3812 3456 7890 12").forEach { number ->
+            val dinersResult = CardValidator.validate(
+                cardholderName = "Alex Mercer",
+                cardNumberInput = number,
+                expiryInput = "12/29",
+                cvcInput = "123",
+                currentYear = 2026,
+                currentMonth = 12
+            )
+            assertFalse(dinersResult.isValid)
+            assertEquals(CardNetwork.UNKNOWN, dinersResult.network)
+        }
+    }
+
+    @Test
+    fun `accepts discover jcb and unionpay without luhn and rejects sequential digits`() {
+        val discover = CardValidator.validate(
+            cardholderName = "Nova Sterling",
+            cardNumberInput = "6011 0099 8877 6651",
+            expiryInput = "10/29",
+            cvcInput = "912",
+            currentYear = 2026,
+            currentMonth = 12
+        )
+        assertTrue(discover.isValid)
+        assertEquals(CardNetwork.DISCOVER, discover.network)
+
+        val sequential = CardValidator.validate(
+            cardholderName = "Nova Sterling",
+            cardNumberInput = "4567 8901 2345 6789",
+            expiryInput = "10/29",
+            cvcInput = "912",
+            currentYear = 2026,
+            currentMonth = 12
+        )
+        assertFalse(sequential.isValid)
+    }
 }

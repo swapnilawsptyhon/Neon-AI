@@ -13,20 +13,32 @@ import com.example.commerce.CardValidator
 import com.example.model.CartItem
 import com.example.model.ChatMessage
 import com.example.model.ChatStreamState
+import com.example.model.DemoFlightTicket
 import com.example.model.EngineUsed
+import com.example.model.FlightDetails
 import com.example.model.LabUiState
+import com.example.model.NeonMembershipTier
 import com.example.model.NeonOrderReceipt
 import com.example.model.NeonPersona
 import com.example.model.NeonProduct
 import com.example.model.NeonShopCategory
 import com.example.model.NeonShopperState
 import com.example.model.RoutingMode
+import com.example.model.SavedCard
 import com.example.model.StarterPrompt
 import com.example.model.StudioTab
 import com.example.model.TelemetryEvent
+import com.example.travel.AirlineDirectory
+import com.example.work.BackgroundHistoryTurn
+import com.example.work.BackgroundTaskRecord
+import com.example.work.BackgroundTaskStatus
+import com.example.work.BackgroundTaskType
+import com.example.work.NeonAiWorker
+import com.example.work.NeonBackgroundStore
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.content
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,6 +54,9 @@ private const val TAG = "NeonViewModel"
 class NeonViewModel(
     private val engine: NeonAiEngine = NeonAiEngine()
 ) : ViewModel() {
+
+    private var appContext: Context? = null
+    private var backgroundObserverJob: Job? = null
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -75,54 +90,128 @@ class NeonViewModel(
     private val _telemetryEvents = MutableStateFlow<List<TelemetryEvent>>(emptyList())
     val telemetryEvents: StateFlow<List<TelemetryEvent>> = _telemetryEvents.asStateFlow()
 
+    private val _membershipTier = MutableStateFlow(NeonMembershipTier.FREE)
+    val membershipTier: StateFlow<NeonMembershipTier> = _membershipTier.asStateFlow()
+
+    private val _freePromptsUsed = MutableStateFlow(0)
+    val freePromptsUsed: StateFlow<Int> = _freePromptsUsed.asStateFlow()
+
+    private val _savedCards = MutableStateFlow<List<SavedCard>>(emptyList())
+    val savedCards: StateFlow<List<SavedCard>> = _savedCards.asStateFlow()
+
+    private val _selectedCardId = MutableStateFlow<String?>(null)
+    val selectedCardId: StateFlow<String?> = _selectedCardId.asStateFlow()
+
+    private val _backgroundExecutionEnabled = MutableStateFlow(true)
+    val backgroundExecutionEnabled: StateFlow<Boolean> = _backgroundExecutionEnabled.asStateFlow()
+
+    private val _backgroundTasks = MutableStateFlow<List<BackgroundTaskRecord>>(emptyList())
+    val backgroundTasks: StateFlow<List<BackgroundTaskRecord>> = _backgroundTasks.asStateFlow()
+
     val neonShopCatalog: List<NeonProduct> = listOf(
+        NeonProduct(
+            id = "membership_neon_pro",
+            name = "Neon AI Member Pass",
+            subtitle = "Small fee unlocks unlimited Gemini 4 Neon (Thinking MEDIUM) & Hydrogen access",
+            category = NeonShopCategory.MEMBERSHIP,
+            priceCents = 299,
+            badge = "FULL ACCESS",
+            membershipTier = NeonMembershipTier.PRO
+        ),
+        NeonProduct(
+            id = "membership_neon_ultra",
+            name = "Neon AI Ultra Access",
+            subtitle = "Unlocks unlimited Gemini 4 Neon (Thinking HIGH), Hydrogen & 8K blueprints",
+            category = NeonShopCategory.MEMBERSHIP,
+            priceCents = 499,
+            badge = "ULTRA ACCESS",
+            membershipTier = NeonMembershipTier.ULTRA
+        ),
         NeonProduct(
             id = "neon_shader_pack",
             name = "Gemini 4 Neon Shader Pack",
-            subtitle = "Holographic Compose shaders, cyan-magenta glow modifiers & UI tokens",
+            subtitle = "Digital Compose shaders, cyan-magenta glow modifiers & UI tokens",
             category = NeonShopCategory.PACKS,
             priceCents = 1900,
-            badge = "NEURAL PACK"
-        ),
-        NeonProduct(
-            id = "neon_desk_mat",
-            name = "Neon Core Neural Desk Mat",
-            subtitle = "900x400mm obsidian micro-weave mat with UV cyan edge trim",
-            category = NeonShopCategory.GEAR,
-            priceCents = 3400,
-            badge = "CORE GEAR"
+            badge = "DIGITAL PACK"
         ),
         NeonProduct(
             id = "neon_prompt_deck",
             name = "Gemini 4 Neon Prompt Deck",
-            subtitle = "64 frontier architecture & synthesis blueprints tuned for Gemini 4 Neon",
-            category = NeonShopCategory.DROPS,
+            subtitle = "64 digital frontier architecture & synthesis blueprints tuned for Gemini 4 Neon",
+            category = NeonShopCategory.PACKS,
             priceCents = 1400,
-            badge = "NEON DROP"
-        ),
-        NeonProduct(
-            id = "neon_horizon_print",
-            name = "Neon Horizon Holographic Print",
-            subtitle = "Archival metallic cyber-horizon poster (A2 gallery grade)",
-            category = NeonShopCategory.DROPS,
-            priceCents = 2900,
-            badge = "LIMITED"
-        ),
-        NeonProduct(
-            id = "neon_keycaps",
-            name = "Neon Translucent PBT Keycaps",
-            subtitle = "Obsidian & electric cyan/magenta legend mechanical keycap set",
-            category = NeonShopCategory.GEAR,
-            priceCents = 4800,
-            badge = "HARDWARE"
+            badge = "DIGITAL DECK"
         ),
         NeonProduct(
             id = "neon_audio_vault",
             name = "Neon Synth Focus Stem Vault",
-            subtitle = "Royalty-free ambient focus loops & UI micro-sound effects",
+            subtitle = "Digital ambient focus loops & UI micro-sound stems",
             category = NeonShopCategory.PACKS,
             priceCents = 2400,
             badge = "AUDIO PACK"
+        ),
+        NeonProduct(
+            id = "bill_electric_grid",
+            name = "Metro Grid Electric Utility Bill",
+            subtitle = "Monthly power statement • Acct #MG-4082 (Demo Bill Pay)",
+            category = NeonShopCategory.BILLS,
+            priceCents = 12850,
+            badge = "UTILITY BILL"
+        ),
+        NeonProduct(
+            id = "bill_hyperfiber",
+            name = "HyperFiber 10Gbps Internet",
+            subtitle = "Symmetrical fiber billing statement • Acct #HF-9910 (Demo)",
+            category = NeonShopCategory.BILLS,
+            priceCents = 8900,
+            badge = "FIBER BILL"
+        ),
+        NeonProduct(
+            id = "flight_sfo_hnd",
+            name = "SFO → HND • All Nippon Airways",
+            subtitle = "ANA NH 7 • 11h 15m Nonstop • Official booking & pass preview",
+            category = NeonShopCategory.FLIGHTS,
+            priceCents = 89000,
+            badge = "NH • STAR ALLIANCE",
+            flightDetails = FlightDetails(
+                originCode = "SFO",
+                originCity = "San Francisco",
+                destCode = "HND",
+                destCity = "Tokyo Haneda",
+                airlineCode = "NH",
+                airlineName = "All Nippon Airways (ANA)",
+                flightNumber = "NH 7",
+                departureDate = "2026-12-24",
+                departureTime = "11:25",
+                arrivalTime = "15:40+1",
+                cabinClass = "Business",
+                terminal = "T3",
+                gate = "G18"
+            )
+        ),
+        NeonProduct(
+            id = "flight_jfk_lhr",
+            name = "JFK → LHR • British Airways",
+            subtitle = "British Airways BA 112 • 7h 05m Overnight • Official booking & pass preview",
+            category = NeonShopCategory.FLIGHTS,
+            priceCents = 54000,
+            badge = "BA • ONEWORLD",
+            flightDetails = FlightDetails(
+                originCode = "JFK",
+                originCity = "New York",
+                destCode = "LHR",
+                destCity = "London",
+                airlineCode = "BA",
+                airlineName = "British Airways",
+                flightNumber = "BA 112",
+                departureDate = "2026-12-28",
+                departureTime = "20:15",
+                arrivalTime = "08:20+1",
+                cabinClass = "Premium",
+                terminal = "T8",
+                gate = "B22"
+            )
         )
     )
 
@@ -147,6 +236,7 @@ class NeonViewModel(
     private val _lastFailedPrompt = MutableStateFlow<Pair<String, Bitmap?>?>(null)
 
     private val modelHistory = mutableListOf<Content>()
+    private val chatHistoryTurns = mutableListOf<BackgroundHistoryTurn>()
 
     val starterPrompts: List<StarterPrompt> = listOf(
         StarterPrompt(
@@ -175,8 +265,224 @@ class NeonViewModel(
         )
     )
 
+    fun attachApplicationContext(context: Context) {
+        val app = context.applicationContext
+        if (appContext === app && backgroundObserverJob?.isActive == true) {
+            syncBackgroundTasks()
+            return
+        }
+        appContext = app
+        NeonAiWorker.catalogProvider = { neonShopCatalog }
+        _backgroundExecutionEnabled.value = NeonBackgroundStore.isBackgroundExecutionEnabled(app)
+
+        backgroundObserverJob?.cancel()
+        backgroundObserverJob = viewModelScope.launch {
+            NeonBackgroundStore.tasksFlow.collect { tasks ->
+                applyBackgroundTasks(app, tasks)
+            }
+        }
+        syncBackgroundTasks()
+    }
+
+    fun setBackgroundExecutionEnabled(enabled: Boolean) {
+        _backgroundExecutionEnabled.value = enabled
+        appContext?.let { NeonBackgroundStore.setBackgroundExecutionEnabled(it, enabled) }
+    }
+
+    fun syncBackgroundTasks() {
+        val ctx = appContext ?: return
+        val tasks = NeonBackgroundStore.loadTasks(ctx)
+        applyBackgroundTasks(ctx, tasks)
+    }
+
+    fun clearFinishedBackgroundTasks() {
+        val ctx = appContext ?: return
+        NeonBackgroundStore.clearCompleted(ctx)
+        _backgroundTasks.value = NeonBackgroundStore.loadTasks(ctx)
+    }
+
+    private fun applyBackgroundTasks(ctx: Context, tasks: List<BackgroundTaskRecord>) {
+        _backgroundTasks.value = tasks
+
+        // 1. Apply active in-flight task status for live UI streaming or loading banners
+        val activeChat = tasks.firstOrNull {
+            it.type == BackgroundTaskType.CHAT &&
+                (it.status == BackgroundTaskStatus.QUEUED || it.status == BackgroundTaskStatus.RUNNING)
+        }
+        if (activeChat != null) {
+            if (_messages.value.none { it.id == "user_${activeChat.id}" }) {
+                _messages.value = _messages.value + ChatMessage(
+                    id = "user_${activeChat.id}",
+                    isUser = true,
+                    text = activeChat.prompt,
+                    timestampLabel = currentTimestamp()
+                )
+            }
+            _chatStreamState.value = if (activeChat.partialText.isNotEmpty()) {
+                ChatStreamState.Streaming(
+                    partialText = activeChat.partialText,
+                    activeEngine = activeChat.activeEngine,
+                    fallbackTriggered = activeChat.fallbackTriggered,
+                    fallbackReason = activeChat.fallbackReason
+                )
+            } else {
+                ChatStreamState.Connecting(activeChat.activeEngine)
+            }
+        }
+
+        val activeLab = tasks.firstOrNull {
+            it.type == BackgroundTaskType.BLUEPRINT &&
+                (it.status == BackgroundTaskStatus.QUEUED || it.status == BackgroundTaskStatus.RUNNING)
+        }
+        if (activeLab != null) {
+            if (_labPrompt.value.isBlank()) {
+                _labPrompt.value = activeLab.prompt
+            }
+            _labUiState.value = LabUiState.Loading
+        }
+
+        val activeShopper = tasks.firstOrNull {
+            it.type == BackgroundTaskType.SHOPPER &&
+                (it.status == BackgroundTaskStatus.QUEUED || it.status == BackgroundTaskStatus.RUNNING)
+        }
+        if (activeShopper != null) {
+            if (_shopQuery.value.isBlank()) {
+                _shopQuery.value = activeShopper.prompt
+            }
+            _shopperState.value = NeonShopperState.Loading
+        }
+
+        // 2. Apply newly finished tasks (earliest-first so multi-message order stays chronological)
+        tasks
+            .filter {
+                !it.appliedToUi &&
+                    (it.status == BackgroundTaskStatus.COMPLETED || it.status == BackgroundTaskStatus.FAILED)
+            }
+            .sortedBy { it.createdAtMs }
+            .forEach { task ->
+                when (task.type) {
+                    BackgroundTaskType.CHAT -> {
+                        if (_messages.value.none { it.id == "user_${task.id}" }) {
+                            _messages.value = _messages.value + ChatMessage(
+                                id = "user_${task.id}",
+                                isUser = true,
+                                text = task.prompt,
+                                timestampLabel = currentTimestamp()
+                            )
+                        }
+                        if (task.status == BackgroundTaskStatus.COMPLETED) {
+                            val replyText = task.resultText.orEmpty()
+                            if (replyText.isNotBlank() && _messages.value.none { it.id == "assistant_${task.id}" }) {
+                                modelHistory.add(content("user") { text(task.prompt) })
+                                modelHistory.add(content("model") { text(replyText) })
+                                chatHistoryTurns.add(BackgroundHistoryTurn("user", task.prompt))
+                                chatHistoryTurns.add(BackgroundHistoryTurn("model", replyText))
+
+                                val assistantMessage = ChatMessage(
+                                    id = "assistant_${task.id}",
+                                    isUser = false,
+                                    text = replyText,
+                                    engineUsed = task.activeEngine,
+                                    fallbackTriggered = task.fallbackTriggered,
+                                    fallbackReason = task.fallbackReason,
+                                    latencyMs = task.latencyMs,
+                                    timestampLabel = currentTimestamp()
+                                )
+                                _messages.value = _messages.value + assistantMessage
+                                _chatStreamState.value = ChatStreamState.Idle
+                                _lastFailedPrompt.value = null
+                                if (task.membershipTier == NeonMembershipTier.FREE) {
+                                    _freePromptsUsed.value = _freePromptsUsed.value + 1
+                                }
+                                val personaTitle = NeonPersona.entries
+                                    .firstOrNull { it.id == task.personaId }?.title ?: "Neon AI"
+                                recordTelemetry(
+                                    feature = "Studio Chat ($personaTitle • Background)",
+                                    engineUsed = task.activeEngine,
+                                    fallbackTriggered = task.fallbackTriggered,
+                                    detail = task.fallbackReason ?: "Delivered via WorkManager background task",
+                                    latencyMs = task.latencyMs
+                                )
+                            }
+                        } else {
+                            _chatStreamState.value = ChatStreamState.Error(
+                                message = task.errorMessage ?: "Neon AI background task failed."
+                            )
+                        }
+                    }
+
+                    BackgroundTaskType.BLUEPRINT -> {
+                        if (task.status == BackgroundTaskStatus.COMPLETED) {
+                            val blueprint = task.toStructuredBlueprintOrNull()
+                            if (blueprint != null) {
+                                if (_labPrompt.value.isBlank()) {
+                                    _labPrompt.value = task.prompt
+                                }
+                                _labUiState.value = LabUiState.Success(blueprint)
+                                if (task.membershipTier == NeonMembershipTier.FREE) {
+                                    _freePromptsUsed.value = _freePromptsUsed.value + 1
+                                }
+                                recordTelemetry(
+                                    feature = "Prompt Lab (Background JSON)",
+                                    engineUsed = task.activeEngine,
+                                    fallbackTriggered = task.fallbackTriggered,
+                                    detail = task.fallbackReason ?: "Synthesized via WorkManager background task",
+                                    latencyMs = task.latencyMs
+                                )
+                            }
+                        } else {
+                            _labUiState.value = LabUiState.Error(
+                                task.errorMessage ?: "Background blueprint synthesis failed."
+                            )
+                        }
+                    }
+
+                    BackgroundTaskType.SHOPPER -> {
+                        if (task.status == BackgroundTaskStatus.COMPLETED) {
+                            if (_shopQuery.value.isBlank()) {
+                                _shopQuery.value = task.prompt
+                            }
+                            _shopperState.value = NeonShopperState.Success(
+                                summary = task.resultText ?: "Curated picks from Gemini 4 Neon:",
+                                recommendedIds = task.recommendedIds,
+                                engineUsed = task.activeEngine,
+                                fallbackTriggered = task.fallbackTriggered,
+                                latencyMs = task.latencyMs
+                            )
+                            if (task.membershipTier == NeonMembershipTier.FREE) {
+                                _freePromptsUsed.value = _freePromptsUsed.value + 1
+                            }
+                            recordTelemetry(
+                                feature = "Neon Shop Concierge (Background)",
+                                engineUsed = task.activeEngine,
+                                fallbackTriggered = task.fallbackTriggered,
+                                detail = task.fallbackReason ?: "Curated ${task.recommendedIds.size} Neon Shop item(s)",
+                                latencyMs = task.latencyMs
+                            )
+                        } else {
+                            _shopperState.value = NeonShopperState.Error(
+                                task.errorMessage ?: "Neon Shopper background task failed."
+                            )
+                        }
+                    }
+                }
+                NeonBackgroundStore.markAppliedToUi(ctx, task.id)
+            }
+    }
+
     fun selectTab(tab: StudioTab) {
         _selectedTab.value = tab
+    }
+
+    fun openMembershipStore() {
+        _isCheckoutOpen.value = false
+        _selectedShopCategory.value = NeonShopCategory.MEMBERSHIP
+        _selectedTab.value = StudioTab.SHOP
+    }
+
+    fun isFreeLimitReached(): Boolean {
+        val limit = _membershipTier.value.freeRequestLimit ?: return false
+        return _freePromptsUsed.value >= limit
     }
 
     fun selectPersona(persona: NeonPersona) {
@@ -215,6 +521,7 @@ class NeonViewModel(
     fun clearChat() {
         _messages.value = emptyList()
         modelHistory.clear()
+        chatHistoryTurns.clear()
         _chatStreamState.value = ChatStreamState.Idle
         _lastFailedPrompt.value = null
         clearAttachedImage()
@@ -259,6 +566,48 @@ class NeonViewModel(
 
         val activePersona = _selectedPersona.value
         val activeRouting = _routingMode.value
+        val activeTier = _membershipTier.value
+        if (isFreeLimitReached()) {
+            _chatStreamState.value = ChatStreamState.Error(
+                message = "Limited non-member quota reached (${activeTier.freeRequestLimit}/${activeTier.freeRequestLimit}). Pay the $2.99 Member Pass in Neon Shop for full Gemini 4 Neon & Hydrogen access.",
+                canRetry = false
+            )
+            return
+        }
+
+        val ctx = appContext
+        if (ctx != null && _backgroundExecutionEnabled.value) {
+            val taskId = NeonAiWorker.newTaskId()
+            if (!isRetry) {
+                val updatedList = _messages.value.toMutableList()
+                if (updatedList.isNotEmpty() && updatedList.last().isUser && updatedList.last().text == effectivePrompt) {
+                    val lastUser = updatedList.removeAt(updatedList.lastIndex)
+                    updatedList.add(lastUser.copy(id = "user_$taskId"))
+                    _messages.value = updatedList
+                }
+            }
+            val initialEngine = if (activeRouting == RoutingMode.TURBO_BACKUP) {
+                EngineUsed.GEMINI_4_HYDROGEN
+            } else {
+                EngineUsed.GEMINI_4_NEON
+            }
+            _chatStreamState.value = ChatStreamState.Connecting(initialEngine)
+            NeonAiWorker.enqueueTask(
+                context = ctx,
+                record = BackgroundTaskRecord(
+                    id = taskId,
+                    type = BackgroundTaskType.CHAT,
+                    prompt = effectivePrompt,
+                    personaId = activePersona.id,
+                    routingMode = activeRouting,
+                    membershipTier = activeTier,
+                    historyTurns = chatHistoryTurns.toList()
+                ),
+                attachedBitmap = imageBitmap
+            )
+            return
+        }
+
         val initialEngine = if (activeRouting == RoutingMode.TURBO_BACKUP) {
             EngineUsed.GEMINI_4_HYDROGEN
         } else {
@@ -275,6 +624,7 @@ class NeonViewModel(
                     attachedImage = imageBitmap,
                     persona = activePersona,
                     routingMode = activeRouting,
+                    membershipTier = activeTier,
                     onStatusChange = { engineUsed, isFallback, reason ->
                         if (isFallback && reason != null) {
                             latestFailoverReason = reason
@@ -309,6 +659,8 @@ class NeonViewModel(
                     }
                 )
                 modelHistory.add(content("model") { text(replyText) })
+                chatHistoryTurns.add(BackgroundHistoryTurn("user", effectivePrompt))
+                chatHistoryTurns.add(BackgroundHistoryTurn("model", replyText))
 
                 val assistantMessage = ChatMessage(
                     id = UUID.randomUUID().toString(),
@@ -323,6 +675,9 @@ class NeonViewModel(
                 _messages.value = _messages.value + assistantMessage
                 _chatStreamState.value = ChatStreamState.Idle
                 _lastFailedPrompt.value = null
+                if (activeTier == NeonMembershipTier.FREE) {
+                    _freePromptsUsed.value = _freePromptsUsed.value + 1
+                }
 
                 recordTelemetry(
                     feature = "Studio Chat (${activePersona.title})",
@@ -358,16 +713,43 @@ class NeonViewModel(
             _labPrompt.value = customTopic
         }
 
-        _labUiState.value = LabUiState.Loading
         val activeRouting = _routingMode.value
+        val activeTier = _membershipTier.value
+        if (isFreeLimitReached()) {
+            _labUiState.value = LabUiState.Error(
+                "Limited non-member quota reached (${activeTier.freeRequestLimit}/${activeTier.freeRequestLimit}). Unlock full Prompt Lab access in Neon Shop for $2.99."
+            )
+            return
+        }
+        _labUiState.value = LabUiState.Loading
+
+        val ctx = appContext
+        if (ctx != null && _backgroundExecutionEnabled.value) {
+            NeonAiWorker.enqueueTask(
+                context = ctx,
+                record = BackgroundTaskRecord(
+                    id = NeonAiWorker.newTaskId(),
+                    type = BackgroundTaskType.BLUEPRINT,
+                    prompt = topic,
+                    personaId = _selectedPersona.value.id,
+                    routingMode = activeRouting,
+                    membershipTier = activeTier
+                )
+            )
+            return
+        }
 
         viewModelScope.launch {
             try {
                 val result = engine.generateStructuredBlueprint(
                     topic = topic,
-                    routingMode = activeRouting
+                    routingMode = activeRouting,
+                    membershipTier = activeTier
                 )
                 _labUiState.value = LabUiState.Success(result.value)
+                if (activeTier == NeonMembershipTier.FREE) {
+                    _freePromptsUsed.value = _freePromptsUsed.value + 1
+                }
                 recordTelemetry(
                     feature = "Prompt Lab (JSON Schema)",
                     engineUsed = result.engineUsed,
@@ -442,8 +824,31 @@ class NeonViewModel(
             _shopQuery.value = customQuery
         }
 
-        _shopperState.value = NeonShopperState.Loading
         val activeRouting = _routingMode.value
+        val activeTier = _membershipTier.value
+        if (isFreeLimitReached()) {
+            _shopperState.value = NeonShopperState.Error(
+                "Limited non-member quota reached (${activeTier.freeRequestLimit}/${activeTier.freeRequestLimit}). Unlock full AI access in Membership."
+            )
+            return
+        }
+        _shopperState.value = NeonShopperState.Loading
+
+        val ctx = appContext
+        if (ctx != null && _backgroundExecutionEnabled.value) {
+            NeonAiWorker.enqueueTask(
+                context = ctx,
+                record = BackgroundTaskRecord(
+                    id = NeonAiWorker.newTaskId(),
+                    type = BackgroundTaskType.SHOPPER,
+                    prompt = query,
+                    personaId = _selectedPersona.value.id,
+                    routingMode = activeRouting,
+                    membershipTier = activeTier
+                )
+            )
+            return
+        }
 
         viewModelScope.launch {
             try {
@@ -460,6 +865,9 @@ class NeonViewModel(
                     fallbackTriggered = result.fallbackTriggered,
                     latencyMs = result.latencyMs
                 )
+                if (activeTier == NeonMembershipTier.FREE) {
+                    _freePromptsUsed.value = _freePromptsUsed.value + 1
+                }
                 recordTelemetry(
                     feature = "Neon Shop Concierge",
                     engineUsed = result.engineUsed,
@@ -490,6 +898,184 @@ class NeonViewModel(
         }
     }
 
+    fun addCustomPaymentToCart(payee: String, reference: String, amountCents: Int) {
+        val cleanPayee = payee.trim()
+        if (cleanPayee.isEmpty() || amountCents <= 0) return
+        val subtitle = if (reference.isNotBlank()) {
+            "Custom payment • Ref: ${reference.trim()} (Demo)"
+        } else {
+            "Custom payment / bill item (Demo)"
+        }
+        val product = NeonProduct(
+            id = "custom_pay_${UUID.randomUUID().toString().take(8)}",
+            name = cleanPayee,
+            subtitle = subtitle,
+            category = NeonShopCategory.BILLS,
+            priceCents = amountCents,
+            badge = "CUSTOM PAY"
+        )
+        addToCart(product)
+    }
+
+    fun addCustomFlightToCart(
+        passengerName: String,
+        originCode: String,
+        destCode: String,
+        departureDate: String,
+        cabinClass: String,
+        fareCents: Int,
+        carrierCode: String = "UA"
+    ) {
+        val from = originCode.trim().uppercase().take(3)
+        val to = destCode.trim().uppercase().take(3)
+        if (from.length != 3 || to.length != 3 || fareCents <= 0) return
+        val carrier = AirlineDirectory.findByCode(carrierCode)
+        val flightNum = "${carrier.code} ${(100..899).random()}"
+        val details = FlightDetails(
+            originCode = from,
+            originCity = "$from Terminal",
+            destCode = to,
+            destCity = "$to Terminal",
+            airlineCode = carrier.code,
+            airlineName = carrier.name,
+            flightNumber = flightNum,
+            departureDate = departureDate.trim().ifEmpty { "2026-12-24" },
+            departureTime = "10:40",
+            arrivalTime = "16:15",
+            cabinClass = cabinClass,
+            terminal = "T2",
+            gate = "G${(10..38).random()}",
+            passengerName = passengerName.trim().ifEmpty { "Neon Traveler" }
+        )
+        val product = NeonProduct(
+            id = "custom_flight_${UUID.randomUUID().toString().take(8)}",
+            name = "$from → $to • ${carrier.name}",
+            subtitle = "${details.departureDate} • ${details.cabinClass} • ${details.passengerName}",
+            category = NeonShopCategory.FLIGHTS,
+            priceCents = fareCents,
+            badge = "${carrier.code} • PASS PREVIEW",
+            flightDetails = details
+        )
+        addToCart(product)
+    }
+
+    fun saveBookedAirlineTicket(
+        passengerName: String,
+        carrierCode: String,
+        flightNumber: String,
+        originCode: String,
+        destCode: String,
+        departureDate: String,
+        pnrCode: String,
+        seat: String,
+        cabinClass: String
+    ) {
+        val from = originCode.trim().uppercase().take(3)
+        val to = destCode.trim().uppercase().take(3)
+        val cleanPnr = pnrCode.trim().uppercase().filter { it.isLetterOrDigit() }.take(8)
+        if (from.length != 3 || to.length != 3 || cleanPnr.length < 4) return
+
+        val carrier = AirlineDirectory.findByCode(carrierCode)
+        val cleanFlightNum = flightNumber.trim().uppercase().ifEmpty { "${carrier.code} 101" }
+        val cleanDate = departureDate.trim().ifEmpty { "2026-12-24" }
+        val cleanPassenger = passengerName.trim().ifEmpty { "Passenger" }
+        val cleanSeat = seat.trim().uppercase().ifEmpty { "12A" }
+
+        val ticket = DemoFlightTicket(
+            ticketNumber = "${carrier.code}-PNR-$cleanPnr",
+            pnrCode = cleanPnr,
+            passengerName = cleanPassenger,
+            airlineName = carrier.name,
+            flightNumber = cleanFlightNum,
+            originCode = from,
+            originCity = from,
+            destCode = to,
+            destCity = to,
+            departureDate = cleanDate,
+            departureTime = "Scheduled",
+            arrivalTime = "Confirmed",
+            boardingTime = "See Airline",
+            terminal = "Intl",
+            gate = "Online",
+            seat = cleanSeat,
+            cabinClass = cabinClass,
+            isBookedConfirmation = true,
+            officialCheckInUrl = carrier.checkInUrl
+        )
+        val receipt = NeonOrderReceipt(
+            orderId = "AIR-$cleanPnr",
+            itemsSummary = "${carrier.name} $cleanFlightNum ($from → $to)",
+            totalCents = 0,
+            cardNetwork = "Airline Direct",
+            maskedLast4 = "PNR $cleanPnr",
+            binPrefix = carrier.code,
+            timestamp = currentTimestamp(),
+            flightTickets = listOf(ticket)
+        )
+        _orderReceipts.value = listOf(receipt) + _orderReceipts.value.take(19)
+    }
+
+    fun validateAndAddCard(
+        cardholderName: String,
+        cardNumberInput: String,
+        expiryInput: String,
+        cvcInput: String
+    ): CardValidationResult {
+        val validation = CardValidator.validate(
+            cardholderName = cardholderName,
+            cardNumberInput = cardNumberInput,
+            expiryInput = expiryInput,
+            cvcInput = cvcInput
+        )
+        if (!validation.isValid) {
+            return validation
+        }
+
+        val card = SavedCard(
+            id = "card_${UUID.randomUUID().toString().take(8)}",
+            cardholderName = cardholderName.trim(),
+            network = validation.network,
+            maskedLast4 = "•••• ${validation.last4}",
+            binPrefix = validation.binPrefix,
+            expiryLabel = expiryInput.trim(),
+            addedAt = currentTimestamp()
+        )
+        _savedCards.value = listOf(card) + _savedCards.value
+        _selectedCardId.value = card.id
+        return validation
+    }
+
+    fun selectSavedCard(cardId: String) {
+        if (_savedCards.value.any { it.id == cardId }) {
+            _selectedCardId.value = cardId
+        }
+    }
+
+    fun removeSavedCard(cardId: String) {
+        val remaining = _savedCards.value.filterNot { it.id == cardId }
+        _savedCards.value = remaining
+        if (_selectedCardId.value == cardId) {
+            _selectedCardId.value = remaining.firstOrNull()?.id
+        }
+    }
+
+    fun completeCheckoutWithSelectedCard(): Boolean {
+        val card = _savedCards.value.firstOrNull { it.id == _selectedCardId.value }
+            ?: _savedCards.value.firstOrNull()
+            ?: return false
+        val currentCart = _cartItems.value
+        if (currentCart.isEmpty()) return false
+
+        finalizeCheckoutOrder(
+            currentCart = currentCart,
+            cardholderName = card.cardholderName,
+            networkName = card.network.displayName,
+            maskedLast4 = card.maskedLast4,
+            binPrefix = card.binPrefix
+        )
+        return true
+    }
+
     fun completeNeonCheckout(
         cardholderName: String,
         cardNumberInput: String,
@@ -506,22 +1092,98 @@ class NeonViewModel(
             return validation
         }
 
-        val currentCart = _cartItems.value
+        finalizeCheckoutOrder(
+            currentCart = _cartItems.value,
+            cardholderName = cardholderName.trim().ifEmpty { "Neon Traveler" },
+            networkName = validation.network.displayName,
+            maskedLast4 = "•••• ${validation.last4}",
+            binPrefix = validation.binPrefix
+        )
+        return validation
+    }
+
+    private fun finalizeCheckoutOrder(
+        currentCart: List<CartItem>,
+        cardholderName: String,
+        networkName: String,
+        maskedLast4: String,
+        binPrefix: String
+    ) {
         val totalCents = currentCart.sumOf { it.product.priceCents * it.quantity }
         val itemsSummary = currentCart.joinToString(", ") { "${it.quantity}x ${it.product.name}" }
+        val generatedTickets = buildDemoFlightTickets(currentCart, cardholderName)
+
+        // Activate highest purchased Neon AI membership tier
+        val unlockedTier = currentCart
+            .mapNotNull { it.product.membershipTier }
+            .maxByOrNull { it.ordinal }
+        if (unlockedTier != null && unlockedTier.ordinal > _membershipTier.value.ordinal) {
+            _membershipTier.value = unlockedTier
+        }
+
         val receipt = NeonOrderReceipt(
             orderId = "NEON-${UUID.randomUUID().toString().take(6).uppercase()}",
             itemsSummary = itemsSummary,
             totalCents = totalCents,
-            cardNetwork = validation.network.displayName,
-            maskedLast4 = "•••• ${validation.last4}",
-            binPrefix = validation.binPrefix,
-            timestamp = currentTimestamp()
+            cardNetwork = networkName,
+            maskedLast4 = maskedLast4,
+            binPrefix = binPrefix,
+            timestamp = currentTimestamp(),
+            flightTickets = generatedTickets
         )
         _orderReceipts.value = listOf(receipt) + _orderReceipts.value.take(19)
         _cartItems.value = emptyList()
         _isCheckoutOpen.value = false
-        return validation
+    }
+
+    private fun buildDemoFlightTickets(
+        cart: List<CartItem>,
+        fallbackPassenger: String
+    ): List<DemoFlightTicket> {
+        val seatLetters = listOf("A", "B", "C", "D", "E", "F")
+        return buildList {
+            cart.forEach { cartItem ->
+                val flight = cartItem.product.flightDetails ?: return@forEach
+                val carrier = AirlineDirectory.findByCode(flight.airlineCode)
+                val baseRow = if (flight.cabinClass.contains("Business", ignoreCase = true) ||
+                    flight.cabinClass.contains("First", ignoreCase = true)
+                ) 3 else 14
+                val pnr = UUID.randomUUID().toString().replace("-", "").take(6).uppercase()
+                repeat(cartItem.quantity) { idx ->
+                    val seat = "${baseRow + (idx / seatLetters.size)}${seatLetters[idx % seatLetters.size]}"
+                    val ticketDigits = (100_000..999_999).random()
+                    val boardingHour = flight.departureTime.substringBefore(":").toIntOrNull() ?: 10
+                    val boardingTime = String.format(Locale.US, "%02d:55", (boardingHour - 1).coerceAtLeast(0))
+                    add(
+                        DemoFlightTicket(
+                            ticketNumber = "NEON-ETKT-$ticketDigits",
+                            pnrCode = pnr,
+                            passengerName = if (flight.passengerName == "Neon Traveler") {
+                                fallbackPassenger
+                            } else {
+                                flight.passengerName
+                            },
+                            airlineName = flight.airlineName,
+                            flightNumber = flight.flightNumber,
+                            originCode = flight.originCode,
+                            originCity = flight.originCity,
+                            destCode = flight.destCode,
+                            destCity = flight.destCity,
+                            departureDate = flight.departureDate,
+                            departureTime = flight.departureTime,
+                            arrivalTime = flight.arrivalTime,
+                            boardingTime = boardingTime,
+                            terminal = flight.terminal,
+                            gate = flight.gate,
+                            seat = seat,
+                            cabinClass = flight.cabinClass,
+                            isBookedConfirmation = false,
+                            officialCheckInUrl = carrier.checkInUrl
+                        )
+                    )
+                }
+            }
+        }
     }
 
     private fun recordTelemetry(

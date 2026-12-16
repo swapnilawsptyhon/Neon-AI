@@ -3,6 +3,7 @@ package com.example.ai
 import android.graphics.Bitmap
 import android.util.Log
 import com.example.model.EngineUsed
+import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.NeonProduct
 import com.example.model.RoutingMode
@@ -69,7 +70,10 @@ class NeonAiEngine(
     private val logWarn: (String, Throwable?) -> Unit = { msg, err -> Log.w(TAG, msg, err) }
 ) {
 
-    private val chatModelsByPersona = mutableMapOf<NeonPersona, Pair<GenerativeModel, GenerativeModel>>()
+    private val chatModelsByPersonaAndTier =
+        mutableMapOf<Pair<NeonPersona, NeonMembershipTier>, Pair<GenerativeModel, GenerativeModel>>()
+    private val blueprintModelsByTier =
+        mutableMapOf<NeonMembershipTier, Pair<GenerativeModel, GenerativeModel>>()
 
     private val blueprintSchema by lazy {
         Schema.obj(
@@ -93,19 +97,26 @@ class NeonAiEngine(
         )
     }
 
-    private val primaryBlueprintModel by lazy {
-        createBlueprintModel(
-            modelName = PRIMARY_MODEL_NAME,
-            level = ThinkingLevel.LOW
-        )
+    private fun primaryThinkingLevel(tier: NeonMembershipTier): ThinkingLevel = when (tier) {
+        NeonMembershipTier.FREE -> ThinkingLevel.LOW
+        NeonMembershipTier.PRO -> ThinkingLevel.MEDIUM
+        NeonMembershipTier.ULTRA -> ThinkingLevel.HIGH
     }
 
-    private val fallbackBlueprintModel by lazy {
-        // gemini-4-hydrogen supports LOW/MEDIUM/HIGH (rejects MINIMAL with HTTP 400); LOW minimizes latency safely.
-        createBlueprintModel(
-            modelName = FALLBACK_MODEL_NAME,
-            level = ThinkingLevel.LOW
+    private fun getOrCreateBlueprintModels(
+        tier: NeonMembershipTier
+    ): Pair<GenerativeModel, GenerativeModel> = blueprintModelsByTier.getOrPut(tier) {
+        val primary = createBlueprintModel(
+            modelName = PRIMARY_MODEL_NAME,
+            level = primaryThinkingLevel(tier),
+            maxTokens = tier.blueprintMaxTokens
         )
+        val fallback = createBlueprintModel(
+            modelName = FALLBACK_MODEL_NAME,
+            level = ThinkingLevel.LOW,
+            maxTokens = tier.blueprintMaxTokens
+        )
+        primary to fallback
     }
 
     private val shopConciergeSchema by lazy {
@@ -149,10 +160,14 @@ class NeonAiEngine(
     private fun createChatModel(
         modelName: String,
         level: ThinkingLevel,
-        systemPrompt: String
+        systemPrompt: String,
+        maxTokens: Int?
     ): GenerativeModel = Firebase.ai.generativeModel(
         modelName = modelName,
         generationConfig = generationConfig {
+            if (maxTokens != null) {
+                maxOutputTokens = maxTokens
+            }
             thinkingConfig = thinkingConfig {
                 thinkingLevel = level
             }
@@ -164,13 +179,14 @@ class NeonAiEngine(
 
     private fun createBlueprintModel(
         modelName: String,
-        level: ThinkingLevel
+        level: ThinkingLevel,
+        maxTokens: Int
     ): GenerativeModel = Firebase.ai.generativeModel(
         modelName = modelName,
         generationConfig = generationConfig {
             responseMimeType = "application/json"
             responseSchema = blueprintSchema
-            maxOutputTokens = 4096
+            maxOutputTokens = maxTokens
             thinkingConfig = thinkingConfig {
                 thinkingLevel = level
             }
@@ -182,17 +198,28 @@ class NeonAiEngine(
         }
     )
 
-    private fun getOrCreatePersonaModels(persona: NeonPersona): Pair<GenerativeModel, GenerativeModel> {
-        return chatModelsByPersona.getOrPut(persona) {
+    private fun getOrCreatePersonaModels(
+        persona: NeonPersona,
+        tier: NeonMembershipTier
+    ): Pair<GenerativeModel, GenerativeModel> {
+        return chatModelsByPersonaAndTier.getOrPut(persona to tier) {
+            val tierInstruction = when (tier) {
+                NeonMembershipTier.FREE -> "${persona.systemInstruction}\n[Limited Preview Tier: keep answers brief and concise.]"
+                NeonMembershipTier.PRO -> "${persona.systemInstruction}\n[Neon Member Full Access: provide complete, detailed architectural depth and unthrottled output.]"
+                NeonMembershipTier.ULTRA -> "${persona.systemInstruction}\n[Neon Ultra Full Access: deliver maximum frontier reasoning, exhaustive trade-offs, and full production-ready detail.]"
+            }
+            val chatTokenCap = if (tier == NeonMembershipTier.FREE) 768 else null
             val primary = createChatModel(
                 modelName = PRIMARY_MODEL_NAME,
-                level = ThinkingLevel.LOW,
-                systemPrompt = persona.systemInstruction
+                level = primaryThinkingLevel(tier),
+                systemPrompt = tierInstruction,
+                maxTokens = chatTokenCap
             )
             val fallback = createChatModel(
                 modelName = FALLBACK_MODEL_NAME,
                 level = ThinkingLevel.LOW,
-                systemPrompt = persona.systemInstruction
+                systemPrompt = tierInstruction,
+                maxTokens = chatTokenCap
             )
             primary to fallback
         }
@@ -331,10 +358,11 @@ class NeonAiEngine(
         attachedImage: Bitmap?,
         persona: NeonPersona,
         routingMode: RoutingMode,
+        membershipTier: NeonMembershipTier = NeonMembershipTier.FREE,
         onStatusChange: (EngineUsed, Boolean, String?) -> Unit,
         onChunkText: (String, EngineUsed, Boolean, String?) -> Unit
     ): EngineExecutionResult<String> {
-        val (primary, fallback) = getOrCreatePersonaModels(persona)
+        val (primary, fallback) = getOrCreatePersonaModels(persona, membershipTier)
         val promptContent = content("user") {
             if (attachedImage != null) {
                 image(attachedImage)
@@ -369,16 +397,18 @@ class NeonAiEngine(
 
     suspend fun generateStructuredBlueprint(
         topic: String,
-        routingMode: RoutingMode
+        routingMode: RoutingMode,
+        membershipTier: NeonMembershipTier = NeonMembershipTier.FREE
     ): EngineExecutionResult<StructuredBlueprint> {
+        val (primaryBlueprint, fallbackBlueprint) = getOrCreateBlueprintModels(membershipTier)
         val prompt = """
             Create an actionable, futuristic Neon Blueprint for the following request:
             "$topic"
         """.trimIndent()
 
         val result = runWithNeonFallback(
-            primary = primaryBlueprintModel,
-            fallback = fallbackBlueprintModel,
+            primary = primaryBlueprint,
+            fallback = fallbackBlueprint,
             routingMode = routingMode
         ) { model, _ ->
             val buffer = StringBuilder()

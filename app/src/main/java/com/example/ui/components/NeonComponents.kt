@@ -63,6 +63,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.model.ChatMessage
 import com.example.model.EngineUsed
+import com.example.model.NeonMembershipTier
 import com.example.model.RoutingMode
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
@@ -172,11 +173,24 @@ fun NeonAuroraBackground(
 @Composable
 fun NeonTopHeader(
     routingMode: RoutingMode,
+    membershipTier: NeonMembershipTier,
+    freePromptsUsed: Int,
     showNewChatAction: Boolean,
     onNewChat: () -> Unit,
     onOpenEngine: () -> Unit,
+    onOpenMembership: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val tierColor = when (membershipTier) {
+        NeonMembershipTier.FREE -> NeonAmber
+        NeonMembershipTier.PRO -> NeonMint
+        NeonMembershipTier.ULTRA -> NeonMagenta
+    }
+    val tierPillText = when (val limit = membershipTier.freeRequestLimit) {
+        null -> membershipTier.badge
+        else -> "FREE ${(limit - freePromptsUsed).coerceAtLeast(0)}/$limit"
+    }
+
     Surface(
         modifier = modifier.fillMaxWidth(),
         color = CyberSurface.copy(alpha = 0.86f),
@@ -223,13 +237,15 @@ fun NeonTopHeader(
                 Spacer(modifier = Modifier.width(12.dp))
 
                 Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Text(
                             text = stringResource(R.string.brand_title),
                             style = MaterialTheme.typography.titleLarge,
                             color = StarlightWhite
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
                         Surface(
                             shape = RoundedCornerShape(50),
                             color = NeonCyan.copy(alpha = 0.14f),
@@ -246,6 +262,21 @@ fun NeonTopHeader(
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NeonCyan,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = tierColor.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, tierColor.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .clickable(onClick = onOpenMembership)
+                                .testTag("header_membership_pill")
+                        ) {
+                            Text(
+                                text = tierPillText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tierColor,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
@@ -273,6 +304,55 @@ fun NeonTopHeader(
                         tint = NeonCyan
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun NeonAccessQuotaBanner(
+    membershipTier: NeonMembershipTier,
+    freePromptsUsed: Int,
+    onUpgradeClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val limit = membershipTier.freeRequestLimit ?: return
+    val remaining = (limit - freePromptsUsed).coerceAtLeast(0)
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = CyberSurfaceElevated.copy(alpha = 0.9f),
+        border = BorderStroke(1.dp, NeonAmber.copy(alpha = 0.5f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Limited Non-Member Access ($remaining/$limit left)",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = NeonAmber
+                )
+                Text(
+                    text = "Pay $2.99 in Membership for full Gemini 4 Neon & Hydrogen access.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MistSlate
+                )
+            }
+            Button(
+                onClick = onUpgradeClick,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = NeonAmber,
+                    contentColor = ObsidianVoid
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("banner_upgrade_button")
+            ) {
+                Text("Unlock")
             }
         }
     }

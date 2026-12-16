@@ -46,7 +46,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.LabUiState
+import com.example.model.NeonMembershipTier
 import com.example.model.StructuredBlueprint
+import com.example.ui.components.NeonAccessQuotaBanner
 import com.example.ui.components.NeonEngineBadge
 import com.example.ui.components.NeonErrorBanner
 import com.example.ui.theme.CyberSurface
@@ -72,10 +74,14 @@ private val labQuickTopics = listOf(
 fun PromptLabScreen(
     prompt: String,
     uiState: LabUiState,
+    membershipTier: NeonMembershipTier,
+    freePromptsUsed: Int,
     onPromptChange: (String) -> Unit,
     onGenerate: (String?) -> Unit,
     onSendToChat: (String) -> Unit,
-    modifier: Modifier = Modifier
+    onUpgradeClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    backgroundExecutionEnabled: Boolean = true
 ) {
     Box(
         modifier = modifier.fillMaxSize(),
@@ -110,6 +116,16 @@ fun PromptLabScreen(
                         text = "Synthesizes strict JSON blueprints via Gemini 4 Neon with automatic Gemini 4 Hydrogen backup.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MistSlate
+                    )
+                }
+            }
+
+            if (membershipTier == NeonMembershipTier.FREE) {
+                item {
+                    NeonAccessQuotaBanner(
+                        membershipTier = membershipTier,
+                        freePromptsUsed = freePromptsUsed,
+                        onUpgradeClick = onUpgradeClick
                     )
                 }
             }
@@ -275,7 +291,11 @@ fun PromptLabScreen(
                                         color = StarlightWhite
                                     )
                                     Text(
-                                        text = "Gemini 4 Hydrogen backup will take over automatically if primary errors, times out, or throttles.",
+                                        text = if (backgroundExecutionEnabled) {
+                                            "Gemini 4 Neon & Hydrogen stay active in background — safe to leave app or switch to a website."
+                                        } else {
+                                            "Gemini 4 Hydrogen backup will take over automatically if primary errors, times out, or throttles."
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MistSlate
                                     )

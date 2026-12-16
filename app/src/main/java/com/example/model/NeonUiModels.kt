@@ -3,19 +3,102 @@ package com.example.model
 import android.graphics.Bitmap
 import android.net.Uri
 
+import com.example.commerce.CardNetwork
+
 enum class StudioTab {
     STUDIO,
     SHOP,
+    CARDS,
     LAB,
     ENGINE
 }
 
+enum class NeonMembershipTier(
+    val label: String,
+    val badge: String,
+    val blueprintMaxTokens: Int,
+    val freeRequestLimit: Int?,
+    val perkSummary: String
+) {
+    FREE(
+        label = "Limited Access",
+        badge = "LIMITED 5/DAY",
+        blueprintMaxTokens = 2048,
+        freeRequestLimit = 5,
+        perkSummary = "Non-member limit: 5 free prompts across Gemini 4 Neon & Hydrogen • Upgrade for full access"
+    ),
+    PRO(
+        label = "Neon AI Member",
+        badge = "MEMBER FULL",
+        blueprintMaxTokens = 6144,
+        freeRequestLimit = null,
+        perkSummary = "Unlimited Gemini 4 Neon (Thinking MEDIUM) & Hydrogen • Full outputs ($2.99 pass)"
+    ),
+    ULTRA(
+        label = "Neon AI Ultra",
+        badge = "ULTRA FULL",
+        blueprintMaxTokens = 8192,
+        freeRequestLimit = null,
+        perkSummary = "Unlimited Gemini 4 Neon (Thinking HIGH) & Hydrogen • 8K blueprints ($4.99 pass)"
+    )
+}
+
+data class SavedCard(
+    val id: String,
+    val cardholderName: String,
+    val network: CardNetwork,
+    val maskedLast4: String,
+    val binPrefix: String,
+    val expiryLabel: String,
+    val addedAt: String
+)
+
 enum class NeonShopCategory(val label: String) {
     ALL("All"),
-    DROPS("Neon Drops"),
-    GEAR("Core Gear"),
-    PACKS("Neural Packs")
+    MEMBERSHIP("Membership"),
+    PACKS("Digital Packs"),
+    BILLS("Bills & Pay"),
+    FLIGHTS("Flights")
 }
+
+data class FlightDetails(
+    val originCode: String,
+    val originCity: String,
+    val destCode: String,
+    val destCity: String,
+    val airlineCode: String,
+    val airlineName: String,
+    val flightNumber: String,
+    val departureDate: String,
+    val departureTime: String,
+    val arrivalTime: String,
+    val cabinClass: String,
+    val terminal: String,
+    val gate: String,
+    val passengerName: String = "Neon Traveler"
+)
+
+data class DemoFlightTicket(
+    val ticketNumber: String,
+    val pnrCode: String,
+    val passengerName: String,
+    val airlineName: String,
+    val flightNumber: String,
+    val originCode: String,
+    val originCity: String,
+    val destCode: String,
+    val destCity: String,
+    val departureDate: String,
+    val departureTime: String,
+    val arrivalTime: String,
+    val boardingTime: String,
+    val terminal: String,
+    val gate: String,
+    val seat: String,
+    val cabinClass: String,
+    val isBookedConfirmation: Boolean = false,
+    val officialCheckInUrl: String? = null
+)
 
 data class NeonProduct(
     val id: String,
@@ -23,7 +106,9 @@ data class NeonProduct(
     val subtitle: String,
     val category: NeonShopCategory,
     val priceCents: Int,
-    val badge: String
+    val badge: String,
+    val flightDetails: FlightDetails? = null,
+    val membershipTier: NeonMembershipTier? = null
 )
 
 data class CartItem(
@@ -38,7 +123,8 @@ data class NeonOrderReceipt(
     val cardNetwork: String,
     val maskedLast4: String,
     val binPrefix: String,
-    val timestamp: String
+    val timestamp: String,
+    val flightTickets: List<DemoFlightTicket> = emptyList()
 )
 
 sealed interface NeonShopperState {

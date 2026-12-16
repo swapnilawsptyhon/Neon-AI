@@ -38,12 +38,6 @@ enum class CardNetwork(
         cvcLength = 3,
         maxDigits = 19
     ),
-    DINERS_CLUB(
-        displayName = "Diners Club",
-        validLengths = setOf(14),
-        cvcLength = 3,
-        maxDigits = 14
-    ),
     UNIONPAY(
         displayName = "UnionPay",
         validLengths = setOf(16, 17, 18, 19),
@@ -102,9 +96,6 @@ object CardValidator {
                 (prefix3 != null && prefix3 in 644..649) ||
                 (prefix6 != null && prefix6 in 622126..622925) -> CardNetwork.DISCOVER
             prefix4 != null && prefix4 in 3528..3589 -> CardNetwork.JCB
-            (prefix3 != null && prefix3 in 300..305) ||
-                digits.startsWith("36") ||
-                digits.startsWith("38") -> CardNetwork.DINERS_CLUB
             digits.startsWith("62") -> CardNetwork.UNIONPAY
             else -> CardNetwork.UNKNOWN
         }

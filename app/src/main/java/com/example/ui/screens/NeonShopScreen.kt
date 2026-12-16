@@ -23,26 +23,21 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AirplanemodeActive
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bolt
-import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CreditCard
-import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.ShoppingBag
-import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -62,28 +57,33 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.commerce.CardNetwork
-import com.example.commerce.CardValidator
 import com.example.model.CartItem
+import com.example.model.NeonMembershipTier
 import com.example.model.NeonOrderReceipt
 import com.example.model.NeonProduct
 import com.example.model.NeonShopCategory
 import com.example.model.NeonShopperState
+import com.example.model.SavedCard
+import com.example.travel.AirlineDirectory
+import com.example.ui.components.NeonCheckoutPane
 import com.example.ui.components.NeonEngineBadge
 import com.example.ui.components.NeonErrorBanner
+import com.example.ui.components.NeonFlightBuilderCard
+import com.example.ui.components.NeonPayAnythingComposerCard
+import com.example.ui.components.NeonReceiptCard
+import com.example.ui.components.formatNeonPrice
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
 import com.example.ui.theme.CyberSurfaceHigh
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MistSlate
-import com.example.ui.theme.NeonAmber
 import com.example.ui.theme.NeonCoral
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.NeonMagenta
@@ -92,19 +92,27 @@ import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.StarlightWhite
 import com.example.ui.theme.SubtleOutline
 import com.example.ui.theme.Ultraviolet
-import java.util.Locale
 
 private val neonQuickQueries = listOf(
-    "Late-night coding desk setup",
-    "Gemini 4 Neon shaders & prompts",
-    "Neon hardware & collectibles"
+    "Neon AI Ultra membership",
+    "Flight to Tokyo + pass",
+    "Pay fiber & electric bills"
 )
+
+private enum class QuickComposerMode {
+    NONE,
+    CUSTOM_BILL,
+    CUSTOM_FLIGHT
+}
 
 @Composable
 fun NeonShopScreen(
     catalog: List<NeonProduct>,
     selectedCategory: NeonShopCategory,
+    membershipTier: NeonMembershipTier,
     cartItems: List<CartItem>,
+    savedCards: List<SavedCard>,
+    selectedCardId: String?,
     isCheckoutOpen: Boolean,
     orderReceipts: List<NeonOrderReceipt>,
     shopQuery: String,
@@ -114,15 +122,22 @@ fun NeonShopScreen(
     onAskShopper: (String?) -> Unit,
     onAddRecommended: (List<String>) -> Unit,
     onAddToCart: (NeonProduct) -> Unit,
+    onAddCustomPayment: (String, String, Int) -> Unit,
+    onAddCustomFlight: (String, String, String, String, String, Int, String) -> Unit,
+    onSaveBookedTicket: (String, String, String, String, String, String, String, String, String) -> Unit,
     onUpdateCartQuantity: (String, Int) -> Unit,
+    onSelectSavedCard: (String) -> Unit,
+    onOpenCardsTab: () -> Unit,
     onOpenCheckout: (Boolean) -> Unit,
-    onCompleteCheckout: (String, String, String, String) -> Boolean,
+    onCompleteCheckout: () -> Boolean,
     onPurchaseCompleted: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     BackHandler(enabled = isCheckoutOpen) {
         onOpenCheckout(false)
     }
+
+    var quickComposer by remember { mutableStateOf(QuickComposerMode.NONE) }
 
     val totalCount = remember(cartItems) { cartItems.sumOf { it.quantity } }
     val totalCents = remember(cartItems) { cartItems.sumOf { it.product.priceCents * it.quantity } }
@@ -136,7 +151,11 @@ fun NeonShopScreen(
             NeonCheckoutPane(
                 cartItems = cartItems,
                 totalCents = totalCents,
+                savedCards = savedCards,
+                selectedCardId = selectedCardId,
                 onBack = { onOpenCheckout(false) },
+                onSelectCard = onSelectSavedCard,
+                onOpenCardsTab = onOpenCardsTab,
                 onUpdateQuantity = onUpdateCartQuantity,
                 onCompleteCheckout = onCompleteCheckout,
                 onPurchaseCompleted = onPurchaseCompleted,
@@ -162,7 +181,6 @@ fun NeonShopScreen(
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    // Page Title matching EngineMonitorScreen
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
@@ -189,12 +207,13 @@ fun NeonShopScreen(
                         }
                     }
 
-                    // Gemini 4 Neon Flagship Hero Card (matching Gemini 4 Neon page aesthetic)
                     item {
-                        Gemini4NeonShopHeroCard()
+                        Gemini4NeonShopHeroCard(
+                            membershipTier = membershipTier,
+                            onOpenCardsTab = onOpenCardsTab
+                        )
                     }
 
-                    // Gemini 4 Neon AI Personal Shopper Card
                     item {
                         NeonShopperCard(
                             query = shopQuery,
@@ -206,11 +225,10 @@ fun NeonShopScreen(
                         )
                     }
 
-                    // Section header + Category chips
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
-                                text = "NEON CATALOG",
+                                text = "DIGITAL CATALOG • MEMBERSHIP, BILLS & FLIGHTS",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = NeonCyan
                             )
@@ -242,13 +260,88 @@ fun NeonShopScreen(
                                     )
                                 }
                             }
+
+                            if (selectedCategory == NeonShopCategory.ALL) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            quickComposer = if (quickComposer == QuickComposerMode.CUSTOM_BILL) {
+                                                QuickComposerMode.NONE
+                                            } else {
+                                                QuickComposerMode.CUSTOM_BILL
+                                            }
+                                        },
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (quickComposer == QuickComposerMode.CUSTOM_BILL) NeonMint else SubtleOutline
+                                        ),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = if (quickComposer == QuickComposerMode.CUSTOM_BILL) NeonMint else MistSlate
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("toggle_custom_bill_button")
+                                    ) {
+                                        Text("Pay Any Bill")
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            quickComposer = if (quickComposer == QuickComposerMode.CUSTOM_FLIGHT) {
+                                                QuickComposerMode.NONE
+                                            } else {
+                                                QuickComposerMode.CUSTOM_FLIGHT
+                                            }
+                                        },
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (quickComposer == QuickComposerMode.CUSTOM_FLIGHT) NeonCyan else SubtleOutline
+                                        ),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = if (quickComposer == QuickComposerMode.CUSTOM_FLIGHT) NeonCyan else MistSlate
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("toggle_custom_flight_button")
+                                    ) {
+                                        Text("Book Flight Pass")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (selectedCategory == NeonShopCategory.BILLS ||
+                        (selectedCategory == NeonShopCategory.ALL && quickComposer == QuickComposerMode.CUSTOM_BILL)
+                    ) {
+                        item(key = "custom_bill_composer") {
+                            NeonPayAnythingComposerCard(onAddCustomPayment = onAddCustomPayment)
+                        }
+                    }
+
+                    if (selectedCategory == NeonShopCategory.FLIGHTS ||
+                        (selectedCategory == NeonShopCategory.ALL && quickComposer == QuickComposerMode.CUSTOM_FLIGHT)
+                    ) {
+                        item(key = "custom_flight_composer") {
+                            NeonFlightBuilderCard(
+                                onAddCustomFlight = onAddCustomFlight,
+                                onSaveBookedTicket = onSaveBookedTicket
+                            )
                         }
                     }
 
                     items(filteredCatalog, key = { it.id }) { product ->
+                        val unlockedAlready = product.membershipTier != null &&
+                            membershipTier.ordinal >= product.membershipTier.ordinal
                         NeonProductCard(
                             product = product,
                             quantityInCart = cartQtyById[product.id] ?: 0,
+                            isActiveMembership = unlockedAlready,
                             onAdd = { onAddToCart(product) },
                             onDelta = { delta -> onUpdateCartQuantity(product.id, delta) }
                         )
@@ -257,7 +350,7 @@ fun NeonShopScreen(
                     if (orderReceipts.isNotEmpty()) {
                         item {
                             Text(
-                                text = "NEON ORDER TELEMETRY",
+                                text = "RECEIPTS & DEMO FLIGHT TICKETS",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = NeonMint,
                                 modifier = Modifier.padding(top = 4.dp)
@@ -295,7 +388,7 @@ fun NeonShopScreen(
                                     color = StarlightWhite
                                 )
                                 Text(
-                                    text = formatPrice(totalCents),
+                                    text = formatNeonPrice(totalCents),
                                     style = MaterialTheme.typography.titleMedium.copy(
                                         fontFamily = JetBrainsMonoFontFamily
                                     ),
@@ -330,7 +423,15 @@ fun NeonShopScreen(
 }
 
 @Composable
-private fun Gemini4NeonShopHeroCard() {
+private fun Gemini4NeonShopHeroCard(
+    membershipTier: NeonMembershipTier,
+    onOpenCardsTab: () -> Unit
+) {
+    val tierAccent = when (membershipTier) {
+        NeonMembershipTier.FREE -> MistSlate
+        NeonMembershipTier.PRO -> NeonCyan
+        NeonMembershipTier.ULTRA -> NeonMagenta
+    }
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = CyberSurfaceElevated.copy(alpha = 0.92f),
@@ -347,8 +448,7 @@ private fun Gemini4NeonShopHeroCard() {
                 painter = painterResource(id = R.drawable.img_neon_hero_1797298814272),
                 contentDescription = stringResource(R.string.cd_hero_banner),
                 contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .matchParentSize()
+                modifier = Modifier.matchParentSize()
             )
             Box(
                 modifier = Modifier
@@ -388,7 +488,7 @@ private fun Gemini4NeonShopHeroCard() {
                                 modifier = Modifier.size(14.dp)
                             )
                             Text(
-                                text = "GEMINI 4 NEON FLAGSHIP",
+                                text = "GEMINI 4 NEON STOREFRONT",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NeonCyan
                             )
@@ -397,13 +497,13 @@ private fun Gemini4NeonShopHeroCard() {
 
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = NeonMint.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.5f))
+                        color = tierAccent.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, tierAccent.copy(alpha = 0.55f))
                     ) {
                         Text(
-                            text = "BIN/IIN • NO LUHN",
+                            text = membershipTier.badge,
                             style = MaterialTheme.typography.labelSmall,
-                            color = NeonMint,
+                            color = tierAccent,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
@@ -411,12 +511,12 @@ private fun Gemini4NeonShopHeroCard() {
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "Neon Core Hardware & Neural Packs",
+                        text = "Neon Membership, Bills & Flights",
                         style = MaterialTheme.typography.headlineSmall,
                         color = StarlightWhite
                     )
                     Text(
-                        text = "Powered by gemini-4-neon (55s) with gemini-4-hydrogen (1m) backup failover.",
+                        text = membershipTier.perkSummary,
                         style = MaterialTheme.typography.bodySmall,
                         color = MistSlate
                     )
@@ -426,24 +526,32 @@ private fun Gemini4NeonShopHeroCard() {
                     shape = RoundedCornerShape(14.dp),
                     color = CyberSurface.copy(alpha = 0.88f),
                     border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.35f)),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenCardsTab)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Memory,
-                            contentDescription = null,
-                            tint = NeonMint,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "gemini-4-neon • ThinkingLevel.LOW • Active Storefront Core",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = NeonMint
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.CreditCard,
+                                contentDescription = null,
+                                tint = NeonMint,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Manage & validate payment cards in the Cards section",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonMint
+                            )
+                        }
                     }
                 }
             }
@@ -621,15 +729,27 @@ private fun NeonShopperCard(
 private fun NeonProductCard(
     product: NeonProduct,
     quantityInCart: Int,
+    isActiveMembership: Boolean,
     onAdd: () -> Unit,
     onDelta: (Int) -> Unit
 ) {
+    val itemIcon = when (product.category) {
+        NeonShopCategory.MEMBERSHIP -> Icons.Outlined.Verified
+        NeonShopCategory.BILLS -> Icons.AutoMirrored.Outlined.ReceiptLong
+        NeonShopCategory.FLIGHTS -> Icons.Outlined.AirplanemodeActive
+        else -> Icons.Outlined.Bolt
+    }
+
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = CyberSurfaceElevated.copy(alpha = 0.92f),
         border = BorderStroke(
             1.dp,
-            if (quantityInCart > 0) NeonCyan.copy(alpha = 0.65f) else SubtleOutline
+            when {
+                isActiveMembership -> NeonMint.copy(alpha = 0.7f)
+                quantityInCart > 0 -> NeonCyan.copy(alpha = 0.65f)
+                else -> SubtleOutline
+            }
         ),
         modifier = Modifier
             .fillMaxWidth()
@@ -648,13 +768,9 @@ private fun NeonProductCard(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = if (product.category == NeonShopCategory.GEAR) {
-                        Icons.Outlined.Memory
-                    } else {
-                        Icons.Outlined.Bolt
-                    },
+                    imageVector = itemIcon,
                     contentDescription = null,
-                    tint = NeonCyan,
+                    tint = if (isActiveMembership) NeonMint else NeonCyan,
                     modifier = Modifier.size(20.dp)
                 )
             }
@@ -673,14 +789,14 @@ private fun NeonProductCard(
                         border = BorderStroke(1.dp, Ultraviolet.copy(alpha = 0.5f))
                     ) {
                         Text(
-                            text = product.badge,
+                            text = if (isActiveMembership) "ACTIVE" else product.badge,
                             style = MaterialTheme.typography.labelSmall,
-                            color = NeonCyan,
+                            color = if (isActiveMembership) NeonMint else NeonCyan,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
                     Text(
-                        text = formatPrice(product.priceCents),
+                        text = formatNeonPrice(product.priceCents),
                         style = MaterialTheme.typography.titleSmall.copy(
                             fontFamily = JetBrainsMonoFontFamily
                         ),
@@ -698,9 +814,54 @@ private fun NeonProductCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MistSlate
                 )
+                val flight = product.flightDetails
+                if (flight != null) {
+                    val context = LocalContext.current
+                    val carrier = AirlineDirectory.findByCode(flight.airlineCode)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val url = AirlineDirectory.buildGoogleFlightsUrl(
+                                    originCode = flight.originCode,
+                                    destCode = flight.destCode,
+                                    departureDate = flight.departureDate,
+                                    cabinClass = flight.cabinClass,
+                                    carrierCode = flight.airlineCode
+                                )
+                                AirlineDirectory.openHttpsUrl(context, url)
+                            },
+                            border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.5f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonCyan),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Text("Live Search")
+                        }
+                        OutlinedButton(
+                            onClick = { AirlineDirectory.openHttpsUrl(context, carrier.bookingUrl) },
+                            border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.5f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonMint),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Text("Open ${carrier.code}")
+                        }
+                    }
+                }
             }
 
-            if (quantityInCart == 0) {
+            if (isActiveMembership) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = NeonMint.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.55f))
+                ) {
+                    Text(
+                        text = "Unlocked",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = NeonMint,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    )
+                }
+            } else if (quantityInCart == 0) {
                 Button(
                     onClick = onAdd,
                     colors = ButtonDefaults.buttonColors(
@@ -759,468 +920,3 @@ private fun NeonProductCard(
         }
     }
 }
-
-@Composable
-private fun NeonCheckoutPane(
-    cartItems: List<CartItem>,
-    totalCents: Int,
-    onBack: () -> Unit,
-    onUpdateQuantity: (String, Int) -> Unit,
-    onCompleteCheckout: (String, String, String, String) -> Boolean,
-    onPurchaseCompleted: (String) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    var cardholderName by remember { mutableStateOf("") }
-    var cardNumber by remember { mutableStateOf("") }
-    var expiry by remember { mutableStateOf("") }
-    var cvc by remember { mutableStateOf("") }
-    var submittedError by remember { mutableStateOf<String?>(null) }
-
-    val validation = remember(cardholderName, cardNumber, expiry, cvc) {
-        CardValidator.validate(
-            cardholderName = cardholderName,
-            cardNumberInput = cardNumber,
-            expiryInput = expiry,
-            cvcInput = cvc
-        )
-    }
-
-    LazyColumn(
-        modifier = modifier,
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        item {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("checkout_back_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "Back to Neon Shop",
-                        tint = NeonCyan
-                    )
-                }
-                Column {
-                    Text(
-                        text = "Neon Checkout & Card Validator",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = StarlightWhite
-                    )
-                    Text(
-                        text = "Demo checkout • BIN/IIN & structure check (No Luhn check)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = NeonAmber
-                    )
-                }
-            }
-        }
-
-        // Order Bag Summary
-        item {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = CyberSurfaceElevated.copy(alpha = 0.92f),
-                border = BorderStroke(1.dp, SubtleOutline),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "NEON BAG SUMMARY",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = NeonCyan
-                    )
-                    cartItems.forEach { item ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = item.product.name,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = StarlightWhite
-                                )
-                                Text(
-                                    text = "${item.quantity} × ${formatPrice(item.product.priceCents)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MistSlate
-                                )
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(
-                                    onClick = { onUpdateQuantity(item.product.id, -1) },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Remove,
-                                        contentDescription = "Remove one",
-                                        tint = NeonCoral
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { onUpdateQuantity(item.product.id, 1) },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Add,
-                                        contentDescription = "Add one",
-                                        tint = NeonCyan
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    HorizontalDivider(color = SubtleOutline)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Total",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = StarlightWhite
-                        )
-                        Text(
-                            text = formatPrice(totalCents),
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontFamily = JetBrainsMonoFontFamily
-                            ),
-                            color = NeonMint,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-        }
-
-        // Card Input Form
-        item {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = CyberSurfaceElevated.copy(alpha = 0.94f),
-                border = BorderStroke(
-                    1.dp,
-                    Brush.horizontalGradient(listOf(NeonCyan.copy(alpha = 0.55f), NeonMagenta.copy(alpha = 0.55f)))
-                ),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "CARD DETAILS",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = NeonCyan
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = if (validation.network == CardNetwork.UNKNOWN) {
-                                CyberSurface
-                            } else {
-                                NeonMint.copy(alpha = 0.14f)
-                            },
-                            border = BorderStroke(
-                                1.dp,
-                                if (validation.network == CardNetwork.UNKNOWN) SubtleOutline else NeonMint
-                            )
-                        ) {
-                            Text(
-                                text = validation.network.displayName.uppercase(),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (validation.network == CardNetwork.UNKNOWN) MistSlate else NeonMint,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = cardholderName,
-                        onValueChange = {
-                            cardholderName = it
-                            submittedError = null
-                        },
-                        label = { Text("Cardholder Name") },
-                        singleLine = true,
-                        colors = neonFieldColors(),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("cardholder_input")
-                    )
-
-                    OutlinedTextField(
-                        value = cardNumber,
-                        onValueChange = { raw ->
-                            cardNumber = CardValidator.formatCardNumber(raw)
-                            submittedError = null
-                        },
-                        label = { Text("Card Number (BIN/IIN validated, no Luhn)") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        colors = neonFieldColors(),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("card_number_input")
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = expiry,
-                            onValueChange = { raw ->
-                                val digits = raw.filter { it.isDigit() }.take(4)
-                                expiry = if (digits.length > 2) {
-                                    "${digits.take(2)}/${digits.drop(2)}"
-                                } else {
-                                    digits
-                                }
-                                submittedError = null
-                            },
-                            label = { Text("MM/YY") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            colors = neonFieldColors(),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("card_expiry_input")
-                        )
-
-                        OutlinedTextField(
-                            value = cvc,
-                            onValueChange = { raw ->
-                                cvc = raw.filter { it.isDigit() }.take(validation.network.cvcLength)
-                                submittedError = null
-                            },
-                            label = { Text("CVC (${validation.network.cvcLength} digits)") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            colors = neonFieldColors(),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("card_cvc_input")
-                        )
-                    }
-                }
-            }
-        }
-
-        // Live Non-Luhn Card Validator Breakdown
-        item {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = CyberSurface.copy(alpha = 0.92f),
-                border = BorderStroke(
-                    1.dp,
-                    if (validation.isValid) NeonMint.copy(alpha = 0.65f) else SubtleOutline
-                ),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.VerifiedUser,
-                                contentDescription = null,
-                                tint = if (validation.isValid) NeonMint else NeonCyan,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = "CARD VALIDATOR",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (validation.isValid) NeonMint else NeonCyan
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = NeonAmber.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, NeonAmber.copy(alpha = 0.5f))
-                        ) {
-                            Text(
-                                text = "NO LUHN CHECK",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = NeonAmber,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
-                    }
-
-                    validation.checks.forEach { check ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (check.passed) {
-                                    Icons.Outlined.CheckCircle
-                                } else {
-                                    Icons.Outlined.ErrorOutline
-                                },
-                                contentDescription = null,
-                                tint = if (check.passed) NeonMint else MistSlate.copy(alpha = 0.7f),
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = check.label,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (check.passed) StarlightWhite else MistSlate
-                                )
-                                Text(
-                                    text = check.detail,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (check.passed) NeonMint.copy(alpha = 0.9f) else MistSlate
-                                )
-                            }
-                        }
-                    }
-
-                    if (!submittedError.isNullOrBlank()) {
-                        Text(
-                            text = submittedError!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = NeonCoral
-                        )
-                    }
-
-                    Button(
-                        onClick = {
-                            val ok = onCompleteCheckout(cardholderName, cardNumber, expiry, cvc)
-                            if (ok) {
-                                cardholderName = ""
-                                cardNumber = ""
-                                expiry = ""
-                                cvc = ""
-                                submittedError = null
-                                onPurchaseCompleted("Neon order confirmed via ${validation.network.displayName}")
-                            } else {
-                                submittedError = validation.summaryError ?: "Check card fields above."
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (validation.isValid) NeonMint else NeonCyan,
-                            contentColor = ObsidianVoid
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                            .testTag("complete_purchase_button")
-                    ) {
-                        Text(
-                            text = "${stringResource(R.string.neon_complete_purchase)} • ${formatPrice(totalCents)}",
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun NeonReceiptCard(receipt: NeonOrderReceipt) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = CyberSurfaceElevated.copy(alpha = 0.88f),
-        border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.45f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(NeonMint.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.ReceiptLong,
-                    contentDescription = null,
-                    tint = NeonMint,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = receipt.orderId,
-                        style = MaterialTheme.typography.titleSmall.copy(
-                            fontFamily = JetBrainsMonoFontFamily
-                        ),
-                        color = NeonMint
-                    )
-                    Text(
-                        text = formatPrice(receipt.totalCents),
-                        style = MaterialTheme.typography.titleSmall.copy(
-                            fontFamily = JetBrainsMonoFontFamily
-                        ),
-                        color = StarlightWhite
-                    )
-                }
-                Text(
-                    text = receipt.itemsSummary,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = StarlightWhite
-                )
-                Text(
-                    text = "${receipt.cardNetwork} ${receipt.maskedLast4} (BIN ${receipt.binPrefix}) • ${receipt.timestamp}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MistSlate
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun neonFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedBorderColor = NeonCyan,
-    unfocusedBorderColor = SubtleOutline,
-    focusedTextColor = StarlightWhite,
-    unfocusedTextColor = StarlightWhite,
-    focusedLabelColor = NeonCyan,
-    unfocusedLabelColor = MistSlate,
-    cursorColor = NeonCyan
-)
-
-private fun formatPrice(cents: Int): String =
-    String.format(Locale.US, "$%.2f", cents / 100.0)

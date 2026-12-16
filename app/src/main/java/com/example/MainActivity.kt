@@ -1,10 +1,16 @@
 package com.example
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,10 +23,12 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.ShoppingBag
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CreditCard
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.ShoppingBag
@@ -37,16 +45,25 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.firebase.configureAppCheck
@@ -54,6 +71,7 @@ import com.example.model.StudioTab
 import com.example.ui.NeonViewModel
 import com.example.ui.components.NeonAuroraBackground
 import com.example.ui.components.NeonTopHeader
+import com.example.ui.screens.CardsWalletScreen
 import com.example.ui.screens.ChatStudioScreen
 import com.example.ui.screens.EngineMonitorScreen
 import com.example.ui.screens.NeonShopScreen
@@ -64,22 +82,40 @@ import com.example.ui.theme.NeonAiTheme
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.StarlightWhite
+import com.example.work.NeonNotificationHelper
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private var requestedTabState by mutableStateOf<StudioTab?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // STEP 1: Configure App Check with launch intent before any UI or Firebase operations
         configureAppCheck(this, intent)
+        requestedTabState = extractRequestedTab(intent)
 
         // STEP 2: Enable edge-to-edge display and launch Neon AI Studio
         enableEdgeToEdge()
         setContent {
             NeonAiTheme {
-                NeonAiApp()
+                NeonAiApp(
+                    requestedTabFromIntent = requestedTabState,
+                    onConsumedIntentTab = { requestedTabState = null }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractRequestedTab(intent)?.let { requestedTabState = it }
+    }
+
+    private fun extractRequestedTab(intent: Intent?): StudioTab? {
+        val raw = intent?.getStringExtra(NeonNotificationHelper.EXTRA_OPEN_TAB) ?: return null
+        return runCatching { StudioTab.valueOf(raw) }.getOrNull()
     }
 }
 
@@ -107,6 +143,13 @@ private val studioDestinations = listOf(
         testTag = "nav_tab_shop"
     ),
     NavDestination(
+        tab = StudioTab.CARDS,
+        labelRes = R.string.tab_cards,
+        selectedIcon = Icons.Filled.CreditCard,
+        unselectedIcon = Icons.Outlined.CreditCard,
+        testTag = "nav_tab_cards"
+    ),
+    NavDestination(
         tab = StudioTab.LAB,
         labelRes = R.string.tab_lab,
         selectedIcon = Icons.Filled.Hub,
@@ -124,11 +167,15 @@ private val studioDestinations = listOf(
 
 @Composable
 fun NeonAiApp(
-    viewModel: NeonViewModel = viewModel()
+    viewModel: NeonViewModel = viewModel(),
+    requestedTabFromIntent: StudioTab? = null,
+    onConsumedIntentTab: () -> Unit = {}
 ) {
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val selectedPersona by viewModel.selectedPersona.collectAsStateWithLifecycle()
     val routingMode by viewModel.routingMode.collectAsStateWithLifecycle()
+    val membershipTier by viewModel.membershipTier.collectAsStateWithLifecycle()
+    val freePromptsUsed by viewModel.freePromptsUsed.collectAsStateWithLifecycle()
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val streamState by viewModel.chatStreamState.collectAsStateWithLifecycle()
     val attachedImageUri by viewModel.attachedImageUri.collectAsStateWithLifecycle()
@@ -138,15 +185,57 @@ fun NeonAiApp(
     val telemetryEvents by viewModel.telemetryEvents.collectAsStateWithLifecycle()
     val selectedShopCategory by viewModel.selectedShopCategory.collectAsStateWithLifecycle()
     val cartItems by viewModel.cartItems.collectAsStateWithLifecycle()
+    val savedCards by viewModel.savedCards.collectAsStateWithLifecycle()
+    val selectedCardId by viewModel.selectedCardId.collectAsStateWithLifecycle()
     val isCheckoutOpen by viewModel.isCheckoutOpen.collectAsStateWithLifecycle()
     val orderReceipts by viewModel.orderReceipts.collectAsStateWithLifecycle()
     val shopQuery by viewModel.shopQuery.collectAsStateWithLifecycle()
     val shopperState by viewModel.shopperState.collectAsStateWithLifecycle()
+    val backgroundExecutionEnabled by viewModel.backgroundExecutionEnabled.collectAsStateWithLifecycle()
+    val backgroundTasks by viewModel.backgroundTasks.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val copiedMessage = stringResource(R.string.copied_toast)
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Even if declined, WorkManager still completes tasks and updates UI on return.
+    }
+
+    LaunchedEffect(context) {
+        viewModel.attachApplicationContext(context)
+        NeonNotificationHelper.ensureChannels(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    LaunchedEffect(requestedTabFromIntent) {
+        if (requestedTabFromIntent != null) {
+            viewModel.selectTab(requestedTabFromIntent)
+            viewModel.syncBackgroundTasks()
+            onConsumedIntentTab()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.syncBackgroundTasks()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     // Handle system back on secondary tabs
     BackHandler(enabled = selectedTab != StudioTab.STUDIO) {
@@ -183,7 +272,9 @@ fun NeonAiApp(
                                     label = {
                                         Text(
                                             text = label,
-                                            style = MaterialTheme.typography.labelLarge
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     },
                                     colors = NavigationBarItemDefaults.colors(
@@ -253,9 +344,12 @@ fun NeonAiApp(
                     ) {
                         NeonTopHeader(
                             routingMode = routingMode,
+                            membershipTier = membershipTier,
+                            freePromptsUsed = freePromptsUsed,
                             showNewChatAction = selectedTab == StudioTab.STUDIO && messages.isNotEmpty(),
                             onNewChat = { viewModel.clearChat() },
-                            onOpenEngine = { viewModel.selectTab(StudioTab.ENGINE) }
+                            onOpenEngine = { viewModel.selectTab(StudioTab.ENGINE) },
+                            onOpenMembership = viewModel::openMembershipStore
                         )
 
                         when (selectedTab) {
@@ -266,6 +360,8 @@ fun NeonAiApp(
                                 starterPrompts = viewModel.starterPrompts,
                                 attachedImageUri = attachedImageUri,
                                 attachedBitmap = attachedBitmap,
+                                membershipTier = membershipTier,
+                                freePromptsUsed = freePromptsUsed,
                                 onSelectPersona = viewModel::selectPersona,
                                 onLaunchStarter = viewModel::launchStarter,
                                 onAttachImage = { uri -> viewModel.attachImage(context, uri) },
@@ -277,13 +373,18 @@ fun NeonAiApp(
                                         snackbarHostState.showSnackbar(copiedMessage)
                                     }
                                 },
+                                onUpgradeClick = viewModel::openMembershipStore,
+                                backgroundExecutionEnabled = backgroundExecutionEnabled,
                                 modifier = Modifier.weight(1f)
                             )
 
                             StudioTab.SHOP -> NeonShopScreen(
                                 catalog = viewModel.neonShopCatalog,
                                 selectedCategory = selectedShopCategory,
+                                membershipTier = membershipTier,
                                 cartItems = cartItems,
+                                savedCards = savedCards,
+                                selectedCardId = selectedCardId,
                                 isCheckoutOpen = isCheckoutOpen,
                                 orderReceipts = orderReceipts,
                                 shopQuery = shopQuery,
@@ -298,12 +399,46 @@ fun NeonAiApp(
                                     }
                                 },
                                 onAddToCart = viewModel::addToCart,
-                                onUpdateCartQuantity = viewModel::updateCartQuantity,
-                                onOpenCheckout = viewModel::setCheckoutOpen,
-                                onCompleteCheckout = { name, number, expiry, cvc ->
-                                    viewModel.completeNeonCheckout(name, number, expiry, cvc).isValid
+                                onAddCustomPayment = { payee, ref, cents ->
+                                    viewModel.addCustomPaymentToCart(payee, ref, cents)
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Added $payee to Neon Bag")
+                                    }
                                 },
+                                onAddCustomFlight = { passenger, from, to, date, cabin, fare, carrierCode ->
+                                    viewModel.addCustomFlightToCart(passenger, from, to, date, cabin, fare, carrierCode)
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Added $carrierCode pass preview $from → $to to Neon Bag")
+                                    }
+                                },
+                                onSaveBookedTicket = { passenger, carrierCode, flightNum, from, to, date, pnr, seat, cabin ->
+                                    viewModel.saveBookedAirlineTicket(passenger, carrierCode, flightNum, from, to, date, pnr, seat, cabin)
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Saved $carrierCode booking pass (PNR $pnr)")
+                                    }
+                                },
+                                onUpdateCartQuantity = viewModel::updateCartQuantity,
+                                onSelectSavedCard = viewModel::selectSavedCard,
+                                onOpenCardsTab = { viewModel.selectTab(StudioTab.CARDS) },
+                                onOpenCheckout = viewModel::setCheckoutOpen,
+                                onCompleteCheckout = viewModel::completeCheckoutWithSelectedCard,
                                 onPurchaseCompleted = { msg ->
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar(msg)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            StudioTab.CARDS -> CardsWalletScreen(
+                                savedCards = savedCards,
+                                selectedCardId = selectedCardId,
+                                onValidateAndAddCard = { name, number, expiry, cvc ->
+                                    viewModel.validateAndAddCard(name, number, expiry, cvc).isValid
+                                },
+                                onSelectCard = viewModel::selectSavedCard,
+                                onRemoveCard = viewModel::removeSavedCard,
+                                onCardAddedFeedback = { msg ->
                                     scope.launch {
                                         snackbarHostState.showSnackbar(msg)
                                     }
@@ -314,18 +449,29 @@ fun NeonAiApp(
                             StudioTab.LAB -> PromptLabScreen(
                                 prompt = labPrompt,
                                 uiState = labUiState,
+                                membershipTier = membershipTier,
+                                freePromptsUsed = freePromptsUsed,
                                 onPromptChange = viewModel::updateLabPrompt,
                                 onGenerate = viewModel::generateBlueprint,
                                 onSendToChat = viewModel::sendBlueprintToChat,
+                                onUpgradeClick = viewModel::openMembershipStore,
+                                backgroundExecutionEnabled = backgroundExecutionEnabled,
                                 modifier = Modifier.weight(1f)
                             )
 
                             StudioTab.ENGINE -> EngineMonitorScreen(
                                 routingMode = routingMode,
                                 selectedPersona = selectedPersona,
+                                membershipTier = membershipTier,
+                                freePromptsUsed = freePromptsUsed,
                                 telemetryEvents = telemetryEvents,
                                 onSelectRoutingMode = viewModel::setRoutingMode,
                                 onSelectPersona = viewModel::selectPersona,
+                                onUpgradeClick = viewModel::openMembershipStore,
+                                backgroundExecutionEnabled = backgroundExecutionEnabled,
+                                backgroundTasks = backgroundTasks,
+                                onToggleBackgroundExecution = viewModel::setBackgroundExecutionEnabled,
+                                onClearFinishedBackgroundTasks = viewModel::clearFinishedBackgroundTasks,
                                 modifier = Modifier.weight(1f)
                             )
                         }

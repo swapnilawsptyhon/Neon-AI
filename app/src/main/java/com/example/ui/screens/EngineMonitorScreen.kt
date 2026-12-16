@@ -29,7 +29,10 @@ import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,9 +42,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.RoutingMode
 import com.example.model.TelemetryEvent
+import com.example.ui.components.NeonAccessQuotaBanner
 import com.example.ui.components.NeonEngineBadge
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
@@ -50,18 +55,28 @@ import com.example.ui.theme.NeonAmber
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.NeonMagenta
 import com.example.ui.theme.NeonMint
+import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.StarlightWhite
 import com.example.ui.theme.SubtleOutline
 import com.example.ui.theme.Ultraviolet
+import com.example.work.BackgroundTaskRecord
+import com.example.work.BackgroundTaskStatus
 
 @Composable
 fun EngineMonitorScreen(
     routingMode: RoutingMode,
     selectedPersona: NeonPersona,
+    membershipTier: NeonMembershipTier,
+    freePromptsUsed: Int,
     telemetryEvents: List<TelemetryEvent>,
     onSelectRoutingMode: (RoutingMode) -> Unit,
     onSelectPersona: (NeonPersona) -> Unit,
-    modifier: Modifier = Modifier
+    onUpgradeClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    backgroundExecutionEnabled: Boolean = true,
+    backgroundTasks: List<BackgroundTaskRecord> = emptyList(),
+    onToggleBackgroundExecution: (Boolean) -> Unit = {},
+    onClearFinishedBackgroundTasks: () -> Unit = {}
 ) {
     Box(
         modifier = modifier.fillMaxSize(),
@@ -97,6 +112,41 @@ fun EngineMonitorScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MistSlate
                     )
+                }
+            }
+
+            if (membershipTier == NeonMembershipTier.FREE) {
+                item {
+                    NeonAccessQuotaBanner(
+                        membershipTier = membershipTier,
+                        freePromptsUsed = freePromptsUsed,
+                        onUpgradeClick = onUpgradeClick
+                    )
+                }
+            } else {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = NeonMint.copy(alpha = 0.1f),
+                        border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.55f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "${membershipTier.label} Active (${membershipTier.badge})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = NeonMint
+                            )
+                            Text(
+                                text = membershipTier.perkSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StarlightWhite
+                            )
+                        }
+                    }
                 }
             }
 
@@ -158,6 +208,129 @@ fun EngineMonitorScreen(
                             isBackup = true,
                             isActive = true
                         )
+                    }
+                }
+            }
+
+            // Background Execution (Outside App / Browser Switch)
+            item {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = if (backgroundExecutionEnabled) {
+                        NeonMint.copy(alpha = 0.08f)
+                    } else {
+                        CyberSurfaceElevated.copy(alpha = 0.85f)
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (backgroundExecutionEnabled) NeonMint.copy(alpha = 0.6f) else SubtleOutline
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "BACKGROUND EXECUTION (OUTSIDE APP)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (backgroundExecutionEnabled) NeonMint else MistSlate
+                                )
+                                Text(
+                                    text = if (backgroundExecutionEnabled) {
+                                        "Tasks continue via WorkManager & Data Sync notification when you switch to a website or another app."
+                                    } else {
+                                        "Paused — tasks only run while Neon AI stays on screen."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = StarlightWhite
+                                )
+                            }
+                            Switch(
+                                checked = backgroundExecutionEnabled,
+                                onCheckedChange = onToggleBackgroundExecution,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = ObsidianVoid,
+                                    checkedTrackColor = NeonMint,
+                                    uncheckedThumbColor = MistSlate,
+                                    uncheckedTrackColor = CyberSurface
+                                ),
+                                modifier = Modifier.testTag("background_execution_switch")
+                            )
+                        }
+
+                        if (backgroundTasks.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "BACKGROUND TASK QUEUE (${backgroundTasks.size})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = NeonCyan
+                                )
+                                val hasFinished = backgroundTasks.any {
+                                    it.status == BackgroundTaskStatus.COMPLETED ||
+                                        it.status == BackgroundTaskStatus.FAILED
+                                }
+                                if (hasFinished) {
+                                    TextButton(onClick = onClearFinishedBackgroundTasks) {
+                                        Text(
+                                            text = "Clear Finished",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = NeonMagenta
+                                        )
+                                    }
+                                }
+                            }
+                            backgroundTasks.take(5).forEach { task ->
+                                val statusColor = when (task.status) {
+                                    BackgroundTaskStatus.COMPLETED -> NeonMint
+                                    BackgroundTaskStatus.RUNNING, BackgroundTaskStatus.QUEUED -> NeonCyan
+                                    BackgroundTaskStatus.FAILED -> NeonAmber
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = CyberSurface.copy(alpha = 0.9f),
+                                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.45f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = "${task.type.name} • ${task.status.name}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = statusColor
+                                            )
+                                            Text(
+                                                text = task.activeEngine.displayName,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MistSlate
+                                            )
+                                        }
+                                        Text(
+                                            text = task.prompt.take(90),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = StarlightWhite,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
