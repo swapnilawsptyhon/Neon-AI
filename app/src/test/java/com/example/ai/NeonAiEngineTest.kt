@@ -156,4 +156,33 @@ class NeonAiEngineTest {
         assertEquals(EngineUsed.GEMINI_4_HYDROGEN, result.engineUsed)
         assertFalse(result.fallbackTriggered)
     }
+
+    @Test
+    fun `gemini-4-hydrogen backup recovers from stalled first attempt within timeout window`() = runTest {
+        var backupAttempts = 0
+
+        val result = engine.executeWithFailover(
+            routingMode = RoutingMode.AUTO_FAILOVER,
+            primaryTimeoutMs = 50L,
+            fallbackTimeoutMs = 500L,
+            primaryRetryDelayMs = 10L,
+            perAttemptCapMs = 80L,
+            runPrimary = {
+                delay(300L)
+                "late-primary"
+            },
+            runFallback = {
+                backupAttempts++
+                if (backupAttempts == 1) {
+                    delay(200L) // Exceeds perAttemptCapMs (80ms) so triggers backup retry
+                }
+                "recovered-after-hydrogen-stall"
+            }
+        )
+
+        assertEquals(2, backupAttempts)
+        assertEquals("recovered-after-hydrogen-stall", result.value)
+        assertEquals(EngineUsed.GEMINI_4_HYDROGEN, result.engineUsed)
+        assertTrue(result.fallbackTriggered)
+    }
 }

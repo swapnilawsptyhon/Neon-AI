@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
@@ -15,18 +16,21 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.ai.NeonAiEngine
+import com.example.firebase.configureAppCheck
 import com.example.model.EngineUsed
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.NeonProduct
 import com.example.model.RoutingMode
 import com.example.model.StructuredBlueprint
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.type.content
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 private const val TAG = "NeonAiWorker"
 
@@ -161,6 +165,8 @@ class NeonAiWorker(
             return Result.success()
         }
 
+        ensureFirebaseReadyIfNeeded()
+
         try {
             setForeground(
                 NeonNotificationHelper.buildForegroundInfo(
@@ -198,7 +204,18 @@ class NeonAiWorker(
                 Result.failure()
             }
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Background AI task timed out after failover", e)
+            Log.w(TAG, "Background AI task timed out (attempt=${runAttemptCount + 1}): ${e.message}")
+            if (runAttemptCount < 1) {
+                NeonBackgroundStore.updateTask(applicationContext, taskId) {
+                    it.copy(
+                        status = BackgroundTaskStatus.QUEUED,
+                        fallbackTriggered = true,
+                        fallbackReason = "Connection timed out after failover; retrying automatically in background.",
+                        errorMessage = null
+                    )
+                }
+                return Result.retry()
+            }
             val failed = NeonBackgroundStore.updateTask(applicationContext, taskId) {
                 it.copy(
                     status = BackgroundTaskStatus.FAILED,
@@ -208,6 +225,7 @@ class NeonAiWorker(
             if (failed != null) {
                 NeonNotificationHelper.postCompletionNotification(applicationContext, failed)
             }
+            deleteTempImageFile(initialTask.imagePath)
             Result.failure()
         } catch (e: CancellationException) {
             throw e
@@ -222,9 +240,24 @@ class NeonAiWorker(
             if (failed != null) {
                 NeonNotificationHelper.postCompletionNotification(applicationContext, failed)
             }
+            deleteTempImageFile(initialTask.imagePath)
             Result.failure()
         } finally {
-            deleteTempImageFile(initialTask.imagePath)
+            val latest = NeonBackgroundStore.getTask(applicationContext, taskId)
+            if (latest == null ||
+                latest.status == BackgroundTaskStatus.COMPLETED ||
+                latest.status == BackgroundTaskStatus.FAILED
+            ) {
+                deleteTempImageFile(initialTask.imagePath)
+            }
+        }
+    }
+
+    private fun ensureFirebaseReadyIfNeeded() {
+        runCatching {
+            if (FirebaseApp.getApps(applicationContext).isEmpty()) {
+                configureAppCheck(applicationContext, null)
+            }
         }
     }
 
@@ -383,6 +416,7 @@ class NeonAiWorker(
                 .setInputData(workDataOf(KEY_TASK_ID to finalRecord.id))
                 .setConstraints(constraints)
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
                 .addTag(WORK_TAG)
                 .build()
 

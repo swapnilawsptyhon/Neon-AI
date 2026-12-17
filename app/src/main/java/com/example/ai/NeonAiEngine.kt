@@ -265,6 +265,7 @@ class NeonAiEngine(
         primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
         fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
         primaryRetryDelayMs: Long = PRIMARY_RETRY_DELAY_MS,
+        perAttemptCapMs: Long = 25_000L,
         onAttemptEngine: (EngineUsed, Boolean, String?) -> Unit = { _, _, _ -> },
         runPrimary: suspend () -> T,
         runFallback: suspend () -> T
@@ -272,9 +273,13 @@ class NeonAiEngine(
         val startMs = System.currentTimeMillis()
         if (routingMode == RoutingMode.TURBO_BACKUP) {
             onAttemptEngine(EngineUsed.GEMINI_4_HYDROGEN, false, null)
-            val value = withTimeout(fallbackTimeoutMs) {
-                runFallback()
-            }
+            val value = executeWindowWithRetry(
+                totalTimeoutMs = fallbackTimeoutMs,
+                retryDelayMs = primaryRetryDelayMs,
+                perAttemptCapMs = perAttemptCapMs,
+                modelLabel = FALLBACK_MODEL_NAME,
+                block = runFallback
+            )
             return EngineExecutionResult(
                 value = value,
                 engineUsed = EngineUsed.GEMINI_4_HYDROGEN,
@@ -287,29 +292,14 @@ class NeonAiEngine(
         var lastTransientFailure: Exception? = null
         try {
             onAttemptEngine(EngineUsed.GEMINI_4_NEON, false, null)
-            val value = withTimeout(primaryTimeoutMs) {
-                var retryDelayMs = primaryRetryDelayMs.coerceAtLeast(1L)
-                while (true) {
-                    try {
-                        return@withTimeout runPrimary()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (!isTransientAiFailure(e)) {
-                            throw e
-                        }
-                        lastTransientFailure = e
-                        logWarn(
-                            "Primary model ($PRIMARY_MODEL_NAME) hit transient error (${describeFailoverReason(e)}); staying on Gemini 4 Neon for up to ${primaryTimeoutMs / 1000}s",
-                            e
-                        )
-                        delay(retryDelayMs)
-                        retryDelayMs = (retryDelayMs * 2).coerceAtMost(MAX_PRIMARY_RETRY_DELAY_MS)
-                    }
-                }
-                @Suppress("UNREACHABLE_CODE")
-                error("Unreachable")
-            }
+            val value = executeWindowWithRetry(
+                totalTimeoutMs = primaryTimeoutMs,
+                retryDelayMs = primaryRetryDelayMs,
+                perAttemptCapMs = perAttemptCapMs,
+                modelLabel = PRIMARY_MODEL_NAME,
+                onFailureCaptured = { err -> lastTransientFailure = err },
+                block = runPrimary
+            )
             return EngineExecutionResult(
                 value = value,
                 engineUsed = EngineUsed.GEMINI_4_NEON,
@@ -324,9 +314,13 @@ class NeonAiEngine(
             } ?: "Primary timeout after ${primaryTimeoutMs / 1000}s"
             logWarn("Primary model timed out after ${primaryTimeoutMs}ms; switching to Gemini 4 Hydrogen", e)
             onAttemptEngine(EngineUsed.GEMINI_4_HYDROGEN, true, failoverReason)
-            val fallbackValue = withTimeout(fallbackTimeoutMs) {
-                runFallback()
-            }
+            val fallbackValue = executeWindowWithRetry(
+                totalTimeoutMs = fallbackTimeoutMs,
+                retryDelayMs = primaryRetryDelayMs,
+                perAttemptCapMs = perAttemptCapMs,
+                modelLabel = FALLBACK_MODEL_NAME,
+                block = runFallback
+            )
             return EngineExecutionResult(
                 value = fallbackValue,
                 engineUsed = EngineUsed.GEMINI_4_HYDROGEN,
@@ -336,6 +330,57 @@ class NeonAiEngine(
             )
         } catch (e: CancellationException) {
             throw e
+        }
+    }
+
+    private suspend fun <T> executeWindowWithRetry(
+        totalTimeoutMs: Long,
+        retryDelayMs: Long,
+        perAttemptCapMs: Long,
+        modelLabel: String,
+        onFailureCaptured: (Exception) -> Unit = {},
+        block: suspend () -> T
+    ): T {
+        val deadlineMs = System.currentTimeMillis() + totalTimeoutMs
+        return withTimeout(totalTimeoutMs) {
+            var currentDelayMs = retryDelayMs.coerceAtLeast(1L)
+            while (true) {
+                val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
+                val attemptTimeoutMs = if (perAttemptCapMs in 1L until totalTimeoutMs) {
+                    minOf(perAttemptCapMs, remainingMs)
+                } else {
+                    remainingMs
+                }
+                try {
+                    return@withTimeout withTimeout(attemptTimeoutMs) {
+                        block()
+                    }
+                } catch (e: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    onFailureCaptured(e)
+                    logWarn(
+                        "Model ($modelLabel) attempt stalled after ${attemptTimeoutMs}ms; retrying within ${totalTimeoutMs / 1000}s window",
+                        e
+                    )
+                    delay(currentDelayMs)
+                    currentDelayMs = (currentDelayMs * 2).coerceAtMost(MAX_PRIMARY_RETRY_DELAY_MS)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (!isTransientAiFailure(e)) {
+                        throw e
+                    }
+                    onFailureCaptured(e)
+                    logWarn(
+                        "Model ($modelLabel) hit transient error (${describeFailoverReason(e)}); retrying within ${totalTimeoutMs / 1000}s window",
+                        e
+                    )
+                    delay(currentDelayMs)
+                    currentDelayMs = (currentDelayMs * 2).coerceAtMost(MAX_PRIMARY_RETRY_DELAY_MS)
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            error("Unreachable")
         }
     }
 

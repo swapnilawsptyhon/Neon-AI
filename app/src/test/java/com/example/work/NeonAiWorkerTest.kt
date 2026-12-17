@@ -319,4 +319,64 @@ class NeonAiWorkerTest {
         assertEquals("Network offline during background execution", error.message)
         assertEquals(0, vm.freePromptsUsed.value)
     }
+
+    @Test
+    fun `worker retries once on timeout cancellation then marks failed if retry also times out`() = runBlocking {
+        val taskId = "bg-timeout-retry"
+        NeonBackgroundStore.upsertTask(
+            context,
+            BackgroundTaskRecord(
+                id = taskId,
+                type = BackgroundTaskType.CHAT,
+                prompt = "Slow prompt",
+                personaId = NeonPersona.ARCHITECT.id,
+                routingMode = RoutingMode.AUTO_FAILOVER,
+                membershipTier = NeonMembershipTier.FREE
+            )
+        )
+
+        NeonAiWorker.runnerFactory = {
+            object : NeonBackgroundTaskRunner {
+                override suspend fun runChat(
+                    task: BackgroundTaskRecord,
+                    attachedImage: android.graphics.Bitmap?,
+                    onStatus: (EngineUsed, Boolean, String?) -> Unit,
+                    onPartial: (String, EngineUsed, Boolean, String?) -> Unit
+                ): NeonBackgroundChatResult {
+                    return kotlinx.coroutines.withTimeout(5L) {
+                        kotlinx.coroutines.delay(100L)
+                        NeonBackgroundChatResult("never", EngineUsed.GEMINI_4_HYDROGEN, true, null, 1L)
+                    }
+                }
+
+                override suspend fun runBlueprint(task: BackgroundTaskRecord): NeonBackgroundBlueprintResult =
+                    error("Unused")
+
+                override suspend fun runShopper(
+                    task: BackgroundTaskRecord,
+                    catalog: List<NeonProduct>
+                ): NeonBackgroundShopperResult = error("Unused")
+            }
+        }
+
+        val firstAttempt = TestListenableWorkerBuilder<NeonAiWorker>(context)
+            .setInputData(workDataOf(NeonAiWorker.KEY_TASK_ID to taskId))
+            .setRunAttemptCount(0)
+            .build()
+        assertEquals(ListenableWorker.Result.retry(), firstAttempt.doWork())
+        assertEquals(
+            BackgroundTaskStatus.QUEUED,
+            NeonBackgroundStore.getTask(context, taskId)!!.status
+        )
+
+        val secondAttempt = TestListenableWorkerBuilder<NeonAiWorker>(context)
+            .setInputData(workDataOf(NeonAiWorker.KEY_TASK_ID to taskId))
+            .setRunAttemptCount(1)
+            .build()
+        assertEquals(ListenableWorker.Result.failure(), secondAttempt.doWork())
+        assertEquals(
+            BackgroundTaskStatus.FAILED,
+            NeonBackgroundStore.getTask(context, taskId)!!.status
+        )
+    }
 }
