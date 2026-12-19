@@ -375,6 +375,7 @@ fun NeonAiApp(
                                 },
                                 onUpgradeClick = viewModel::openMembershipStore,
                                 backgroundExecutionEnabled = backgroundExecutionEnabled,
+                                onOpenEngine = { viewModel.selectTab(StudioTab.ENGINE) },
                                 modifier = Modifier.weight(1f)
                             )
 

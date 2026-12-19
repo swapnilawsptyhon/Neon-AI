@@ -1,0 +1,48 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+
+    <!-- Outer luminous gradient ring (fallback if Wikimedia cannot be reached) -->
+    <path
+        android:pathData="M24,7 C33.39,7 41,14.61 41,24 C41,33.39 33.39,41 24,41 C14.61,41 7,33.39 7,24 C7,14.61 14.61,7 24,7 Z"
+        android:strokeWidth="6.5"
+        android:fillColor="#00000000"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="8"
+                android:startY="10"
+                android:endX="40"
+                android:endY="38">
+                <item android:offset="0.0" android:color="#0082FB" />
+                <item android:offset="0.35" android:color="#00C6FF" />
+                <item android:offset="0.7" android:color="#8F4DFF" />
+                <item android:offset="1.0" android:color="#E040FB" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle inner highlight arc for glossy depth -->
+    <path
+        android:pathData="M14,15.5 C16.8,12.2 20.6,10.2 24.8,10.2 C30.5,10.2 35.4,13.5 37.5,18.4"
+        android:strokeWidth="1.8"
+        android:strokeAlpha="0.55"
+        android:fillColor="#00000000"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="14"
+                android:startY="14"
+                android:endX="37"
+                android:endY="18">
+                <item android:offset="0.0" android:color="#80E8FF" />
+                <item android:offset="1.0" android:color="#F48FB1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

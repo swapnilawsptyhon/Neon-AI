@@ -44,14 +44,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.ai.ERROR_CHECK_FALLBACK_MODEL_ID
 import com.example.ai.ERROR_CHECK_PRIMARY_MODEL_ID
+import com.example.ai.FALLBACK_MODEL_NAME
+import com.example.ai.PRIMARY_MODEL_NAME
 import com.example.ai.RESEARCH_FALLBACK_MODEL_ID
 import com.example.ai.RESEARCH_PRIMARY_MODEL_ID
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.RoutingMode
 import com.example.model.TelemetryEvent
+import com.example.ui.components.ModelLogoPairBadge
 import com.example.ui.components.NeonAccessQuotaBanner
 import com.example.ui.components.NeonEngineBadge
+import com.example.ui.components.StudioModelLineupCard
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
 import com.example.ui.theme.MistSlate
@@ -154,6 +158,11 @@ fun EngineMonitorScreen(
                 }
             }
 
+            // AI Model Logos Showcase
+            item {
+                StudioModelLineupCard()
+            }
+
             // Keyless 3-Stage Firebase AI Logic Pipeline Card
             item {
                 Surface(
@@ -180,24 +189,36 @@ fun EngineMonitorScreen(
                         EnginePipelineNode(
                             title = "1. Research Agent",
                             modelId = "$RESEARCH_PRIMARY_MODEL_ID → $RESEARCH_FALLBACK_MODEL_ID",
+                            primaryModelId = RESEARCH_PRIMARY_MODEL_ID,
+                            fallbackModelId = RESEARCH_FALLBACK_MODEL_ID,
                             spec = "Gathers facts & edge cases • No API key (App Check)",
                             accent = NeonCyan,
-                            isBackup = false,
                             isActive = true
                         )
 
                         PipelineConnector(label = "Passes research notes")
 
+                        val stage2Primary = if (routingMode == RoutingMode.AUTO_FAILOVER) {
+                            PRIMARY_MODEL_NAME
+                        } else {
+                            FALLBACK_MODEL_NAME
+                        }
+                        val stage2Fallback = if (routingMode == RoutingMode.AUTO_FAILOVER) {
+                            FALLBACK_MODEL_NAME
+                        } else {
+                            null
+                        }
                         EnginePipelineNode(
                             title = "2. Paraphrase Agent",
                             modelId = if (routingMode == RoutingMode.AUTO_FAILOVER) {
-                                "gemini-4-neon → gemini-4-hydrogen"
+                                "$PRIMARY_MODEL_NAME → $FALLBACK_MODEL_NAME"
                             } else {
-                                "gemini-4-hydrogen"
+                                FALLBACK_MODEL_NAME
                             },
+                            primaryModelId = stage2Primary,
+                            fallbackModelId = stage2Fallback,
                             spec = "Rewrites clearly in persona/JSON • Auto failover",
                             accent = NeonMagenta,
-                            isBackup = routingMode == RoutingMode.TURBO_BACKUP,
                             isActive = true
                         )
 
@@ -206,9 +227,10 @@ fun EngineMonitorScreen(
                         EnginePipelineNode(
                             title = "3. Error-Check Agent",
                             modelId = "$ERROR_CHECK_PRIMARY_MODEL_ID → $ERROR_CHECK_FALLBACK_MODEL_ID",
+                            primaryModelId = ERROR_CHECK_PRIMARY_MODEL_ID,
+                            fallbackModelId = ERROR_CHECK_FALLBACK_MODEL_ID,
                             spec = "Audits accuracy, bugs & JSON • No API key (App Check)",
                             accent = NeonMint,
-                            isBackup = false,
                             isActive = true
                         )
                     }
@@ -558,9 +580,10 @@ private fun PipelineConnector(label: String) {
 private fun EnginePipelineNode(
     title: String,
     modelId: String,
+    primaryModelId: String,
+    fallbackModelId: String?,
     spec: String,
     accent: Color,
-    isBackup: Boolean,
     isActive: Boolean
 ) {
     Surface(
@@ -574,20 +597,11 @@ private fun EnginePipelineNode(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(accent.copy(alpha = 0.16f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = if (isBackup) Icons.Outlined.Bolt else Icons.Outlined.AutoAwesome,
-                    contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
+            ModelLogoPairBadge(
+                primaryModelId = primaryModelId,
+                fallbackModelId = fallbackModelId,
+                accent = accent
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,

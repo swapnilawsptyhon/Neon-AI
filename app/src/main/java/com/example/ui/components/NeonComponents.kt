@@ -61,6 +61,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.ai.ERROR_CHECK_PRIMARY_MODEL_ID
+import com.example.ai.RESEARCH_PRIMARY_MODEL_ID
 import com.example.model.ChatMessage
 import com.example.model.EngineUsed
 import com.example.model.NeonMembershipTier
@@ -400,20 +402,32 @@ fun NeonEngineBadge(
             border = BorderStroke(1.dp, accent.copy(alpha = 0.45f))
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(
-                    imageVector = if (fallbackTriggered || engineUsed.isBackup) {
-                        Icons.Outlined.Bolt
-                    } else {
-                        Icons.Outlined.AutoAwesome
-                    },
-                    contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(13.dp)
-                )
+                if (pipelineTrace != null) {
+                    ModelLogoTrioOverlap(
+                        modelUrls = listOf(
+                            modelLogoUrlFor(pipelineTrace.researchModelId),
+                            modelLogoUrlFor(pipelineTrace.paraphraseEngine),
+                            modelLogoUrlFor(pipelineTrace.errorCheckModelId)
+                        ),
+                        avatarSize = 18.dp,
+                        borderWidth = 1.dp
+                    )
+                } else {
+                    ModelLogoAvatar(
+                        logoUrl = modelLogoUrlFor(engineUsed),
+                        contentDescription = null,
+                        accent = accent,
+                        width = 18.dp,
+                        height = 18.dp,
+                        shape = CircleShape,
+                        borderWidth = 1.dp,
+                        contentScale = ContentScale.Crop
+                    )
+                }
                 Text(
                     text = label,
                     style = MaterialTheme.typography.labelSmall,
@@ -704,15 +718,25 @@ fun NeonConnectingCard(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            val stageModelId = when (pipelineStage) {
+                PipelineStage.RESEARCHING -> RESEARCH_PRIMARY_MODEL_ID
+                PipelineStage.PARAPHRASING -> targetEngine.modelId
+                PipelineStage.ERROR_CHECKING -> ERROR_CHECK_PRIMARY_MODEL_ID
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(12.dp)
-                        .clip(CircleShape)
-                        .background(accent.copy(alpha = alpha))
+                val stageUrl = modelLogoUrlFor(stageModelId)
+                ModelLogoAvatar(
+                    logoUrl = stageUrl,
+                    contentDescription = pipelineStage.label,
+                    accent = accent.copy(alpha = alpha),
+                    width = 34.dp,
+                    height = 24.dp,
+                    shape = RoundedCornerShape(8.dp),
+                    borderWidth = 1.dp,
+                    contentScale = ContentScale.Crop
                 )
                 Column {
                     Text(

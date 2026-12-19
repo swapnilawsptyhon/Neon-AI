@@ -74,11 +74,13 @@ import com.example.model.ChatStreamState
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.StarterPrompt
+import com.example.ui.components.ModelLogoTrioOverlap
 import com.example.ui.components.NeonAccessQuotaBanner
 import com.example.ui.components.NeonConnectingCard
 import com.example.ui.components.NeonErrorBanner
 import com.example.ui.components.NeonMessageBubble
 import com.example.ui.components.NeonStreamingBubble
+import com.example.ui.components.StudioModelLineupCard
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
 import com.example.ui.theme.CyberSurfaceHigh
@@ -109,7 +111,8 @@ fun ChatStudioScreen(
     onCopied: () -> Unit,
     onUpgradeClick: () -> Unit,
     modifier: Modifier = Modifier,
-    backgroundExecutionEnabled: Boolean = true
+    backgroundExecutionEnabled: Boolean = true,
+    onOpenEngine: () -> Unit = {}
 ) {
     var draftPrompt by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
@@ -194,6 +197,9 @@ fun ChatStudioScreen(
                     }
                     item {
                         NeonHeroBannerCard()
+                    }
+                    item {
+                        StudioModelLineupCard(onModelClick = onOpenEngine)
                     }
                     item {
                         Text(
@@ -495,28 +501,36 @@ private fun NeonHeroBannerCard() {
                     .padding(18.dp),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = ObsidianVoid.copy(alpha = 0.72f),
-                    border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.6f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = ObsidianVoid.copy(alpha = 0.72f),
+                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.6f))
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.AutoAwesome,
-                            contentDescription = null,
-                            tint = NeonCyan,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.hero_badge),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = NeonCyan
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.AutoAwesome,
+                                contentDescription = null,
+                                tint = NeonCyan,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.hero_badge),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonCyan
+                            )
+                        }
                     }
+
+                    ModelLogoTrioOverlap(avatarSize = 22.dp, borderWidth = 1.dp)
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

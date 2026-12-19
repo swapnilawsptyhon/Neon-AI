@@ -23,6 +23,12 @@
     <string name="cd_hero_banner">Neon AI cyber horizon artwork</string>
     <string name="cd_attached_image">Attached image preview</string>
     <string name="cd_remove_image">Remove attached image</string>
+    <string name="studio_models_title">NEXT-GEN STUDIO LOGOS</string>
+    <string name="studio_models_badge">KEYLESS BACKEND</string>
+    <string name="cd_model_logo_meta">Meta AI logo</string>
+    <string name="cd_model_logo_gpt">GPT-6.3 Astra logo</string>
+    <string name="cd_model_logo_gemini">Gemini logo</string>
+    <string name="cd_model_logo_hydrogen">Gemini 4 Hydrogen logo</string>
     <string name="neon_shop_title">Neon Shop</string>
     <string name="neon_shop_subtitle">Gemini 4 Neon digital storefront — AI memberships, digital packs, bills &amp; flights (demo mode).</string>
     <string name="neon_shopper_hint">Ask Gemini 4 Neon for memberships, packs, bills, or flights…</string>
