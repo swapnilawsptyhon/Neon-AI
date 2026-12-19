@@ -42,6 +42,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.ai.GPT_ASTRA_MODEL_ID
+import com.example.ai.META_AI_MODEL_ID
+import com.example.ai.PipelineSecrets
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.RoutingMode
@@ -108,7 +111,7 @@ fun EngineMonitorScreen(
                         )
                     }
                     Text(
-                        text = "Dual-core Firebase AI Logic routing with App Check attestation and automatic Gemini 4 Hydrogen backup.",
+                        text = "3-stage pipeline: Meta AI researches, Gemini paraphrases with automatic failover, and GPT Astra checks every output for errors.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MistSlate
                     )
@@ -150,8 +153,11 @@ fun EngineMonitorScreen(
                 }
             }
 
-            // Dual-core Failover Pipeline Card
+            // 3-Stage Tri-Model Pipeline Card
             item {
+                val metaConfigured = PipelineSecrets.isMetaAiConfigured()
+                val openAiConfigured = PipelineSecrets.isOpenAiConfigured()
+
                 Surface(
                     shape = RoundedCornerShape(22.dp),
                     color = CyberSurfaceElevated.copy(alpha = 0.92f),
@@ -165,48 +171,55 @@ fun EngineMonitorScreen(
                 ) {
                     Column(
                         modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "FAILOVER PIPELINE",
+                            text = "3-STAGE TRI-MODEL PIPELINE",
                             style = MaterialTheme.typography.labelMedium,
                             color = NeonCyan
                         )
 
                         EnginePipelineNode(
-                            title = "Primary: Gemini 4 Neon",
-                            modelId = "gemini-4-neon",
-                            spec = "ThinkingLevel.LOW • 55s Timeout Window",
-                            accent = NeonMint,
+                            title = "1. Research: Meta AI",
+                            modelId = META_AI_MODEL_ID,
+                            spec = if (metaConfigured) {
+                                "Gathers facts & edge cases • Key configured"
+                            } else {
+                                "Add META_AI_API_KEY in AI Studio Secrets"
+                            },
+                            accent = if (metaConfigured) NeonCyan else NeonAmber,
                             isBackup = false,
-                            isActive = routingMode == RoutingMode.AUTO_FAILOVER
+                            isActive = metaConfigured
                         )
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.ArrowDownward,
-                                contentDescription = null,
-                                tint = NeonAmber,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = "  Auto-switch only after 55s timeout",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = NeonAmber
-                            )
-                        }
+                        PipelineConnector(label = "Passes research notes")
 
                         EnginePipelineNode(
-                            title = "Backup: Gemini 4 Hydrogen",
-                            modelId = "gemini-4-hydrogen",
-                            spec = "ThinkingLevel.LOW • 60s (1m) Recovery Window",
+                            title = "2. Paraphrase: Gemini 4 Neon / Hydrogen",
+                            modelId = if (routingMode == RoutingMode.AUTO_FAILOVER) {
+                                "gemini-4-neon → gemini-4-hydrogen"
+                            } else {
+                                "gemini-4-hydrogen"
+                            },
+                            spec = "Firebase AI Logic • Rewrites clearly in persona/JSON",
                             accent = NeonMagenta,
-                            isBackup = true,
+                            isBackup = routingMode == RoutingMode.TURBO_BACKUP,
                             isActive = true
+                        )
+
+                        PipelineConnector(label = "Passes paraphrased draft")
+
+                        EnginePipelineNode(
+                            title = "3. Error Check: GPT Astra",
+                            modelId = GPT_ASTRA_MODEL_ID,
+                            spec = if (openAiConfigured) {
+                                "Audits logic, facts & formatting • Key configured"
+                            } else {
+                                "Add OPENAI_API_KEY in AI Studio Secrets"
+                            },
+                            accent = if (openAiConfigured) NeonMint else NeonAmber,
+                            isBackup = false,
+                            isActive = openAiConfigured
                         )
                     }
                 }
@@ -510,7 +523,8 @@ fun EngineMonitorScreen(
                                 engineUsed = event.engineUsed,
                                 fallbackTriggered = event.fallbackTriggered,
                                 latencyMs = event.latencyMs,
-                                fallbackReason = if (event.fallbackTriggered) event.detail else null
+                                fallbackReason = if (event.fallbackTriggered) event.detail else null,
+                                pipelineTrace = event.pipelineTrace
                             )
                             if (!event.fallbackTriggered) {
                                 Text(
@@ -530,6 +544,27 @@ fun EngineMonitorScreen(
 }
 
 @Composable
+private fun PipelineConnector(label: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.ArrowDownward,
+            contentDescription = null,
+            tint = NeonAmber,
+            modifier = Modifier.size(16.dp)
+        )
+        Text(
+            text = "  $label",
+            style = MaterialTheme.typography.labelSmall,
+            color = NeonAmber
+        )
+    }
+}
+
+@Composable
 private fun EnginePipelineNode(
     title: String,
     modelId: String,
@@ -541,7 +576,7 @@ private fun EnginePipelineNode(
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = CyberSurface.copy(alpha = 0.9f),
-        border = BorderStroke(1.dp, accent.copy(alpha = if (isActive) 0.65f else 0.25f)),
+        border = BorderStroke(1.dp, accent.copy(alpha = if (isActive) 0.65f else 0.35f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(

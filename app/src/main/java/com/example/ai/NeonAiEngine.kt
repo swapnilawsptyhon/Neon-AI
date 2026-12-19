@@ -6,6 +6,7 @@ import com.example.model.EngineUsed
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.NeonProduct
+import com.example.model.PipelineTrace
 import com.example.model.RoutingMode
 import com.example.model.StructuredBlueprint
 import com.google.firebase.Firebase
@@ -404,15 +405,31 @@ class NeonAiEngine(
         persona: NeonPersona,
         routingMode: RoutingMode,
         membershipTier: NeonMembershipTier = NeonMembershipTier.FREE,
+        researchNotes: String? = null,
         onStatusChange: (EngineUsed, Boolean, String?) -> Unit,
         onChunkText: (String, EngineUsed, Boolean, String?) -> Unit
     ): EngineExecutionResult<String> {
         val (primary, fallback) = getOrCreatePersonaModels(persona, membershipTier)
+        val composedPrompt = if (!researchNotes.isNullOrBlank()) {
+            """
+                You are Stage 2 (Paraphraser) in a 3-model pipeline.
+                Paraphrase and clearly present the Meta AI research notes below to answer the user's request in your active persona voice.
+                Do NOT invent facts not supported by the research notes (if an image is attached, incorporate what you directly observe).
+
+                USER REQUEST:
+                ${userText.ifBlank { "Analyze this image in detail." }}
+
+                META AI RESEARCH NOTES:
+                $researchNotes
+            """.trimIndent()
+        } else {
+            userText.ifBlank { "Analyze this image in detail." }
+        }
         val promptContent = content("user") {
             if (attachedImage != null) {
                 image(attachedImage)
             }
-            text(userText.ifBlank { "Analyze this image in detail." })
+            text(composedPrompt)
         }
 
         return runWithNeonFallback(
@@ -440,16 +457,27 @@ class NeonAiEngine(
         }
     }
 
-    suspend fun generateStructuredBlueprint(
+    suspend fun generateBlueprintRawJson(
         topic: String,
         routingMode: RoutingMode,
-        membershipTier: NeonMembershipTier = NeonMembershipTier.FREE
-    ): EngineExecutionResult<StructuredBlueprint> {
+        membershipTier: NeonMembershipTier = NeonMembershipTier.FREE,
+        researchNotes: String? = null
+    ): EngineExecutionResult<String> {
         val (primaryBlueprint, fallbackBlueprint) = getOrCreateBlueprintModels(membershipTier)
-        val prompt = """
-            Create an actionable, futuristic Neon Blueprint for the following request:
-            "$topic"
-        """.trimIndent()
+        val prompt = if (!researchNotes.isNullOrBlank()) {
+            """
+                You are Stage 2 (Paraphraser). Paraphrase these Meta AI research notes into a crisp, actionable Neon Blueprint JSON for:
+                "$topic"
+
+                META AI RESEARCH NOTES:
+                $researchNotes
+            """.trimIndent()
+        } else {
+            """
+                Create an actionable, futuristic Neon Blueprint for the following request:
+                "$topic"
+            """.trimIndent()
+        }
 
         val result = runWithNeonFallback(
             primary = primaryBlueprint,
@@ -466,11 +494,20 @@ class NeonAiEngine(
             buffer.toString()
         }
 
-        val rawJson = result.value
-        if (rawJson.isBlank()) {
+        if (result.value.isBlank()) {
             throw IllegalStateException("Model returned an empty blueprint response.")
         }
+        return result
+    }
 
+    fun parseBlueprintJson(
+        rawJson: String,
+        engineUsed: EngineUsed,
+        fallbackTriggered: Boolean,
+        fallbackReason: String?,
+        latencyMs: Long,
+        pipelineTrace: PipelineTrace? = null
+    ): StructuredBlueprint {
         val json = JSONObject(rawJson)
         val highlightsArray = json.optJSONArray("highlights")
         val highlights = buildList {
@@ -489,19 +526,34 @@ class NeonAiEngine(
             }
         }
 
-        val blueprint = StructuredBlueprint(
+        return StructuredBlueprint(
             title = json.optString("title", "Neon Blueprint"),
             category = json.optString("category", "Architecture"),
             complexity = json.optString("complexity", "Balanced"),
             summary = json.optString("summary", ""),
             highlights = highlights,
             actionSteps = actionSteps,
+            engineUsed = engineUsed,
+            fallbackTriggered = fallbackTriggered,
+            fallbackReason = fallbackReason,
+            latencyMs = latencyMs,
+            pipelineTrace = pipelineTrace
+        )
+    }
+
+    suspend fun generateStructuredBlueprint(
+        topic: String,
+        routingMode: RoutingMode,
+        membershipTier: NeonMembershipTier = NeonMembershipTier.FREE
+    ): EngineExecutionResult<StructuredBlueprint> {
+        val result = generateBlueprintRawJson(topic, routingMode, membershipTier)
+        val blueprint = parseBlueprintJson(
+            rawJson = result.value,
             engineUsed = result.engineUsed,
             fallbackTriggered = result.fallbackTriggered,
             fallbackReason = result.fallbackReason,
             latencyMs = result.latencyMs
         )
-
         return EngineExecutionResult(
             value = blueprint,
             engineUsed = result.engineUsed,
@@ -511,19 +563,25 @@ class NeonAiEngine(
         )
     }
 
-    suspend fun recommendShopItems(
+    suspend fun recommendShopRawJson(
         query: String,
         catalog: List<NeonProduct>,
-        routingMode: RoutingMode
-    ): EngineExecutionResult<Pair<String, List<String>>> {
+        routingMode: RoutingMode,
+        researchNotes: String? = null
+    ): EngineExecutionResult<String> {
         val catalogLines = catalog.joinToString("\n") { product ->
             "- id=${product.id} | name=${product.name} | category=${product.category.label} | price=$${product.priceCents / 100.0} | ${product.subtitle}"
+        }
+        val researchSection = if (!researchNotes.isNullOrBlank()) {
+            "\nStage 1 Meta AI Research Notes (paraphrase concisely into summary):\n$researchNotes"
+        } else {
+            ""
         }
         val prompt = """
             User request: "$query"
             Available Neon Shop catalog:
-            $catalogLines
-            Pick 1 to 3 matching product IDs and explain your Gemini 4 Neon curation concisely.
+            $catalogLines$researchSection
+            Pick 1 to 3 matching product IDs and paraphrase your recommendation concisely.
         """.trimIndent()
 
         val result = runWithNeonFallback(
@@ -541,12 +599,15 @@ class NeonAiEngine(
             buffer.toString()
         }
 
-        val rawJson = result.value
-        if (rawJson.isBlank()) {
+        if (result.value.isBlank()) {
             throw IllegalStateException("Neon Shopper returned an empty recommendation.")
         }
+        return result
+    }
+
+    fun parseShopperJson(rawJson: String, catalog: List<NeonProduct>): Pair<String, List<String>> {
         val json = JSONObject(rawJson)
-        val summary = json.optString("summary", "Curated picks from Gemini 4 Neon:")
+        val summary = json.optString("summary", "Curated picks from Meta AI → Gemini → GPT Astra:")
         val idsArray = json.optJSONArray("recommendedIds")
         val validCatalogIds = catalog.map { it.id }.toSet()
         val pickedIds = buildList {
@@ -559,9 +620,18 @@ class NeonAiEngine(
                 }
             }
         }
+        return summary to pickedIds
+    }
 
+    suspend fun recommendShopItems(
+        query: String,
+        catalog: List<NeonProduct>,
+        routingMode: RoutingMode
+    ): EngineExecutionResult<Pair<String, List<String>>> {
+        val result = recommendShopRawJson(query, catalog, routingMode)
+        val parsed = parseShopperJson(result.value, catalog)
         return EngineExecutionResult(
-            value = summary to pickedIds,
+            value = parsed,
             engineUsed = result.engineUsed,
             fallbackTriggered = result.fallbackTriggered,
             fallbackReason = result.fallbackReason,

@@ -16,11 +16,14 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.ai.NeonAiEngine
+import com.example.ai.TriModelPipeline
 import com.example.firebase.configureAppCheck
 import com.example.model.EngineUsed
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.NeonProduct
+import com.example.model.PipelineStage
+import com.example.model.PipelineTrace
 import com.example.model.RoutingMode
 import com.example.model.StructuredBlueprint
 import com.google.firebase.FirebaseApp
@@ -42,6 +45,14 @@ interface NeonBackgroundTaskRunner {
         onPartial: (String, EngineUsed, Boolean, String?) -> Unit
     ): NeonBackgroundChatResult
 
+    suspend fun runChatWithStage(
+        task: BackgroundTaskRecord,
+        attachedImage: Bitmap?,
+        onStage: (PipelineStage) -> Unit,
+        onStatus: (EngineUsed, Boolean, String?) -> Unit,
+        onPartial: (String, EngineUsed, Boolean, String?) -> Unit
+    ): NeonBackgroundChatResult = runChat(task, attachedImage, onStatus, onPartial)
+
     suspend fun runBlueprint(task: BackgroundTaskRecord): NeonBackgroundBlueprintResult
 
     suspend fun runShopper(
@@ -55,7 +66,8 @@ data class NeonBackgroundChatResult(
     val engineUsed: EngineUsed,
     val fallbackTriggered: Boolean,
     val fallbackReason: String?,
-    val latencyMs: Long
+    val latencyMs: Long,
+    val pipelineTrace: PipelineTrace? = null
 )
 
 data class NeonBackgroundBlueprintResult(
@@ -68,16 +80,32 @@ data class NeonBackgroundShopperResult(
     val engineUsed: EngineUsed,
     val fallbackTriggered: Boolean,
     val fallbackReason: String?,
-    val latencyMs: Long
+    val latencyMs: Long,
+    val pipelineTrace: PipelineTrace? = null
 )
 
 class EngineBackedBackgroundTaskRunner(
-    private val engine: NeonAiEngine = NeonAiEngine()
+    private val engine: NeonAiEngine = NeonAiEngine(),
+    private val pipeline: TriModelPipeline = TriModelPipeline()
 ) : NeonBackgroundTaskRunner {
 
     override suspend fun runChat(
         task: BackgroundTaskRecord,
         attachedImage: Bitmap?,
+        onStatus: (EngineUsed, Boolean, String?) -> Unit,
+        onPartial: (String, EngineUsed, Boolean, String?) -> Unit
+    ): NeonBackgroundChatResult = runChatWithStage(
+        task = task,
+        attachedImage = attachedImage,
+        onStage = {},
+        onStatus = onStatus,
+        onPartial = onPartial
+    )
+
+    override suspend fun runChatWithStage(
+        task: BackgroundTaskRecord,
+        attachedImage: Bitmap?,
+        onStage: (PipelineStage) -> Unit,
         onStatus: (EngineUsed, Boolean, String?) -> Unit,
         onPartial: (String, EngineUsed, Boolean, String?) -> Unit
     ): NeonBackgroundChatResult {
@@ -88,50 +116,94 @@ class EngineBackedBackgroundTaskRunner(
                 text(turn.text)
             }
         }
-        val result = engine.streamChatTurn(
-            history = history,
-            userText = task.prompt,
-            attachedImage = attachedImage,
-            persona = persona,
-            routingMode = task.routingMode,
-            membershipTier = task.membershipTier,
-            onStatusChange = onStatus,
-            onChunkText = onPartial
+        val triResult = pipeline.executeFullPipeline(
+            userRequest = task.prompt,
+            taskContext = "Studio Chat (${persona.title})",
+            hasAttachedImage = attachedImage != null,
+            expectJson = false,
+            onStageChanged = onStage,
+            runGeminiParaphrase = { researchNotes ->
+                engine.streamChatTurn(
+                    history = history,
+                    userText = task.prompt,
+                    attachedImage = attachedImage,
+                    persona = persona,
+                    routingMode = task.routingMode,
+                    membershipTier = task.membershipTier,
+                    researchNotes = researchNotes,
+                    onStatusChange = onStatus,
+                    onChunkText = onPartial
+                )
+            },
+            decodeFinal = { finalText, _, _ -> finalText }
         )
         return NeonBackgroundChatResult(
-            text = result.value,
-            engineUsed = result.engineUsed,
-            fallbackTriggered = result.fallbackTriggered,
-            fallbackReason = result.fallbackReason,
-            latencyMs = result.latencyMs
+            text = triResult.value,
+            engineUsed = triResult.engineUsed,
+            fallbackTriggered = triResult.fallbackTriggered,
+            fallbackReason = triResult.fallbackReason,
+            latencyMs = triResult.totalLatencyMs,
+            pipelineTrace = triResult.trace
         )
     }
 
     override suspend fun runBlueprint(task: BackgroundTaskRecord): NeonBackgroundBlueprintResult {
-        val result = engine.generateStructuredBlueprint(
-            topic = task.prompt,
-            routingMode = task.routingMode,
-            membershipTier = task.membershipTier
+        val triResult = pipeline.executeFullPipeline(
+            userRequest = task.prompt,
+            taskContext = "Structured JSON Blueprint",
+            expectJson = true,
+            runGeminiParaphrase = { researchNotes ->
+                engine.generateBlueprintRawJson(
+                    topic = task.prompt,
+                    routingMode = task.routingMode,
+                    membershipTier = task.membershipTier,
+                    researchNotes = researchNotes
+                )
+            },
+            decodeFinal = { finalJson, trace, geminiResult ->
+                engine.parseBlueprintJson(
+                    rawJson = finalJson,
+                    engineUsed = geminiResult.engineUsed,
+                    fallbackTriggered = geminiResult.fallbackTriggered,
+                    fallbackReason = geminiResult.fallbackReason,
+                    latencyMs = geminiResult.latencyMs,
+                    pipelineTrace = trace
+                )
+            }
         )
-        return NeonBackgroundBlueprintResult(blueprint = result.value)
+        return NeonBackgroundBlueprintResult(
+            blueprint = triResult.value.copy(latencyMs = triResult.totalLatencyMs)
+        )
     }
 
     override suspend fun runShopper(
         task: BackgroundTaskRecord,
         catalog: List<NeonProduct>
     ): NeonBackgroundShopperResult {
-        val result = engine.recommendShopItems(
-            query = task.prompt,
-            catalog = catalog,
-            routingMode = task.routingMode
+        val triResult = pipeline.executeFullPipeline(
+            userRequest = task.prompt,
+            taskContext = "Neon Shop Recommendation JSON",
+            expectJson = true,
+            runGeminiParaphrase = { researchNotes ->
+                engine.recommendShopRawJson(
+                    query = task.prompt,
+                    catalog = catalog,
+                    routingMode = task.routingMode,
+                    researchNotes = researchNotes
+                )
+            },
+            decodeFinal = { finalJson, _, _ ->
+                engine.parseShopperJson(finalJson, catalog)
+            }
         )
         return NeonBackgroundShopperResult(
-            summary = result.value.first,
-            recommendedIds = result.value.second,
-            engineUsed = result.engineUsed,
-            fallbackTriggered = result.fallbackTriggered,
-            fallbackReason = result.fallbackReason,
-            latencyMs = result.latencyMs
+            summary = triResult.value.first,
+            recommendedIds = triResult.value.second,
+            engineUsed = triResult.engineUsed,
+            fallbackTriggered = triResult.fallbackTriggered,
+            fallbackReason = triResult.fallbackReason,
+            latencyMs = triResult.totalLatencyMs,
+            pipelineTrace = triResult.trace
         )
     }
 }
@@ -270,9 +342,14 @@ class NeonAiWorker(
         var lastPartialPersistMs = 0L
         var latestReason: String? = null
 
-        val result = runner.runChat(
+        val result = runner.runChatWithStage(
             task = task,
             attachedImage = attachedImage,
+            onStage = { stage ->
+                NeonBackgroundStore.updateTask(applicationContext, taskId) { current ->
+                    current.copy(pipelineStage = stage)
+                }
+            },
             onStatus = { engineUsed, isFallback, reason ->
                 if (isFallback && reason != null) {
                     latestReason = reason
@@ -294,7 +371,8 @@ class NeonAiWorker(
                             partialText = partial,
                             activeEngine = engineUsed,
                             fallbackTriggered = current.fallbackTriggered || isFallback,
-                            fallbackReason = reason ?: latestReason ?: current.fallbackReason
+                            fallbackReason = reason ?: latestReason ?: current.fallbackReason,
+                            pipelineStage = PipelineStage.PARAPHRASING
                         )
                     }
                 }
@@ -319,6 +397,7 @@ class NeonAiWorker(
                 fallbackTriggered = result.fallbackTriggered || current.fallbackTriggered,
                 fallbackReason = result.fallbackReason ?: latestReason ?: current.fallbackReason,
                 latencyMs = result.latencyMs,
+                pipelineTrace = result.pipelineTrace,
                 errorMessage = null
             )
         }
@@ -345,6 +424,7 @@ class NeonAiWorker(
                 fallbackTriggered = bp.fallbackTriggered,
                 fallbackReason = bp.fallbackReason,
                 latencyMs = bp.latencyMs,
+                pipelineTrace = bp.pipelineTrace,
                 errorMessage = null
             )
         }
@@ -366,6 +446,7 @@ class NeonAiWorker(
                 fallbackTriggered = result.fallbackTriggered,
                 fallbackReason = result.fallbackReason,
                 latencyMs = result.latencyMs,
+                pipelineTrace = result.pipelineTrace,
                 errorMessage = null
             )
         }

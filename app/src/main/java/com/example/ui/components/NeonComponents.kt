@@ -64,6 +64,8 @@ import com.example.R
 import com.example.model.ChatMessage
 import com.example.model.EngineUsed
 import com.example.model.NeonMembershipTier
+import com.example.model.PipelineStage
+import com.example.model.PipelineTrace
 import com.example.model.RoutingMode
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
@@ -256,9 +258,9 @@ fun NeonTopHeader(
                         ) {
                             Text(
                                 text = if (routingMode == RoutingMode.AUTO_FAILOVER) {
-                                    "NEON + G4H"
+                                    "META•G4•ASTRA"
                                 } else {
-                                    "G4H DIRECT"
+                                    "META•G4H•ASTRA"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NeonCyan,
@@ -364,6 +366,7 @@ fun NeonEngineBadge(
     fallbackTriggered: Boolean,
     latencyMs: Long?,
     fallbackReason: String? = null,
+    pipelineTrace: PipelineTrace? = null,
     modifier: Modifier = Modifier
 ) {
     val accent = when {
@@ -372,12 +375,18 @@ fun NeonEngineBadge(
         else -> NeonMint
     }
     val label = buildString {
+        if (pipelineTrace != null) {
+            append("META AI → ")
+        }
         if (fallbackTriggered) {
-            append("BACKUP • GEMINI 4 HYDROGEN")
+            append("G4 HYDROGEN")
         } else if (engineUsed.isBackup) {
-            append("GEMINI 4 HYDROGEN")
+            append("GEMINI 4H")
         } else {
-            append("GEMINI 4 NEON")
+            append("GEMINI 4")
+        }
+        if (pipelineTrace != null) {
+            append(" → GPT ASTRA")
         }
         if (latencyMs != null) {
             append(" • ${latencyMs}ms")
@@ -411,6 +420,14 @@ fun NeonEngineBadge(
                     color = accent
                 )
             }
+        }
+        if (pipelineTrace != null && pipelineTrace.auditNote.isNotBlank()) {
+            val auditColor = if (pipelineTrace.issuesFound) NeonAmber else NeonMint
+            Text(
+                text = "Astra check (${pipelineTrace.errorCheckModelId}): ${pipelineTrace.auditNote}",
+                style = MaterialTheme.typography.labelSmall,
+                color = auditColor.copy(alpha = 0.92f)
+            )
         }
         if (fallbackTriggered && !fallbackReason.isNullOrBlank()) {
             Text(
@@ -509,6 +526,7 @@ fun NeonMessageBubble(
                                 fallbackTriggered = message.fallbackTriggered,
                                 latencyMs = message.latencyMs,
                                 fallbackReason = message.fallbackReason,
+                                pipelineTrace = message.pipelineTrace,
                                 modifier = Modifier.weight(1f)
                             )
                         } else {
@@ -657,6 +675,7 @@ fun NeonStreamingBubble(
 @Composable
 fun NeonConnectingCard(
     targetEngine: EngineUsed,
+    pipelineStage: PipelineStage = PipelineStage.RESEARCHING,
     modifier: Modifier = Modifier
 ) {
     val transition = rememberInfiniteTransition(label = "connecting")
@@ -669,7 +688,11 @@ fun NeonConnectingCard(
         ),
         label = "connecting_alpha"
     )
-    val accent = if (targetEngine.isBackup) NeonAmber else NeonCyan
+    val accent = when (pipelineStage) {
+        PipelineStage.RESEARCHING -> NeonCyan
+        PipelineStage.PARAPHRASING -> if (targetEngine.isBackup) NeonAmber else NeonMagenta
+        PipelineStage.ERROR_CHECKING -> NeonMint
+    }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -677,37 +700,66 @@ fun NeonConnectingCard(
         color = CyberSurfaceHigh.copy(alpha = 0.85f),
         border = BorderStroke(1.dp, accent.copy(alpha = 0.5f * alpha))
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(12.dp)
-                    .clip(CircleShape)
-                    .background(accent.copy(alpha = alpha))
-            )
-            Column {
-                Text(
-                    text = if (targetEngine.isBackup) {
-                        "Switching to Gemini 4 Hydrogen Backup..."
-                    } else {
-                        "Synthesizing on Gemini 4 Neon..."
-                    },
-                    style = MaterialTheme.typography.titleSmall,
-                    color = StarlightWhite,
-                    fontWeight = FontWeight.SemiBold
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp)
+                        .clip(CircleShape)
+                        .background(accent.copy(alpha = alpha))
                 )
-                Text(
-                    text = if (targetEngine.isBackup) {
-                        "Model: gemini-4-hydrogen • Failover active"
-                    } else {
-                        "Model: gemini-4-neon • Gemini 4 Hydrogen armed"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = accent
-                )
+                Column {
+                    Text(
+                        text = pipelineStage.label + "…",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = StarlightWhite,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = pipelineStage.detail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                PipelineStage.entries.forEach { stage ->
+                    val isDone = stage.stepNumber < pipelineStage.stepNumber
+                    val isCurrent = stage == pipelineStage
+                    val chipColor = when {
+                        isDone -> NeonMint
+                        isCurrent -> accent
+                        else -> MistSlate.copy(alpha = 0.4f)
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = chipColor.copy(alpha = if (isCurrent || isDone) 0.16f else 0.06f),
+                        border = BorderStroke(1.dp, chipColor.copy(alpha = 0.55f)),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = when (stage) {
+                                PipelineStage.RESEARCHING -> "1 Meta AI"
+                                PipelineStage.PARAPHRASING -> "2 Gemini"
+                                PipelineStage.ERROR_CHECKING -> "3 Astra"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = chipColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
         }
     }

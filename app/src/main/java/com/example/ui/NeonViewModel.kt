@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.NeonAiEngine
+import com.example.ai.TriModelPipeline
 import com.example.ai.decodeScaledBitmap
 import com.example.commerce.CardValidationResult
 import com.example.commerce.CardValidator
@@ -23,6 +24,8 @@ import com.example.model.NeonPersona
 import com.example.model.NeonProduct
 import com.example.model.NeonShopCategory
 import com.example.model.NeonShopperState
+import com.example.model.PipelineStage
+import com.example.model.PipelineTrace
 import com.example.model.RoutingMode
 import com.example.model.SavedCard
 import com.example.model.StarterPrompt
@@ -52,7 +55,8 @@ import java.util.UUID
 private const val TAG = "NeonViewModel"
 
 class NeonViewModel(
-    private val engine: NeonAiEngine = NeonAiEngine()
+    private val engine: NeonAiEngine = NeonAiEngine(),
+    private val pipeline: TriModelPipeline = TriModelPipeline()
 ) : ViewModel() {
 
     private var appContext: Context? = null
@@ -318,15 +322,19 @@ class NeonViewModel(
                     timestampLabel = currentTimestamp()
                 )
             }
-            _chatStreamState.value = if (activeChat.partialText.isNotEmpty()) {
+            _chatStreamState.value = if (activeChat.partialText.isNotEmpty() && activeChat.pipelineStage == PipelineStage.PARAPHRASING) {
                 ChatStreamState.Streaming(
                     partialText = activeChat.partialText,
                     activeEngine = activeChat.activeEngine,
                     fallbackTriggered = activeChat.fallbackTriggered,
-                    fallbackReason = activeChat.fallbackReason
+                    fallbackReason = activeChat.fallbackReason,
+                    pipelineStage = activeChat.pipelineStage
                 )
             } else {
-                ChatStreamState.Connecting(activeChat.activeEngine)
+                ChatStreamState.Connecting(
+                    targetEngine = activeChat.activeEngine,
+                    pipelineStage = activeChat.pipelineStage
+                )
             }
         }
 
@@ -386,7 +394,8 @@ class NeonViewModel(
                                     fallbackTriggered = task.fallbackTriggered,
                                     fallbackReason = task.fallbackReason,
                                     latencyMs = task.latencyMs,
-                                    timestampLabel = currentTimestamp()
+                                    timestampLabel = currentTimestamp(),
+                                    pipelineTrace = task.pipelineTrace
                                 )
                                 _messages.value = _messages.value + assistantMessage
                                 _chatStreamState.value = ChatStreamState.Idle
@@ -400,8 +409,9 @@ class NeonViewModel(
                                     feature = "Studio Chat ($personaTitle • Background)",
                                     engineUsed = task.activeEngine,
                                     fallbackTriggered = task.fallbackTriggered,
-                                    detail = task.fallbackReason ?: "Delivered via WorkManager background task",
-                                    latencyMs = task.latencyMs
+                                    detail = task.pipelineTrace?.auditNote ?: task.fallbackReason ?: "Delivered via 3-stage pipeline",
+                                    latencyMs = task.latencyMs,
+                                    pipelineTrace = task.pipelineTrace
                                 )
                             }
                         } else {
@@ -426,8 +436,9 @@ class NeonViewModel(
                                     feature = "Prompt Lab (Background JSON)",
                                     engineUsed = task.activeEngine,
                                     fallbackTriggered = task.fallbackTriggered,
-                                    detail = task.fallbackReason ?: "Synthesized via WorkManager background task",
-                                    latencyMs = task.latencyMs
+                                    detail = task.pipelineTrace?.auditNote ?: task.fallbackReason ?: "Synthesized via 3-stage pipeline",
+                                    latencyMs = task.latencyMs,
+                                    pipelineTrace = task.pipelineTrace
                                 )
                             }
                         } else {
@@ -443,11 +454,12 @@ class NeonViewModel(
                                 _shopQuery.value = task.prompt
                             }
                             _shopperState.value = NeonShopperState.Success(
-                                summary = task.resultText ?: "Curated picks from Gemini 4 Neon:",
+                                summary = task.resultText ?: "Curated picks from Meta AI → Gemini → GPT Astra:",
                                 recommendedIds = task.recommendedIds,
                                 engineUsed = task.activeEngine,
                                 fallbackTriggered = task.fallbackTriggered,
-                                latencyMs = task.latencyMs
+                                latencyMs = task.latencyMs,
+                                pipelineTrace = task.pipelineTrace
                             )
                             if (task.membershipTier == NeonMembershipTier.FREE) {
                                 _freePromptsUsed.value = _freePromptsUsed.value + 1
@@ -456,8 +468,9 @@ class NeonViewModel(
                                 feature = "Neon Shop Concierge (Background)",
                                 engineUsed = task.activeEngine,
                                 fallbackTriggered = task.fallbackTriggered,
-                                detail = task.fallbackReason ?: "Curated ${task.recommendedIds.size} Neon Shop item(s)",
-                                latencyMs = task.latencyMs
+                                detail = task.pipelineTrace?.auditNote ?: task.fallbackReason ?: "Curated ${task.recommendedIds.size} Neon Shop item(s)",
+                                latencyMs = task.latencyMs,
+                                pipelineTrace = task.pipelineTrace
                             )
                         } else {
                             _shopperState.value = NeonShopperState.Error(
@@ -613,39 +626,56 @@ class NeonViewModel(
         } else {
             EngineUsed.GEMINI_4_NEON
         }
-        _chatStreamState.value = ChatStreamState.Connecting(initialEngine)
+        _chatStreamState.value = ChatStreamState.Connecting(initialEngine, PipelineStage.RESEARCHING)
 
         viewModelScope.launch {
             try {
                 var latestFailoverReason: String? = null
-                val result = engine.streamChatTurn(
-                    history = modelHistory.toList(),
-                    userText = effectivePrompt,
-                    attachedImage = imageBitmap,
-                    persona = activePersona,
-                    routingMode = activeRouting,
-                    membershipTier = activeTier,
-                    onStatusChange = { engineUsed, isFallback, reason ->
-                        if (isFallback && reason != null) {
-                            latestFailoverReason = reason
-                        }
-                        _chatStreamState.value = if (_chatStreamState.value is ChatStreamState.Streaming && !isFallback) {
-                            _chatStreamState.value
-                        } else {
-                            ChatStreamState.Connecting(engineUsed)
-                        }
-                    },
-                    onChunkText = { partial, engineUsed, isFallback, _ ->
-                        _chatStreamState.value = ChatStreamState.Streaming(
-                            partialText = partial,
-                            activeEngine = engineUsed,
-                            fallbackTriggered = isFallback,
-                            fallbackReason = latestFailoverReason
+                val triResult = pipeline.executeFullPipeline(
+                    userRequest = effectivePrompt,
+                    taskContext = "Studio Chat (${activePersona.title})",
+                    hasAttachedImage = imageBitmap != null,
+                    expectJson = false,
+                    onStageChanged = { stage ->
+                        _chatStreamState.value = ChatStreamState.Connecting(
+                            targetEngine = initialEngine,
+                            pipelineStage = stage
                         )
-                    }
+                    },
+                    runGeminiParaphrase = { researchNotes ->
+                        engine.streamChatTurn(
+                            history = modelHistory.toList(),
+                            userText = effectivePrompt,
+                            attachedImage = imageBitmap,
+                            persona = activePersona,
+                            routingMode = activeRouting,
+                            membershipTier = activeTier,
+                            researchNotes = researchNotes,
+                            onStatusChange = { engineUsed, isFallback, reason ->
+                                if (isFallback && reason != null) {
+                                    latestFailoverReason = reason
+                                }
+                                _chatStreamState.value = if (_chatStreamState.value is ChatStreamState.Streaming && !isFallback) {
+                                    _chatStreamState.value
+                                } else {
+                                    ChatStreamState.Connecting(engineUsed, PipelineStage.PARAPHRASING)
+                                }
+                            },
+                            onChunkText = { partial, engineUsed, isFallback, _ ->
+                                _chatStreamState.value = ChatStreamState.Streaming(
+                                    partialText = partial,
+                                    activeEngine = engineUsed,
+                                    fallbackTriggered = isFallback,
+                                    fallbackReason = latestFailoverReason,
+                                    pipelineStage = PipelineStage.PARAPHRASING
+                                )
+                            }
+                        )
+                    },
+                    decodeFinal = { finalText, _, _ -> finalText }
                 )
 
-                val replyText = result.value
+                val replyText = triResult.value
                 if (replyText.isBlank()) {
                     _chatStreamState.value = ChatStreamState.Error("Neon AI returned an empty response.")
                     return@launch
@@ -666,11 +696,12 @@ class NeonViewModel(
                     id = UUID.randomUUID().toString(),
                     isUser = false,
                     text = replyText,
-                    engineUsed = result.engineUsed,
-                    fallbackTriggered = result.fallbackTriggered,
-                    fallbackReason = result.fallbackReason ?: latestFailoverReason,
-                    latencyMs = result.latencyMs,
-                    timestampLabel = currentTimestamp()
+                    engineUsed = triResult.engineUsed,
+                    fallbackTriggered = triResult.fallbackTriggered,
+                    fallbackReason = triResult.fallbackReason ?: latestFailoverReason,
+                    latencyMs = triResult.totalLatencyMs,
+                    timestampLabel = currentTimestamp(),
+                    pipelineTrace = triResult.trace
                 )
                 _messages.value = _messages.value + assistantMessage
                 _chatStreamState.value = ChatStreamState.Idle
@@ -681,10 +712,11 @@ class NeonViewModel(
 
                 recordTelemetry(
                     feature = "Studio Chat (${activePersona.title})",
-                    engineUsed = result.engineUsed,
-                    fallbackTriggered = result.fallbackTriggered,
-                    detail = result.fallbackReason ?: "Primary response delivered smoothly",
-                    latencyMs = result.latencyMs
+                    engineUsed = triResult.engineUsed,
+                    fallbackTriggered = triResult.fallbackTriggered,
+                    detail = triResult.trace.auditNote,
+                    latencyMs = triResult.totalLatencyMs,
+                    pipelineTrace = triResult.trace
                 )
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Chat generation timed out after Gemini 4 Hydrogen backup attempt", e)
@@ -741,21 +773,42 @@ class NeonViewModel(
 
         viewModelScope.launch {
             try {
-                val result = engine.generateStructuredBlueprint(
-                    topic = topic,
-                    routingMode = activeRouting,
-                    membershipTier = activeTier
+                val triResult = pipeline.executeFullPipeline(
+                    userRequest = topic,
+                    taskContext = "Structured JSON Blueprint",
+                    expectJson = true,
+                    runGeminiParaphrase = { researchNotes ->
+                        engine.generateBlueprintRawJson(
+                            topic = topic,
+                            routingMode = activeRouting,
+                            membershipTier = activeTier,
+                            researchNotes = researchNotes
+                        )
+                    },
+                    decodeFinal = { finalJson, trace, geminiResult ->
+                        engine.parseBlueprintJson(
+                            rawJson = finalJson,
+                            engineUsed = geminiResult.engineUsed,
+                            fallbackTriggered = geminiResult.fallbackTriggered,
+                            fallbackReason = geminiResult.fallbackReason,
+                            latencyMs = geminiResult.latencyMs,
+                            pipelineTrace = trace
+                        )
+                    }
                 )
-                _labUiState.value = LabUiState.Success(result.value)
+                _labUiState.value = LabUiState.Success(
+                    triResult.value.copy(latencyMs = triResult.totalLatencyMs)
+                )
                 if (activeTier == NeonMembershipTier.FREE) {
                     _freePromptsUsed.value = _freePromptsUsed.value + 1
                 }
                 recordTelemetry(
-                    feature = "Prompt Lab (JSON Schema)",
-                    engineUsed = result.engineUsed,
-                    fallbackTriggered = result.fallbackTriggered,
-                    detail = result.fallbackReason ?: "Structured JSON blueprint synthesized",
-                    latencyMs = result.latencyMs
+                    feature = "Prompt Lab (3-Stage JSON)",
+                    engineUsed = triResult.engineUsed,
+                    fallbackTriggered = triResult.fallbackTriggered,
+                    detail = triResult.trace.auditNote,
+                    latencyMs = triResult.totalLatencyMs,
+                    pipelineTrace = triResult.trace
                 )
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Blueprint generation timed out after fallback attempt", e)
@@ -852,28 +905,41 @@ class NeonViewModel(
 
         viewModelScope.launch {
             try {
-                val result = engine.recommendShopItems(
-                    query = query,
-                    catalog = neonShopCatalog,
-                    routingMode = activeRouting
+                val triResult = pipeline.executeFullPipeline(
+                    userRequest = query,
+                    taskContext = "Neon Shop Recommendation JSON",
+                    expectJson = true,
+                    runGeminiParaphrase = { researchNotes ->
+                        engine.recommendShopRawJson(
+                            query = query,
+                            catalog = neonShopCatalog,
+                            routingMode = activeRouting,
+                            researchNotes = researchNotes
+                        )
+                    },
+                    decodeFinal = { finalJson, _, _ ->
+                        engine.parseShopperJson(finalJson, neonShopCatalog)
+                    }
                 )
-                val (summary, ids) = result.value
+                val (summary, ids) = triResult.value
                 _shopperState.value = NeonShopperState.Success(
                     summary = summary,
                     recommendedIds = ids,
-                    engineUsed = result.engineUsed,
-                    fallbackTriggered = result.fallbackTriggered,
-                    latencyMs = result.latencyMs
+                    engineUsed = triResult.engineUsed,
+                    fallbackTriggered = triResult.fallbackTriggered,
+                    latencyMs = triResult.totalLatencyMs,
+                    pipelineTrace = triResult.trace
                 )
                 if (activeTier == NeonMembershipTier.FREE) {
                     _freePromptsUsed.value = _freePromptsUsed.value + 1
                 }
                 recordTelemetry(
-                    feature = "Neon Shop Concierge",
-                    engineUsed = result.engineUsed,
-                    fallbackTriggered = result.fallbackTriggered,
-                    detail = result.fallbackReason ?: "Curated ${ids.size} Neon Shop item(s)",
-                    latencyMs = result.latencyMs
+                    feature = "Neon Shop Concierge (3-Stage)",
+                    engineUsed = triResult.engineUsed,
+                    fallbackTriggered = triResult.fallbackTriggered,
+                    detail = triResult.trace.auditNote,
+                    latencyMs = triResult.totalLatencyMs,
+                    pipelineTrace = triResult.trace
                 )
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Neon Shopper timed out after fallback attempt", e)
@@ -1191,7 +1257,8 @@ class NeonViewModel(
         engineUsed: EngineUsed,
         fallbackTriggered: Boolean,
         detail: String,
-        latencyMs: Long
+        latencyMs: Long,
+        pipelineTrace: PipelineTrace? = null
     ) {
         val event = TelemetryEvent(
             id = UUID.randomUUID().toString(),
@@ -1200,7 +1267,8 @@ class NeonViewModel(
             engineUsed = engineUsed,
             fallbackTriggered = fallbackTriggered,
             detail = detail,
-            latencyMs = latencyMs
+            latencyMs = latencyMs,
+            pipelineTrace = pipelineTrace
         )
         _telemetryEvents.value = listOf(event) + _telemetryEvents.value.take(24)
     }

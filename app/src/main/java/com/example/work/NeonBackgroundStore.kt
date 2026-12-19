@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import com.example.model.EngineUsed
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
+import com.example.model.PipelineStage
+import com.example.model.PipelineTrace
 import com.example.model.RoutingMode
 import com.example.model.StructuredBlueprint
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,7 +63,9 @@ data class BackgroundTaskRecord(
     val errorMessage: String? = null,
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis(),
-    val appliedToUi: Boolean = false
+    val appliedToUi: Boolean = false,
+    val pipelineStage: PipelineStage = PipelineStage.RESEARCHING,
+    val pipelineTrace: PipelineTrace? = null
 ) {
     fun toStructuredBlueprintOrNull(): StructuredBlueprint? {
         if (type != BackgroundTaskType.BLUEPRINT || status != BackgroundTaskStatus.COMPLETED) {
@@ -77,7 +81,8 @@ data class BackgroundTaskRecord(
             engineUsed = activeEngine,
             fallbackTriggered = fallbackTriggered,
             fallbackReason = fallbackReason,
-            latencyMs = latencyMs
+            latencyMs = latencyMs,
+            pipelineTrace = pipelineTrace
         )
     }
 }
@@ -213,6 +218,20 @@ object NeonBackgroundStore {
                 put("createdAtMs", task.createdAtMs)
                 put("updatedAtMs", task.updatedAtMs)
                 put("appliedToUi", task.appliedToUi)
+                put("pipelineStage", task.pipelineStage.name)
+                put("pipelineTrace", task.pipelineTrace?.let { trace ->
+                    JSONObject().apply {
+                        put("researchModelId", trace.researchModelId)
+                        put("researchLatencyMs", trace.researchLatencyMs)
+                        put("paraphraseEngine", trace.paraphraseEngine.name)
+                        put("paraphraseLatencyMs", trace.paraphraseLatencyMs)
+                        put("paraphraseFallbackTriggered", trace.paraphraseFallbackTriggered)
+                        put("errorCheckModelId", trace.errorCheckModelId)
+                        put("errorCheckLatencyMs", trace.errorCheckLatencyMs)
+                        put("issuesFound", trace.issuesFound)
+                        put("auditNote", trace.auditNote)
+                    }
+                } ?: JSONObject.NULL)
             }
             array.put(obj)
         }
@@ -283,7 +302,28 @@ object NeonBackgroundStore {
                             errorMessage = obj.optNullableString("errorMessage"),
                             createdAtMs = obj.optLong("createdAtMs", 0L),
                             updatedAtMs = obj.optLong("updatedAtMs", 0L),
-                            appliedToUi = obj.optBoolean("appliedToUi", false)
+                            appliedToUi = obj.optBoolean("appliedToUi", false),
+                            pipelineStage = runCatching {
+                                PipelineStage.valueOf(obj.optString("pipelineStage", PipelineStage.RESEARCHING.name))
+                            }.getOrDefault(PipelineStage.RESEARCHING),
+                            pipelineTrace = obj.optJSONObject("pipelineTrace")?.let { traceObj ->
+                                val paraphraseEngine = runCatching {
+                                    EngineUsed.valueOf(
+                                        traceObj.optString("paraphraseEngine", EngineUsed.GEMINI_4_NEON.name)
+                                    )
+                                }.getOrDefault(EngineUsed.GEMINI_4_NEON)
+                                PipelineTrace(
+                                    researchModelId = traceObj.optString("researchModelId", "muse-spark-1.3"),
+                                    researchLatencyMs = traceObj.optLong("researchLatencyMs", 0L),
+                                    paraphraseEngine = paraphraseEngine,
+                                    paraphraseLatencyMs = traceObj.optLong("paraphraseLatencyMs", 0L),
+                                    paraphraseFallbackTriggered = traceObj.optBoolean("paraphraseFallbackTriggered", false),
+                                    errorCheckModelId = traceObj.optString("errorCheckModelId", "gpt-6.3-astra"),
+                                    errorCheckLatencyMs = traceObj.optLong("errorCheckLatencyMs", 0L),
+                                    issuesFound = traceObj.optBoolean("issuesFound", false),
+                                    auditNote = traceObj.optString("auditNote", "")
+                                )
+                            }
                         )
                     )
                 }

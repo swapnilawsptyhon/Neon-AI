@@ -113,7 +113,7 @@ fun PromptLabScreen(
                         )
                     }
                     Text(
-                        text = "Synthesizes strict JSON blueprints via Gemini 4 Neon with automatic Gemini 4 Hydrogen backup.",
+                        text = "Meta AI researches, Gemini paraphrases strict JSON, and GPT Astra checks every blueprint for errors.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MistSlate
                     )
@@ -286,15 +286,15 @@ fun PromptLabScreen(
                                 )
                                 Column {
                                     Text(
-                                        text = "Running Gemini 4 JSON Schema...",
+                                        text = "Running Meta AI → Gemini → GPT Astra…",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = StarlightWhite
                                     )
                                     Text(
                                         text = if (backgroundExecutionEnabled) {
-                                            "Gemini 4 Neon & Hydrogen stay active in background — safe to leave app or switch to a website."
+                                            "3-stage research, paraphrase, and error check continue safely in background."
                                         } else {
-                                            "Gemini 4 Hydrogen backup will take over automatically if primary errors, times out, or throttles."
+                                            "Meta AI researches, Gemini formats JSON with backup failover, and GPT Astra audits for errors."
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MistSlate
@@ -360,7 +360,8 @@ private fun BlueprintResultCard(
                 engineUsed = blueprint.engineUsed,
                 fallbackTriggered = blueprint.fallbackTriggered,
                 latencyMs = blueprint.latencyMs,
-                fallbackReason = blueprint.fallbackReason
+                fallbackReason = blueprint.fallbackReason,
+                pipelineTrace = blueprint.pipelineTrace
             )
 
             Row(

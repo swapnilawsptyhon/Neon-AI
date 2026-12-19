@@ -231,7 +231,10 @@ fun ChatStudioScreen(
                     when (streamState) {
                         is ChatStreamState.Connecting -> {
                             item(key = "connecting_card") {
-                                NeonConnectingCard(targetEngine = streamState.targetEngine)
+                                NeonConnectingCard(
+                                    targetEngine = streamState.targetEngine,
+                                    pipelineStage = streamState.pipelineStage
+                                )
                             }
                         }
 

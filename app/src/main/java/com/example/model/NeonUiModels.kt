@@ -127,6 +127,36 @@ data class NeonOrderReceipt(
     val flightTickets: List<DemoFlightTicket> = emptyList()
 )
 
+enum class PipelineStage(val stepNumber: Int, val label: String, val detail: String) {
+    RESEARCHING(
+        stepNumber = 1,
+        label = "Meta AI Researching",
+        detail = "Stage 1/3 • Gathering facts via Meta AI (muse-spark-1.3)"
+    ),
+    PARAPHRASING(
+        stepNumber = 2,
+        label = "Gemini Paraphrasing",
+        detail = "Stage 2/3 • Rewriting clearly via Gemini 4 Neon / Hydrogen"
+    ),
+    ERROR_CHECKING(
+        stepNumber = 3,
+        label = "GPT Astra Error Checking",
+        detail = "Stage 3/3 • Auditing for errors via GPT Astra (gpt-6.3-astra)"
+    )
+}
+
+data class PipelineTrace(
+    val researchModelId: String,
+    val researchLatencyMs: Long,
+    val paraphraseEngine: EngineUsed,
+    val paraphraseLatencyMs: Long,
+    val paraphraseFallbackTriggered: Boolean,
+    val errorCheckModelId: String,
+    val errorCheckLatencyMs: Long,
+    val issuesFound: Boolean,
+    val auditNote: String
+)
+
 sealed interface NeonShopperState {
     data object Idle : NeonShopperState
     data object Loading : NeonShopperState
@@ -135,7 +165,8 @@ sealed interface NeonShopperState {
         val recommendedIds: List<String>,
         val engineUsed: EngineUsed,
         val fallbackTriggered: Boolean,
-        val latencyMs: Long
+        val latencyMs: Long,
+        val pipelineTrace: PipelineTrace? = null
     ) : NeonShopperState
     data class Error(val message: String) : NeonShopperState
 }
@@ -220,17 +251,22 @@ data class ChatMessage(
     val fallbackTriggered: Boolean = false,
     val fallbackReason: String? = null,
     val latencyMs: Long? = null,
-    val timestampLabel: String = ""
+    val timestampLabel: String = "",
+    val pipelineTrace: PipelineTrace? = null
 )
 
 sealed interface ChatStreamState {
     data object Idle : ChatStreamState
-    data class Connecting(val targetEngine: EngineUsed) : ChatStreamState
+    data class Connecting(
+        val targetEngine: EngineUsed,
+        val pipelineStage: PipelineStage = PipelineStage.RESEARCHING
+    ) : ChatStreamState
     data class Streaming(
         val partialText: String,
         val activeEngine: EngineUsed,
         val fallbackTriggered: Boolean,
-        val fallbackReason: String?
+        val fallbackReason: String?,
+        val pipelineStage: PipelineStage = PipelineStage.PARAPHRASING
     ) : ChatStreamState
     data class Error(val message: String, val canRetry: Boolean = true) : ChatStreamState
 }
@@ -245,7 +281,8 @@ data class StructuredBlueprint(
     val engineUsed: EngineUsed,
     val fallbackTriggered: Boolean,
     val fallbackReason: String?,
-    val latencyMs: Long
+    val latencyMs: Long,
+    val pipelineTrace: PipelineTrace? = null
 )
 
 sealed interface LabUiState {
@@ -262,7 +299,8 @@ data class TelemetryEvent(
     val engineUsed: EngineUsed,
     val fallbackTriggered: Boolean,
     val detail: String,
-    val latencyMs: Long
+    val latencyMs: Long,
+    val pipelineTrace: PipelineTrace? = null
 )
 
 data class StarterPrompt(
