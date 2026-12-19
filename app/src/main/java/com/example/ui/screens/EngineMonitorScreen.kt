@@ -42,9 +42,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.example.ai.GPT_ASTRA_MODEL_ID
-import com.example.ai.META_AI_MODEL_ID
-import com.example.ai.PipelineSecrets
+import com.example.ai.ERROR_CHECK_FALLBACK_MODEL_ID
+import com.example.ai.ERROR_CHECK_PRIMARY_MODEL_ID
+import com.example.ai.RESEARCH_FALLBACK_MODEL_ID
+import com.example.ai.RESEARCH_PRIMARY_MODEL_ID
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.RoutingMode
@@ -111,7 +112,7 @@ fun EngineMonitorScreen(
                         )
                     }
                     Text(
-                        text = "3-stage pipeline: Meta AI researches, Gemini paraphrases with automatic failover, and GPT Astra checks every output for errors.",
+                        text = "Keyless 3-stage Firebase AI Logic pipeline: Research, Paraphrase with automatic failover, and Error Check — no API keys required.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MistSlate
                     )
@@ -153,11 +154,8 @@ fun EngineMonitorScreen(
                 }
             }
 
-            // 3-Stage Tri-Model Pipeline Card
+            // Keyless 3-Stage Firebase AI Logic Pipeline Card
             item {
-                val metaConfigured = PipelineSecrets.isMetaAiConfigured()
-                val openAiConfigured = PipelineSecrets.isOpenAiConfigured()
-
                 Surface(
                     shape = RoundedCornerShape(22.dp),
                     color = CyberSurfaceElevated.copy(alpha = 0.92f),
@@ -174,34 +172,30 @@ fun EngineMonitorScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "3-STAGE TRI-MODEL PIPELINE",
+                            text = "KEYLESS 3-STAGE PIPELINE (FIREBASE AI LOGIC)",
                             style = MaterialTheme.typography.labelMedium,
                             color = NeonCyan
                         )
 
                         EnginePipelineNode(
-                            title = "1. Research: Meta AI",
-                            modelId = META_AI_MODEL_ID,
-                            spec = if (metaConfigured) {
-                                "Gathers facts & edge cases • Key configured"
-                            } else {
-                                "Add META_AI_API_KEY in AI Studio Secrets"
-                            },
-                            accent = if (metaConfigured) NeonCyan else NeonAmber,
+                            title = "1. Research Agent",
+                            modelId = "$RESEARCH_PRIMARY_MODEL_ID → $RESEARCH_FALLBACK_MODEL_ID",
+                            spec = "Gathers facts & edge cases • No API key (App Check)",
+                            accent = NeonCyan,
                             isBackup = false,
-                            isActive = metaConfigured
+                            isActive = true
                         )
 
                         PipelineConnector(label = "Passes research notes")
 
                         EnginePipelineNode(
-                            title = "2. Paraphrase: Gemini 4 Neon / Hydrogen",
+                            title = "2. Paraphrase Agent",
                             modelId = if (routingMode == RoutingMode.AUTO_FAILOVER) {
                                 "gemini-4-neon → gemini-4-hydrogen"
                             } else {
                                 "gemini-4-hydrogen"
                             },
-                            spec = "Firebase AI Logic • Rewrites clearly in persona/JSON",
+                            spec = "Rewrites clearly in persona/JSON • Auto failover",
                             accent = NeonMagenta,
                             isBackup = routingMode == RoutingMode.TURBO_BACKUP,
                             isActive = true
@@ -210,16 +204,12 @@ fun EngineMonitorScreen(
                         PipelineConnector(label = "Passes paraphrased draft")
 
                         EnginePipelineNode(
-                            title = "3. Error Check: GPT Astra",
-                            modelId = GPT_ASTRA_MODEL_ID,
-                            spec = if (openAiConfigured) {
-                                "Audits logic, facts & formatting • Key configured"
-                            } else {
-                                "Add OPENAI_API_KEY in AI Studio Secrets"
-                            },
-                            accent = if (openAiConfigured) NeonMint else NeonAmber,
+                            title = "3. Error-Check Agent",
+                            modelId = "$ERROR_CHECK_PRIMARY_MODEL_ID → $ERROR_CHECK_FALLBACK_MODEL_ID",
+                            spec = "Audits accuracy, bugs & JSON • No API key (App Check)",
+                            accent = NeonMint,
                             isBackup = false,
-                            isActive = openAiConfigured
+                            isActive = true
                         )
                     }
                 }

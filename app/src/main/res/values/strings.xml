@@ -1,15 +1,15 @@
 <resources>
     <string name="app_name">Neon AI</string>
     <string name="brand_title">NEON AI</string>
-    <string name="brand_subtitle">Meta AI Research • Gemini Paraphrase • GPT Astra Check</string>
+    <string name="brand_subtitle">Research • Paraphrase • Error Check (No API Key)</string>
     <string name="tab_chat">Studio</string>
     <string name="tab_shop">Neon Shop</string>
     <string name="tab_cards">Cards</string>
     <string name="tab_lab">Prompt Lab</string>
     <string name="tab_engine">Engine</string>
-    <string name="hero_badge">TRI-MODEL PIPELINE</string>
+    <string name="hero_badge">KEYLESS 3-STAGE AI</string>
     <string name="hero_headline">Next-Gen AI Studio</string>
-    <string name="hero_description">Meta AI researches, Gemini paraphrases with automatic backup failover, and GPT Astra checks every response for errors.</string>
+    <string name="hero_description">3 keyless Firebase AI Logic stages: Research, Paraphrase with failover, and Error Check — no API keys required.</string>
     <string name="prompt_hint">Ask Neon AI anything or attach an image…</string>
     <string name="lab_prompt_hint">Describe an app, system, concept, or launch plan…</string>
     <string name="generate_blueprint">Generate Blueprint</string>

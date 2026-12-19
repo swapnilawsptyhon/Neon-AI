@@ -1,50 +1,60 @@
 package com.example.ai
 
-import com.example.BuildConfig
+import android.util.Log
 import com.example.model.EngineUsed
 import com.example.model.PipelineStage
 import com.example.model.PipelineTrace
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.IOException
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
-import java.nio.charset.StandardCharsets
 
-const val META_AI_ENDPOINT = "https://api.meta.ai/v1/chat/completions"
-const val META_AI_MODEL_ID = "muse-spark-1.3"
-const val META_AI_DISPLAY_NAME = "Meta AI"
+private const val TAG = "TriModelPipeline"
 
-const val OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions"
-// OpenAI has no official "gpt-astra-2.3" model ID; gpt-6.3-astra is the current official Astra model.
-const val GPT_ASTRA_MODEL_ID = "gpt-6.3-astra"
-const val GPT_ASTRA_DISPLAY_NAME = "GPT Astra"
+const val RESEARCH_PRIMARY_MODEL_ID = "gemini-4-hydrogen"
+const val RESEARCH_FALLBACK_MODEL_ID = "gemini-3.5-flash-lite"
+const val ERROR_CHECK_PRIMARY_MODEL_ID = "gemini-4-hydrogen"
+const val ERROR_CHECK_FALLBACK_MODEL_ID = "gemini-3.5-flash-lite"
 
-private const val META_TIMEOUT_MS = 45_000L
-private const val ASTRA_TIMEOUT_MS = 45_000L
-private const val CONNECT_TIMEOUT_MS = 15_000
-private const val READ_TIMEOUT_MS = 40_000
+private const val STAGE_PRIMARY_TIMEOUT_MS = 25_000L
+private const val STAGE_FALLBACK_TIMEOUT_MS = 35_000L
 
-private val PLACEHOLDER_VALUES = setOf(
-    "your_meta_ai_api_key_here",
-    "your_openai_api_key_here",
-    "your_api_key_here",
-    "changeme"
+private val STAGE_TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val STAGE_NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val STAGE_TRANSIENT_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded"
 )
 
 data class ErrorCheckOutput(
     val finalText: String,
     val auditNote: String,
     val issuesFound: Boolean
+)
+
+data class StageCallResult(
+    val text: String,
+    val modelId: String
 )
 
 data class TriModelExecutionResult<T>(
@@ -56,264 +66,284 @@ data class TriModelExecutionResult<T>(
     val totalLatencyMs: Long
 )
 
-interface ChatCompletionsTransport {
-    suspend fun postChatCompletion(
-        endpoint: String,
-        apiKey: String,
-        modelId: String,
-        systemPrompt: String,
-        userPrompt: String,
-        reasoningEffort: String? = null,
-        maxCompletionTokens: Int? = null,
-        jsonMode: Boolean = false
-    ): String
+interface PipelineAgentClient {
+    suspend fun runResearch(
+        userRequest: String,
+        taskContext: String,
+        hasAttachedImage: Boolean
+    ): StageCallResult
+
+    suspend fun runErrorCheck(
+        originalRequest: String,
+        researchNotes: String,
+        paraphrasedDraft: String,
+        expectJson: Boolean
+    ): StageCallResult
 }
 
-object HttpChatCompletionsTransport : ChatCompletionsTransport {
-    override suspend fun postChatCompletion(
-        endpoint: String,
-        apiKey: String,
-        modelId: String,
-        systemPrompt: String,
-        userPrompt: String,
-        reasoningEffort: String?,
-        maxCompletionTokens: Int?,
-        jsonMode: Boolean
-    ): String = withContext(Dispatchers.IO) {
-        val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            setRequestProperty("Authorization", "Bearer $apiKey")
-            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            setRequestProperty("Accept", "application/json")
-        }
+/**
+ * Keyless Firebase AI Logic implementation of Stage 1 (Research) and Stage 3 (Error Check).
+ * Uses gemini-4-hydrogen (ThinkingLevel.LOW) with automatic failover to
+ * gemini-3.5-flash-lite (ThinkingLevel.MINIMAL). No API keys required.
+ */
+class FirebasePipelineAgentClient : PipelineAgentClient {
 
+    private val textAuditSchema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "issuesFound" to Schema.boolean(description = "True if any error, gap, or contradiction was corrected"),
+                "auditNote" to Schema.string(description = "1 concise sentence explaining what was verified or corrected"),
+                "finalText" to Schema.string(description = "The verified or corrected complete user-facing response preserving markdown")
+            )
+        )
+    }
+
+    private val jsonAuditSchema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "issuesFound" to Schema.boolean(description = "True if any schema, fact, or logic issue was corrected"),
+                "auditNote" to Schema.string(description = "1 concise sentence explaining what was verified or corrected"),
+                "correctedJsonString" to Schema.string(description = "Valid JSON string matching the exact draft schema, with any errors fixed")
+            )
+        )
+    }
+
+    private fun researchSystemInstruction(): String = """
+        You are Stage 1 (Research Agent) in a keyless 3-stage Firebase AI Logic pipeline:
+        1. Research Agent gathers verified facts, structure, edge cases, and key concepts.
+        2. Paraphrase Agent rewrites those notes clearly for the user (or as structured JSON).
+        3. Error-Check Agent audits the final output for accuracy, bugs, and formatting flaws.
+
+        Provide concise, fact-dense research notes, key points, technical facts, and potential pitfalls.
+        Do not address the user directly; write structured notes for the Paraphrase Agent.
+    """.trimIndent()
+
+    private fun createResearchModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            },
+            systemInstruction = content { text(researchSystemInstruction()) }
+        )
+
+    private val researchPrimary by lazy {
+        createResearchModel(RESEARCH_PRIMARY_MODEL_ID, ThinkingLevel.LOW)
+    }
+
+    private val researchFallback by lazy {
+        createResearchModel(RESEARCH_FALLBACK_MODEL_ID, ThinkingLevel.MINIMAL)
+    }
+
+    private fun createAuditModel(
+        modelName: String,
+        level: ThinkingLevel,
+        schema: Schema,
+        systemPrompt: String
+    ): GenerativeModel = Firebase.ai.generativeModel(
+        modelName = modelName,
+        generationConfig = generationConfig {
+            responseMimeType = "application/json"
+            responseSchema = schema
+            maxOutputTokens = 8192
+            thinkingConfig = thinkingConfig {
+                thinkingLevel = level
+            }
+        },
+        systemInstruction = content { text(systemPrompt) }
+    )
+
+    private val textAuditSystemPrompt = """
+        You are Stage 3 (Error-Check Agent) in a 3-stage pipeline.
+        Independently audit the paraphrased draft against the original request and Stage 1 research notes.
+        Check for factual errors, contradictions, hallucinations, code bugs, and formatting flaws.
+        Return the complete verified (or corrected) user-facing text in finalText.
+    """.trimIndent()
+
+    private val jsonAuditSystemPrompt = """
+        You are Stage 3 (Error-Check Agent) in a 3-stage pipeline.
+        Independently audit the paraphrased JSON draft against the original request and Stage 1 research notes.
+        Check for factual errors, contradictions, invalid fields, or missing details.
+        Return the exact verified (or corrected) JSON object serialized as a string inside correctedJsonString.
+    """.trimIndent()
+
+    private val textAuditPrimary by lazy {
+        createAuditModel(ERROR_CHECK_PRIMARY_MODEL_ID, ThinkingLevel.LOW, textAuditSchema, textAuditSystemPrompt)
+    }
+
+    private val textAuditFallback by lazy {
+        createAuditModel(ERROR_CHECK_FALLBACK_MODEL_ID, ThinkingLevel.MINIMAL, textAuditSchema, textAuditSystemPrompt)
+    }
+
+    private val jsonAuditPrimary by lazy {
+        createAuditModel(ERROR_CHECK_PRIMARY_MODEL_ID, ThinkingLevel.LOW, jsonAuditSchema, jsonAuditSystemPrompt)
+    }
+
+    private val jsonAuditFallback by lazy {
+        createAuditModel(ERROR_CHECK_FALLBACK_MODEL_ID, ThinkingLevel.MINIMAL, jsonAuditSchema, jsonAuditSystemPrompt)
+    }
+
+    private fun isTransient(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (e is ServerException) {
+            val msg = e.message.orEmpty().lowercase()
+            if ("app check" in msg || STAGE_NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) return false
+            return STAGE_TRANSIENT_HTTP_REGEX.containsMatchIn(msg) ||
+                STAGE_TRANSIENT_PHRASES.any { it in msg }
+        }
+        return false
+    }
+
+    private suspend fun runWithFailover(
+        primary: GenerativeModel,
+        primaryModelId: String,
+        fallback: GenerativeModel,
+        fallbackModelId: String,
+        prompt: String
+    ): StageCallResult {
         try {
-            val messages = JSONArray().apply {
-                put(
-                    JSONObject().apply {
-                        put("role", "system")
-                        put("content", systemPrompt)
-                    }
-                )
-                put(
-                    JSONObject().apply {
-                        put("role", "user")
-                        put("content", userPrompt)
-                    }
-                )
+            val text = withTimeout(STAGE_PRIMARY_TIMEOUT_MS) { streamToText(primary, prompt) }
+            if (text.isNotBlank()) {
+                return StageCallResult(text = text, modelId = primaryModelId)
             }
-            val payload = JSONObject().apply {
-                put("model", modelId)
-                put("messages", messages)
-                if (!reasoningEffort.isNullOrBlank()) {
-                    put("reasoning_effort", reasoningEffort)
-                }
-                if (maxCompletionTokens != null) {
-                    put("max_completion_tokens", maxCompletionTokens)
-                }
-                if (jsonMode) {
-                    put(
-                        "response_format",
-                        JSONObject().put("type", "json_object")
-                    )
-                }
-            }
-
-            OutputStreamWriter(connection.outputStream, StandardCharsets.UTF_8).use { writer ->
-                writer.write(payload.toString())
-                writer.flush()
-            }
-
+        } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
+            Log.w(TAG, "$primaryModelId timed out; failing over to $fallbackModelId", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransient(e)) throw e
+            Log.w(TAG, "$primaryModelId hit transient error; failing over to $fallbackModelId", e)
+        }
 
-            val statusCode = connection.responseCode
-            val stream = if (statusCode in 200..299) connection.inputStream else connection.errorStream
-            val body = stream?.let { input ->
-                BufferedReader(InputStreamReader(input, StandardCharsets.UTF_8)).use { it.readText() }
-            }.orEmpty()
+        val fallbackText = withTimeout(STAGE_FALLBACK_TIMEOUT_MS) { streamToText(fallback, prompt) }
+        if (fallbackText.isBlank()) {
+            throw IllegalStateException("Both $primaryModelId and $fallbackModelId returned empty text.")
+        }
+        return StageCallResult(text = fallbackText, modelId = fallbackModelId)
+    }
 
-            if (statusCode !in 200..299) {
-                val extractedError = extractApiErrorMessage(body)
-                throw IOException("HTTP $statusCode from $modelId: $extractedError")
+    private suspend fun streamToText(model: GenerativeModel, prompt: String): String {
+        val buffer = StringBuilder()
+        model.generateContentStream(prompt).collect { chunk ->
+            val delta = chunk.text
+            if (!delta.isNullOrEmpty()) {
+                buffer.append(delta)
             }
+        }
+        return buffer.toString().trim()
+    }
 
-            val responseJson = JSONObject(body)
-            val choices = responseJson.optJSONArray("choices")
-                ?: throw IllegalStateException("Malformed response from $modelId: missing choices array.")
-            if (choices.length() == 0) {
-                throw IllegalStateException("Empty response choices from $modelId.")
-            }
-            val message = choices.getJSONObject(0).optJSONObject("message")
-                ?: throw IllegalStateException("Malformed response from $modelId: missing message object.")
-            val content = message.optString("content", "").trim()
-            if (content.isEmpty()) {
-                throw IllegalStateException("$modelId returned empty content.")
-            }
-            content
-        } finally {
-            connection.disconnect()
+    override suspend fun runResearch(
+        userRequest: String,
+        taskContext: String,
+        hasAttachedImage: Boolean
+    ): StageCallResult {
+        val imageNote = if (hasAttachedImage) {
+            "\nNote: The user also attached an image that Stage 2 will inspect visually; focus research notes on the text request."
+        } else {
+            ""
+        }
+        val prompt = "Task type: $taskContext\nRequest: $userRequest$imageNote"
+        return runWithFailover(
+            primary = researchPrimary,
+            primaryModelId = RESEARCH_PRIMARY_MODEL_ID,
+            fallback = researchFallback,
+            fallbackModelId = RESEARCH_FALLBACK_MODEL_ID,
+            prompt = prompt
+        )
+    }
+
+    override suspend fun runErrorCheck(
+        originalRequest: String,
+        researchNotes: String,
+        paraphrasedDraft: String,
+        expectJson: Boolean
+    ): StageCallResult {
+        val prompt = """
+            ORIGINAL REQUEST:
+            $originalRequest
+
+            STAGE 1 — RESEARCH NOTES:
+            $researchNotes
+
+            STAGE 2 — PARAPHRASED DRAFT:
+            $paraphrasedDraft
+        """.trimIndent()
+        return if (expectJson) {
+            runWithFailover(
+                primary = jsonAuditPrimary,
+                primaryModelId = ERROR_CHECK_PRIMARY_MODEL_ID,
+                fallback = jsonAuditFallback,
+                fallbackModelId = ERROR_CHECK_FALLBACK_MODEL_ID,
+                prompt = prompt
+            )
+        } else {
+            runWithFailover(
+                primary = textAuditPrimary,
+                primaryModelId = ERROR_CHECK_PRIMARY_MODEL_ID,
+                fallback = textAuditFallback,
+                fallbackModelId = ERROR_CHECK_FALLBACK_MODEL_ID,
+                prompt = prompt
+            )
         }
     }
-
-    private fun extractApiErrorMessage(rawBody: String): String {
-        if (rawBody.isBlank()) return "Empty error response"
-        return runCatching {
-            val json = JSONObject(rawBody)
-            json.optJSONObject("error")?.optString("message")
-                ?.takeIf { it.isNotBlank() }
-                ?: rawBody.take(240)
-        }.getOrDefault(rawBody.take(240))
-    }
-}
-
-object PipelineSecrets {
-    fun metaAiApiKey(): String = BuildConfig.META_AI_API_KEY.trim()
-    fun openAiApiKey(): String = BuildConfig.OPENAI_API_KEY.trim()
-
-    fun isConfigured(key: String): Boolean =
-        key.isNotBlank() && key.lowercase() !in PLACEHOLDER_VALUES
-
-    fun isMetaAiConfigured(): Boolean = isConfigured(metaAiApiKey())
-    fun isOpenAiConfigured(): Boolean = isConfigured(openAiApiKey())
 }
 
 class TriModelPipeline(
-    private val transport: ChatCompletionsTransport = HttpChatCompletionsTransport,
-    private val metaApiKeyProvider: () -> String = { PipelineSecrets.metaAiApiKey() },
-    private val openAiApiKeyProvider: () -> String = { PipelineSecrets.openAiApiKey() }
+    private val agentClient: PipelineAgentClient = FirebasePipelineAgentClient()
 ) {
-
-    internal fun requireConfiguredKey(rawKey: String, secretName: String, stageLabel: String): String {
-        val trimmed = rawKey.trim()
-        if (!PipelineSecrets.isConfigured(trimmed)) {
-            throw IllegalStateException(
-                "$secretName is not configured for $stageLabel. Add it in the AI Studio Secrets panel."
-            )
-        }
-        return trimmed
-    }
 
     suspend fun runResearch(
         userRequest: String,
         taskContext: String = "General inquiry",
         hasAttachedImage: Boolean = false
-    ): Pair<String, Long> {
-        val apiKey = requireConfiguredKey(
-            rawKey = metaApiKeyProvider(),
-            secretName = "META_AI_API_KEY",
-            stageLabel = "Stage 1 (Meta AI Research)"
-        )
-        val imageNote = if (hasAttachedImage) {
-            "\nNote: The user also attached an image that Gemini will inspect during Stage 2 paraphrasing; focus your research on the text prompt."
-        } else {
-            ""
-        }
+    ): Pair<StageCallResult, Long> {
         val startMs = System.currentTimeMillis()
-        val research = try {
-            withTimeout(META_TIMEOUT_MS) {
-                transport.postChatCompletion(
-                    endpoint = META_AI_ENDPOINT,
-                    apiKey = apiKey,
-                    modelId = META_AI_MODEL_ID,
-                    systemPrompt = """
-                        You are Stage 1 (Research Lead) powered by Meta AI in a 3-model pipeline:
-                        1. Meta AI researches the facts, structure, edge cases, and technical details.
-                        2. Gemini paraphrases your research into a polished user-facing response.
-                        3. GPT Astra audits the paraphrased output for errors.
-
-                        Provide concise, fact-dense research notes, key points, verified technical facts, and potential pitfalls.
-                        Do not address the user directly; write structured notes for Gemini.
-                    """.trimIndent(),
-                    userPrompt = "Task type: $taskContext\nRequest: $userRequest$imageNote",
-                    maxCompletionTokens = 2048
-                )
-            }
+        val result = try {
+            agentClient.runResearch(
+                userRequest = userRequest,
+                taskContext = taskContext,
+                hasAttachedImage = hasAttachedImage
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             throw IllegalStateException(
-                "Stage 1 (Meta AI • $META_AI_MODEL_ID) research failed: ${e.message}",
+                "Stage 1 (Research Agent) failed: ${e.message}",
                 e
             )
         }
-        return research to (System.currentTimeMillis() - startMs)
+        return result to (System.currentTimeMillis() - startMs)
     }
 
     suspend fun runErrorCheck(
         originalRequest: String,
-        metaResearch: String,
-        geminiDraft: String,
+        researchNotes: String,
+        paraphrasedDraft: String,
         expectJson: Boolean = false
-    ): Pair<ErrorCheckOutput, Long> {
-        val apiKey = requireConfiguredKey(
-            rawKey = openAiApiKeyProvider(),
-            secretName = "OPENAI_API_KEY",
-            stageLabel = "Stage 3 (GPT Astra Error Check)"
-        )
+    ): Pair<Pair<ErrorCheckOutput, String>, Long> {
         val startMs = System.currentTimeMillis()
-        val systemPrompt = if (expectJson) {
-            """
-                You are Stage 3 (Error Checker) powered by GPT Astra ($GPT_ASTRA_MODEL_ID).
-                Audit the Gemini-paraphrased JSON against the original request and Meta AI research notes.
-                Check for factual errors, contradictions, broken logic, invalid fields, or missing details.
-                Respond with STRICT JSON only using this exact schema:
-                {
-                  "issuesFound": boolean,
-                  "auditNote": "1 short sentence describing what was checked or fixed",
-                  "correctedJson": { ... the verified or corrected JSON matching the draft schema ... }
-                }
-            """.trimIndent()
-        } else {
-            """
-                You are Stage 3 (Error Checker) powered by GPT Astra ($GPT_ASTRA_MODEL_ID).
-                Audit the Gemini-paraphrased answer against the original request and Meta AI research notes.
-                Check for factual errors, contradictions, hallucinations, code bugs, and formatting flaws.
-                Respond with STRICT JSON only using this exact schema:
-                {
-                  "issuesFound": boolean,
-                  "auditNote": "1 short sentence describing what was checked or fixed",
-                  "finalText": "the complete verified (or corrected) user-facing response preserving style and markdown"
-                }
-            """.trimIndent()
-        }
-        val userPrompt = """
-            ORIGINAL REQUEST:
-            $originalRequest
-
-            STAGE 1 — META AI RESEARCH NOTES:
-            $metaResearch
-
-            STAGE 2 — GEMINI PARAPHRASED DRAFT:
-            $geminiDraft
-        """.trimIndent()
-
-        val raw = try {
-            withTimeout(ASTRA_TIMEOUT_MS) {
-                transport.postChatCompletion(
-                    endpoint = OPENAI_ENDPOINT,
-                    apiKey = apiKey,
-                    modelId = GPT_ASTRA_MODEL_ID,
-                    systemPrompt = systemPrompt,
-                    userPrompt = userPrompt,
-                    reasoningEffort = "low",
-                    maxCompletionTokens = 4096,
-                    jsonMode = true
-                )
-            }
+        val rawResult = try {
+            agentClient.runErrorCheck(
+                originalRequest = originalRequest,
+                researchNotes = researchNotes,
+                paraphrasedDraft = paraphrasedDraft,
+                expectJson = expectJson
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             throw IllegalStateException(
-                "Stage 3 (GPT Astra • $GPT_ASTRA_MODEL_ID) error check failed: ${e.message}",
+                "Stage 3 (Error-Check Agent) failed: ${e.message}",
                 e
             )
         }
-
-        val parsed = parseErrorCheckJson(raw, geminiDraft, expectJson)
-        return parsed to (System.currentTimeMillis() - startMs)
+        val parsed = parseErrorCheckJson(rawResult.text, paraphrasedDraft, expectJson)
+        return (parsed to rawResult.modelId) to (System.currentTimeMillis() - startMs)
     }
 
     private fun parseErrorCheckJson(
@@ -323,17 +353,22 @@ class TriModelPipeline(
     ): ErrorCheckOutput {
         val json = JSONObject(raw)
         val issuesFound = json.optBoolean("issuesFound", false)
-        val auditNote = json.optString(
-            "auditNote",
-            if (issuesFound) "GPT Astra corrected issues in the Gemini draft." else "Verified by GPT Astra with no errors found."
-        ).ifBlank {
-            if (issuesFound) "GPT Astra corrected issues in the Gemini draft." else "Verified by GPT Astra with no errors found."
+        val defaultNote = if (issuesFound) {
+            "Error-Check Agent corrected issues in the paraphrased draft."
+        } else {
+            "Verified with no errors found."
         }
+        val auditNote = json.optString("auditNote", defaultNote).ifBlank { defaultNote }
         val finalText = if (expectJson) {
-            val correctedObj = json.optJSONObject("correctedJson")
-            correctedObj?.toString()
-                ?: json.optString("finalText", "").takeIf { it.isNotBlank() }
-                ?: fallbackDraft
+            val candidateStr = json.optString("correctedJsonString", "").trim()
+            val candidateObj = json.optJSONObject("correctedJson")
+            when {
+                candidateStr.isNotBlank() && runCatching { JSONObject(candidateStr) }.isSuccess -> candidateStr
+                candidateObj != null -> candidateObj.toString()
+                else -> json.optString("finalText", "").takeIf {
+                    it.isNotBlank() && runCatching { JSONObject(it) }.isSuccess
+                } ?: fallbackDraft
+            }
         } else {
             json.optString("finalText", "").ifBlank { fallbackDraft }
         }
@@ -350,42 +385,43 @@ class TriModelPipeline(
         hasAttachedImage: Boolean = false,
         expectJson: Boolean = false,
         onStageChanged: (PipelineStage) -> Unit = {},
-        runGeminiParaphrase: suspend (metaResearch: String) -> EngineExecutionResult<String>,
+        runGeminiParaphrase: suspend (researchNotes: String) -> EngineExecutionResult<String>,
         decodeFinal: (finalText: String, trace: PipelineTrace, geminiResult: EngineExecutionResult<String>) -> T
     ): TriModelExecutionResult<T> {
         val totalStartMs = System.currentTimeMillis()
 
-        // Stage 1: Meta AI Research
+        // Stage 1: Research Agent (Firebase AI Logic — no API key)
         onStageChanged(PipelineStage.RESEARCHING)
-        val (researchNotes, researchMs) = runResearch(
+        val (researchResult, researchMs) = runResearch(
             userRequest = userRequest,
             taskContext = taskContext,
             hasAttachedImage = hasAttachedImage
         )
 
-        // Stage 2: Gemini Paraphrase (via Firebase AI Logic)
+        // Stage 2: Paraphrase Agent (Gemini 4 Neon / Hydrogen via Firebase AI Logic)
         onStageChanged(PipelineStage.PARAPHRASING)
-        val geminiResult = runGeminiParaphrase(researchNotes)
+        val geminiResult = runGeminiParaphrase(researchResult.text)
         if (geminiResult.value.isBlank()) {
-            throw IllegalStateException("Stage 2 (Gemini) returned an empty paraphrase.")
+            throw IllegalStateException("Stage 2 (Paraphrase Agent) returned an empty response.")
         }
 
-        // Stage 3: GPT Astra Error Check
+        // Stage 3: Error-Check Agent (Firebase AI Logic — no API key)
         onStageChanged(PipelineStage.ERROR_CHECKING)
-        val (checkOutput, errorCheckMs) = runErrorCheck(
+        val (auditPair, errorCheckMs) = runErrorCheck(
             originalRequest = userRequest,
-            metaResearch = researchNotes,
-            geminiDraft = geminiResult.value,
+            researchNotes = researchResult.text,
+            paraphrasedDraft = geminiResult.value,
             expectJson = expectJson
         )
+        val (checkOutput, errorCheckModelId) = auditPair
 
         val trace = PipelineTrace(
-            researchModelId = META_AI_MODEL_ID,
+            researchModelId = researchResult.modelId,
             researchLatencyMs = researchMs,
             paraphraseEngine = geminiResult.engineUsed,
             paraphraseLatencyMs = geminiResult.latencyMs,
             paraphraseFallbackTriggered = geminiResult.fallbackTriggered,
-            errorCheckModelId = GPT_ASTRA_MODEL_ID,
+            errorCheckModelId = errorCheckModelId,
             errorCheckLatencyMs = errorCheckMs,
             issuesFound = checkOutput.issuesFound,
             auditNote = checkOutput.auditNote

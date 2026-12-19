@@ -454,7 +454,7 @@ class NeonViewModel(
                                 _shopQuery.value = task.prompt
                             }
                             _shopperState.value = NeonShopperState.Success(
-                                summary = task.resultText ?: "Curated picks from Meta AI → Gemini → GPT Astra:",
+                                summary = task.resultText ?: "Curated picks from the 3-stage pipeline:",
                                 recommendedIds = task.recommendedIds,
                                 engineUsed = task.activeEngine,
                                 fallbackTriggered = task.fallbackTriggered,

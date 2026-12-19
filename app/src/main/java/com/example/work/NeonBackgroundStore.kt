@@ -313,12 +313,12 @@ object NeonBackgroundStore {
                                     )
                                 }.getOrDefault(EngineUsed.GEMINI_4_NEON)
                                 PipelineTrace(
-                                    researchModelId = traceObj.optString("researchModelId", "muse-spark-1.3"),
+                                    researchModelId = traceObj.optString("researchModelId", "gemini-4-hydrogen"),
                                     researchLatencyMs = traceObj.optLong("researchLatencyMs", 0L),
                                     paraphraseEngine = paraphraseEngine,
                                     paraphraseLatencyMs = traceObj.optLong("paraphraseLatencyMs", 0L),
                                     paraphraseFallbackTriggered = traceObj.optBoolean("paraphraseFallbackTriggered", false),
-                                    errorCheckModelId = traceObj.optString("errorCheckModelId", "gpt-6.3-astra"),
+                                    errorCheckModelId = traceObj.optString("errorCheckModelId", "gemini-4-hydrogen"),
                                     errorCheckLatencyMs = traceObj.optLong("errorCheckLatencyMs", 0L),
                                     issuesFound = traceObj.optBoolean("issuesFound", false),
                                     auditNote = traceObj.optString("auditNote", "")

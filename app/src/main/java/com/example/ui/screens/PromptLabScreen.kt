@@ -113,7 +113,7 @@ fun PromptLabScreen(
                         )
                     }
                     Text(
-                        text = "Meta AI researches, Gemini paraphrases strict JSON, and GPT Astra checks every blueprint for errors.",
+                        text = "3 keyless Firebase AI Logic stages: Research, Paraphrase strict JSON, and Error Check every blueprint.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MistSlate
                     )
@@ -286,15 +286,15 @@ fun PromptLabScreen(
                                 )
                                 Column {
                                     Text(
-                                        text = "Running Meta AI → Gemini → GPT Astra…",
+                                        text = "Running Research → Paraphrase → Check…",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = StarlightWhite
                                     )
                                     Text(
                                         text = if (backgroundExecutionEnabled) {
-                                            "3-stage research, paraphrase, and error check continue safely in background."
+                                            "3-stage keyless pipeline continues safely in the background."
                                         } else {
-                                            "Meta AI researches, Gemini formats JSON with backup failover, and GPT Astra audits for errors."
+                                            "Stage 1 researches, Stage 2 paraphrases JSON with failover, and Stage 3 checks for errors."
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MistSlate

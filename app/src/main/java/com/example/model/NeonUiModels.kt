@@ -130,18 +130,18 @@ data class NeonOrderReceipt(
 enum class PipelineStage(val stepNumber: Int, val label: String, val detail: String) {
     RESEARCHING(
         stepNumber = 1,
-        label = "Meta AI Researching",
-        detail = "Stage 1/3 • Gathering facts via Meta AI (muse-spark-1.3)"
+        label = "Research Agent",
+        detail = "Stage 1/3 • Gathering facts (gemini-4-hydrogen, no API key)"
     ),
     PARAPHRASING(
         stepNumber = 2,
-        label = "Gemini Paraphrasing",
-        detail = "Stage 2/3 • Rewriting clearly via Gemini 4 Neon / Hydrogen"
+        label = "Paraphrase Agent",
+        detail = "Stage 2/3 • Rewriting clearly (gemini-4-neon / backup)"
     ),
     ERROR_CHECKING(
         stepNumber = 3,
-        label = "GPT Astra Error Checking",
-        detail = "Stage 3/3 • Auditing for errors via GPT Astra (gpt-6.3-astra)"
+        label = "Error-Check Agent",
+        detail = "Stage 3/3 • Auditing facts & logic (gemini-4-hydrogen)"
     )
 }
 

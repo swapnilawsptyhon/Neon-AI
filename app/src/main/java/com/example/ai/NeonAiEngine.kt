@@ -412,14 +412,14 @@ class NeonAiEngine(
         val (primary, fallback) = getOrCreatePersonaModels(persona, membershipTier)
         val composedPrompt = if (!researchNotes.isNullOrBlank()) {
             """
-                You are Stage 2 (Paraphraser) in a 3-model pipeline.
-                Paraphrase and clearly present the Meta AI research notes below to answer the user's request in your active persona voice.
+                You are Stage 2 (Paraphrase Agent) in a keyless 3-stage Firebase AI Logic pipeline.
+                Paraphrase and clearly present the Stage 1 research notes below to answer the user's request in your active persona voice.
                 Do NOT invent facts not supported by the research notes (if an image is attached, incorporate what you directly observe).
 
                 USER REQUEST:
                 ${userText.ifBlank { "Analyze this image in detail." }}
 
-                META AI RESEARCH NOTES:
+                STAGE 1 RESEARCH NOTES:
                 $researchNotes
             """.trimIndent()
         } else {
@@ -466,10 +466,10 @@ class NeonAiEngine(
         val (primaryBlueprint, fallbackBlueprint) = getOrCreateBlueprintModels(membershipTier)
         val prompt = if (!researchNotes.isNullOrBlank()) {
             """
-                You are Stage 2 (Paraphraser). Paraphrase these Meta AI research notes into a crisp, actionable Neon Blueprint JSON for:
+                You are Stage 2 (Paraphrase Agent). Paraphrase these Stage 1 research notes into a crisp, actionable Neon Blueprint JSON for:
                 "$topic"
 
-                META AI RESEARCH NOTES:
+                STAGE 1 RESEARCH NOTES:
                 $researchNotes
             """.trimIndent()
         } else {
@@ -573,7 +573,7 @@ class NeonAiEngine(
             "- id=${product.id} | name=${product.name} | category=${product.category.label} | price=$${product.priceCents / 100.0} | ${product.subtitle}"
         }
         val researchSection = if (!researchNotes.isNullOrBlank()) {
-            "\nStage 1 Meta AI Research Notes (paraphrase concisely into summary):\n$researchNotes"
+            "\nStage 1 Research Notes (paraphrase concisely into summary):\n$researchNotes"
         } else {
             ""
         }
@@ -607,7 +607,7 @@ class NeonAiEngine(
 
     fun parseShopperJson(rawJson: String, catalog: List<NeonProduct>): Pair<String, List<String>> {
         val json = JSONObject(rawJson)
-        val summary = json.optString("summary", "Curated picks from Meta AI → Gemini → GPT Astra:")
+        val summary = json.optString("summary", "Curated picks from the 3-stage pipeline:")
         val idsArray = json.optJSONArray("recommendedIds")
         val validCatalogIds = catalog.map { it.id }.toSet()
         val pickedIds = buildList {

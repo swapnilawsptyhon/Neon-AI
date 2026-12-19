@@ -258,9 +258,9 @@ fun NeonTopHeader(
                         ) {
                             Text(
                                 text = if (routingMode == RoutingMode.AUTO_FAILOVER) {
-                                    "META•G4•ASTRA"
+                                    "3-STAGE • G4"
                                 } else {
-                                    "META•G4H•ASTRA"
+                                    "3-STAGE • G4H"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NeonCyan,
@@ -376,7 +376,7 @@ fun NeonEngineBadge(
     }
     val label = buildString {
         if (pipelineTrace != null) {
-            append("META AI → ")
+            append("RESEARCH → ")
         }
         if (fallbackTriggered) {
             append("G4 HYDROGEN")
@@ -386,7 +386,7 @@ fun NeonEngineBadge(
             append("GEMINI 4")
         }
         if (pipelineTrace != null) {
-            append(" → GPT ASTRA")
+            append(" → CHECKED")
         }
         if (latencyMs != null) {
             append(" • ${latencyMs}ms")
@@ -424,7 +424,7 @@ fun NeonEngineBadge(
         if (pipelineTrace != null && pipelineTrace.auditNote.isNotBlank()) {
             val auditColor = if (pipelineTrace.issuesFound) NeonAmber else NeonMint
             Text(
-                text = "Astra check (${pipelineTrace.errorCheckModelId}): ${pipelineTrace.auditNote}",
+                text = "Error check (${pipelineTrace.errorCheckModelId}): ${pipelineTrace.auditNote}",
                 style = MaterialTheme.typography.labelSmall,
                 color = auditColor.copy(alpha = 0.92f)
             )
@@ -748,9 +748,9 @@ fun NeonConnectingCard(
                     ) {
                         Text(
                             text = when (stage) {
-                                PipelineStage.RESEARCHING -> "1 Meta AI"
-                                PipelineStage.PARAPHRASING -> "2 Gemini"
-                                PipelineStage.ERROR_CHECKING -> "3 Astra"
+                                PipelineStage.RESEARCHING -> "1 Research"
+                                PipelineStage.PARAPHRASING -> "2 Paraphrase"
+                                PipelineStage.ERROR_CHECKING -> "3 Check"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = chipColor,
