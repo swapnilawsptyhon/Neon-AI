@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -26,6 +27,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -53,9 +55,11 @@ import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.size.Size
 import com.example.R
+import com.example.ai.ExternalAiHandoff
 import com.example.ai.PRIMARY_MODEL_NAME
 import com.example.ai.RESEARCH_PRIMARY_MODEL_ID
 import com.example.model.EngineUsed
+import com.example.ui.screens.LocalOpenInAppWeb
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
 import com.example.ui.theme.MistSlate
@@ -123,7 +127,7 @@ val studioAiModels: List<StudioAiModelSpec> = listOf(
     StudioAiModelSpec(
         id = "meta-ai",
         displayName = "Meta AI",
-        roleLabel = "Research badge",
+        roleLabel = "Free web ($0)",
         logoUrl = META_AI_LOGO_THUMB_URL,
         accent = NeonCyan,
         contentDescriptionRes = R.string.cd_model_logo_meta,
@@ -133,7 +137,7 @@ val studioAiModels: List<StudioAiModelSpec> = listOf(
     StudioAiModelSpec(
         id = "gpt-6.3-astra",
         displayName = "GPT-6.3 Astra",
-        roleLabel = "Audit badge",
+        roleLabel = "Free web ($0)",
         logoUrl = GPT_ASTRA_LOGO_URL,
         accent = NeonMint,
         contentDescriptionRes = R.string.cd_model_logo_gpt,
@@ -143,7 +147,7 @@ val studioAiModels: List<StudioAiModelSpec> = listOf(
     StudioAiModelSpec(
         id = PRIMARY_MODEL_NAME,
         displayName = "Gemini",
-        roleLabel = "Paraphrase",
+        roleLabel = "Live • Paraphrase",
         logoUrl = GEMINI_LOGO_URL,
         accent = NeonMagenta,
         contentDescriptionRes = R.string.cd_model_logo_gemini,
@@ -153,7 +157,7 @@ val studioAiModels: List<StudioAiModelSpec> = listOf(
     StudioAiModelSpec(
         id = RESEARCH_PRIMARY_MODEL_ID,
         displayName = "G4 Hydrogen",
-        roleLabel = "Failover & check",
+        roleLabel = "Live • Research/Audit",
         logoUrl = GEMINI_HYDROGEN_LOGO_URL,
         accent = Ultraviolet,
         contentDescriptionRes = R.string.cd_model_logo_hydrogen,
@@ -470,6 +474,8 @@ fun StudioModelLineupCard(
             }
 
             // Compact 2x2 grid so every logo renders clearly while staying small and sleek
+            val context = LocalContext.current
+            val openInAppWeb = LocalOpenInAppWeb.current
             studioAiModels.chunked(2).forEach { rowModels ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -477,19 +483,27 @@ fun StudioModelLineupCard(
                 ) {
                     rowModels.forEach { spec ->
                         val isMeta = isMetaAiLogoUrl(spec.logoUrl)
+                        val isGpt = spec.id == "gpt-6.3-astra"
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = CyberSurface.copy(alpha = 0.92f),
                             border = BorderStroke(1.dp, spec.accent.copy(alpha = 0.4f)),
                             modifier = Modifier
                                 .weight(1f)
-                                .then(
-                                    if (onModelClick != null) {
-                                        Modifier.clickable(onClick = onModelClick)
-                                    } else {
-                                        Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    when {
+                                        isMeta -> ExternalAiHandoff.openMetaAiInApp(
+                                            context = context,
+                                            webViewFallback = openInAppWeb
+                                        )
+                                        isGpt -> ExternalAiHandoff.openChatGptInApp(
+                                            context = context,
+                                            webViewFallback = openInAppWeb
+                                        )
+                                        else -> onModelClick?.invoke()
                                     }
-                                )
+                                }
                                 .testTag("model_logo_card_${spec.id}")
                         ) {
                             Row(
@@ -532,6 +546,108 @@ fun StudioModelLineupCard(
                         }
                     }
                 }
+            }
+
+            Text(
+                text = stringResource(R.string.handoff_helper_note),
+                style = MaterialTheme.typography.labelSmall,
+                color = MistSlate
+            )
+        }
+    }
+}
+
+@Composable
+fun ExternalAiHandoffRow(
+    text: String,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val openInAppWeb = LocalOpenInAppWeb.current
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = NeonCyan.copy(alpha = 0.08f),
+            border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.4f)),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(50))
+                .clickable {
+                    ExternalAiHandoff.openMetaAiInApp(
+                        context = context,
+                        promptText = text,
+                        webViewFallback = openInAppWeb
+                    )
+                }
+                .testTag("handoff_meta_ai_chip")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ModelLogoAvatar(
+                    logoUrl = META_AI_LOGO_THUMB_URL,
+                    contentDescription = stringResource(R.string.cd_model_logo_meta),
+                    accent = NeonCyan,
+                    width = 18.dp,
+                    height = 18.dp,
+                    shape = CircleShape,
+                    borderWidth = 1.dp,
+                    contentScale = ContentScale.Fit,
+                    lightBackdrop = true,
+                    innerPadding = 1.dp
+                )
+                Text(
+                    text = stringResource(R.string.handoff_meta_ai),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NeonCyan,
+                    maxLines = 1
+                )
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = NeonMint.copy(alpha = 0.08f),
+            border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.4f)),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(50))
+                .clickable {
+                    ExternalAiHandoff.openChatGptInApp(
+                        context = context,
+                        answerText = text,
+                        webViewFallback = openInAppWeb
+                    )
+                }
+                .testTag("handoff_chatgpt_chip")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ModelLogoAvatar(
+                    logoUrl = GPT_ASTRA_LOGO_URL,
+                    contentDescription = stringResource(R.string.cd_model_logo_gpt),
+                    accent = NeonMint,
+                    width = 22.dp,
+                    height = 16.dp,
+                    shape = RoundedCornerShape(4.dp),
+                    borderWidth = 1.dp,
+                    contentScale = ContentScale.Crop
+                )
+                Text(
+                    text = stringResource(R.string.handoff_chatgpt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NeonMint,
+                    maxLines = 1
+                )
             }
         }
     }

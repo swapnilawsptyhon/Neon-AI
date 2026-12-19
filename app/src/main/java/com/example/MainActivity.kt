@@ -72,8 +72,12 @@ import com.example.ui.NeonViewModel
 import com.example.ui.components.NeonAuroraBackground
 import com.example.ui.components.NeonTopHeader
 import com.example.ui.screens.CardsWalletScreen
+import androidx.compose.runtime.CompositionLocalProvider
 import com.example.ui.screens.ChatStudioScreen
 import com.example.ui.screens.EngineMonitorScreen
+import com.example.ui.screens.ExternalAiWebScreen
+import com.example.ui.screens.ExternalAiWebTarget
+import com.example.ui.screens.LocalOpenInAppWeb
 import com.example.ui.screens.NeonShopScreen
 import com.example.ui.screens.PromptLabScreen
 import com.example.ui.theme.CyberSurface
@@ -237,11 +241,14 @@ fun NeonAiApp(
         }
     }
 
-    // Handle system back on secondary tabs
-    BackHandler(enabled = selectedTab != StudioTab.STUDIO) {
+    var activeWebTarget by remember { mutableStateOf<ExternalAiWebTarget?>(null) }
+
+    // Handle system back on secondary tabs when in-app web overlay is closed
+    BackHandler(enabled = activeWebTarget == null && selectedTab != StudioTab.STUDIO) {
         viewModel.selectTab(StudioTab.STUDIO)
     }
 
+    CompositionLocalProvider(LocalOpenInAppWeb provides { activeWebTarget = it }) {
     NeonAuroraBackground {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useRail = maxWidth >= 600.dp
@@ -480,5 +487,14 @@ fun NeonAiApp(
                 }
             }
         }
+    }
+
+    activeWebTarget?.let { target ->
+        ExternalAiWebScreen(
+            target = target,
+            onClose = { activeWebTarget = null },
+            modifier = Modifier.fillMaxSize()
+        )
+    }
     }
 }

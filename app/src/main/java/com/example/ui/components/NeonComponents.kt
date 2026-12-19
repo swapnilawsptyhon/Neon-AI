@@ -568,6 +568,10 @@ fun NeonMessageBubble(
                     Spacer(modifier = Modifier.height(10.dp))
 
                     FormattedNeonResponse(text = message.text)
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    ExternalAiHandoffRow(text = message.text)
                 }
             }
         }
