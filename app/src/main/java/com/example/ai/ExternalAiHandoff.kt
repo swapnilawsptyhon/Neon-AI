@@ -16,6 +16,7 @@ import com.example.ui.theme.ObsidianVoid
 
 object ExternalAiHandoff {
 
+    const val MUSE_AI_WEB_URL = "https://muse.ai/"
     const val META_AI_WEB_URL = "https://www.meta.ai/"
     const val CHATGPT_WEB_URL = "https://chatgpt.com/"
     private const val MAX_PREFILL_QUERY_LENGTH = 900
@@ -69,6 +70,41 @@ object ExternalAiHandoff {
         )
     }
 
+    fun prepareMuseAiTarget(context: Context, promptText: String = ""): ExternalAiWebTarget {
+        val prepared = promptText.trim().take(2400)
+        if (prepared.isNotBlank()) {
+            copyPromptWithToast(context, label = "muse.ai Prompt", text = prepared)
+        }
+        return ExternalAiWebTarget(
+            title = "muse.ai",
+            url = MUSE_AI_WEB_URL,
+            copiedPrompt = prepared,
+            isMetaAi = true
+        )
+    }
+
+    fun openMuseAiInApp(
+        context: Context,
+        promptText: String = "",
+        webViewFallback: ((ExternalAiWebTarget) -> Unit)? = null
+    ) {
+        val target = prepareMuseAiTarget(context, promptText)
+        openInCustomTabOrFallback(context, target, webViewFallback)
+    }
+
+    fun openMuseAiInWebView(
+        context: Context,
+        promptText: String = "",
+        webViewLauncher: ((ExternalAiWebTarget) -> Unit)?
+    ) {
+        val target = prepareMuseAiTarget(context, promptText)
+        if (webViewLauncher != null) {
+            webViewLauncher(target)
+        } else {
+            openInCustomTabOrFallback(context, target, null)
+        }
+    }
+
     fun openMetaAiInApp(
         context: Context,
         promptText: String = "",
@@ -120,7 +156,7 @@ object ExternalAiHandoff {
                     .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
                     .setDefaultColorSchemeParams(colorParams)
                     .setShowTitle(true)
-                    .setUrlBarHidingEnabled(true)
+                    .setUrlBarHidingEnabled(false)
                     .setShareState(CustomTabsIntent.SHARE_STATE_ON)
                     .build()
                 customTabsIntent.intent.setPackage(customTabPackage)
@@ -139,6 +175,42 @@ object ExternalAiHandoff {
 
         if (openExternalUrl(context, target.url)) return
         webViewFallback?.invoke(target)
+    }
+
+    fun launchCustomTabOrBrowser(context: Context, url: String): Boolean {
+        if (!url.startsWith("https://")) return false
+        val uri = Uri.parse(url)
+        val customTabPackage = runCatching {
+            CustomTabsClient.getPackageName(context, null)
+        }.getOrNull()
+        if (!customTabPackage.isNullOrBlank()) {
+            val launched = try {
+                val colorParams = CustomTabColorSchemeParams.Builder()
+                    .setToolbarColor(ObsidianVoid.toArgb())
+                    .setSecondaryToolbarColor(ObsidianVoid.toArgb())
+                    .setNavigationBarColor(ObsidianVoid.toArgb())
+                    .build()
+                val customTabsIntent = CustomTabsIntent.Builder()
+                    .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
+                    .setDefaultColorSchemeParams(colorParams)
+                    .setShowTitle(true)
+                    .setUrlBarHidingEnabled(false)
+                    .setShareState(CustomTabsIntent.SHARE_STATE_ON)
+                    .build()
+                customTabsIntent.intent.setPackage(customTabPackage)
+                if (context !is android.app.Activity) {
+                    customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                customTabsIntent.launchUrl(context, uri)
+                true
+            } catch (_: ActivityNotFoundException) {
+                false
+            } catch (_: SecurityException) {
+                false
+            }
+            if (launched) return true
+        }
+        return openExternalUrl(context, url)
     }
 
     fun copyPromptWithToast(context: Context, label: String, text: String) {

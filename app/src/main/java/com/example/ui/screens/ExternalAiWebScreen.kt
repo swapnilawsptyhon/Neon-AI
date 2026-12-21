@@ -64,6 +64,7 @@ import com.example.ai.ExternalAiHandoff
 import com.example.ui.components.GPT_ASTRA_LOGO_URL
 import com.example.ui.components.META_AI_LOGO_THUMB_URL
 import com.example.ui.components.ModelLogoAvatar
+import com.example.ui.components.MuseAiLogoBadge
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
 import com.example.ui.theme.MistSlate
@@ -82,6 +83,7 @@ data class ExternalAiWebTarget(
 val LocalOpenInAppWeb = compositionLocalOf<((ExternalAiWebTarget) -> Unit)?> { null }
 
 private val ALLOWED_WEB_HOST_SUFFIXES = listOf(
+    "muse.ai",
     "meta.ai",
     "meta.com",
     "facebook.com",
@@ -180,17 +182,21 @@ fun ExternalAiWebScreen(
                     )
                 }
 
-                ModelLogoAvatar(
-                    logoUrl = logoUrl,
-                    contentDescription = target.title,
-                    accent = accent,
-                    width = if (target.isMetaAi) 28.dp else 34.dp,
-                    height = 24.dp,
-                    shape = RoundedCornerShape(6.dp),
-                    contentScale = if (target.isMetaAi) ContentScale.Fit else ContentScale.Crop,
-                    lightBackdrop = target.isMetaAi,
-                    innerPadding = if (target.isMetaAi) 2.dp else 0.dp
-                )
+                if (target.title.contains("muse", ignoreCase = true)) {
+                    MuseAiLogoBadge(size = 28.dp)
+                } else {
+                    ModelLogoAvatar(
+                        logoUrl = logoUrl,
+                        contentDescription = target.title,
+                        accent = accent,
+                        width = if (target.isMetaAi) 28.dp else 34.dp,
+                        height = 24.dp,
+                        shape = RoundedCornerShape(6.dp),
+                        contentScale = if (target.isMetaAi) ContentScale.Fit else ContentScale.Crop,
+                        lightBackdrop = target.isMetaAi,
+                        innerPadding = if (target.isMetaAi) 2.dp else 0.dp
+                    )
+                }
 
                 Column(
                     modifier = Modifier

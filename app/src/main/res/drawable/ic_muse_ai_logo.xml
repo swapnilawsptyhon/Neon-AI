@@ -1,0 +1,38 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+
+    <!-- Dark inner glow badge backdrop -->
+    <path
+        android:pathData="M24,4 C35.05,4 44,12.95 44,24 C44,35.05 35.05,44 24,44 C12.95,44 4,35.05 4,24 C4,12.95 12.95,4 24,4 Z"
+        android:fillColor="#0D1224" />
+
+    <!-- Stylized ribbon M loop representing Muse AI Agent -->
+    <path
+        android:pathData="M11,31 L11,18 C11,14.5 15.2,13.2 17.5,15.8 L24,23.5 L30.5,15.8 C32.8,13.2 37,14.5 37,18 L37,31"
+        android:strokeWidth="4.6"
+        android:fillColor="#00000000"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="10"
+                android:startY="14"
+                android:endX="38"
+                android:endY="32">
+                <item android:offset="0.0" android:color="#00E5FF" />
+                <item android:offset="0.5" android:color="#8F4DFF" />
+                <item android:offset="1.0" android:color="#FF3EA5" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Orbiting spark dot -->
+    <path
+        android:pathData="M24,9.5 L25.2,12.3 L28,13.5 L25.2,14.7 L24,17.5 L22.8,14.7 L20,13.5 L22.8,12.3 Z"
+        android:fillColor="#00F5B8" />
+</vector>

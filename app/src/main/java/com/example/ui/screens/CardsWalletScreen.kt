@@ -330,7 +330,7 @@ fun CardsWalletScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    text = "CARD VALIDATOR",
+                                    text = "CARD VALIDATOR • ${CardValidator.supportedNetworkCount} NETWORKS",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (validation.isValid) NeonMint else NeonCyan
                                 )
@@ -348,6 +348,12 @@ fun CardsWalletScreen(
                                 )
                             }
                         }
+
+                        Text(
+                            text = "Industry (MII): ${validation.miiCategory}. Checks ISO/IEC 7812 prefixes on-device and saves only the masked last 4 digits; confirming live account funds requires a bank processor.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MistSlate
+                        )
 
                         validation.checks.forEach { check ->
                             Row(

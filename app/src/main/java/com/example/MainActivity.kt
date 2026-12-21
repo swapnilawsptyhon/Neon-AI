@@ -78,6 +78,8 @@ import com.example.ui.screens.EngineMonitorScreen
 import com.example.ui.screens.ExternalAiWebScreen
 import com.example.ui.screens.ExternalAiWebTarget
 import com.example.ui.screens.LocalOpenInAppWeb
+import com.example.ui.screens.LocalOpenMuseHub
+import com.example.ui.screens.MuseHubScreen
 import com.example.ui.screens.NeonShopScreen
 import com.example.ui.screens.PromptLabScreen
 import com.example.ui.theme.CyberSurface
@@ -242,13 +244,17 @@ fun NeonAiApp(
     }
 
     var activeWebTarget by remember { mutableStateOf<ExternalAiWebTarget?>(null) }
+    var isMuseOpen by remember { mutableStateOf(false) }
 
-    // Handle system back on secondary tabs when in-app web overlay is closed
-    BackHandler(enabled = activeWebTarget == null && selectedTab != StudioTab.STUDIO) {
+    // Handle system back on secondary tabs when overlays are closed
+    BackHandler(enabled = !isMuseOpen && activeWebTarget == null && selectedTab != StudioTab.STUDIO) {
         viewModel.selectTab(StudioTab.STUDIO)
     }
 
-    CompositionLocalProvider(LocalOpenInAppWeb provides { activeWebTarget = it }) {
+    CompositionLocalProvider(
+        LocalOpenInAppWeb provides { activeWebTarget = it },
+        LocalOpenMuseHub provides { isMuseOpen = true }
+    ) {
     NeonAuroraBackground {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useRail = maxWidth >= 600.dp
@@ -487,6 +493,20 @@ fun NeonAiApp(
                 }
             }
         }
+    }
+
+    if (isMuseOpen) {
+        MuseHubScreen(
+            onClose = { isMuseOpen = false },
+            onOpenTab = { tab -> viewModel.selectTab(tab) },
+            savedCards = savedCards,
+            selectedCardId = selectedCardId,
+            onSelectCard = viewModel::selectSavedCard,
+            onAddCard = { name, number, expiry, cvc ->
+                viewModel.validateAndAddCard(name, number, expiry, cvc).isValid
+            },
+            modifier = Modifier.fillMaxSize()
+        )
     }
 
     activeWebTarget?.let { target ->

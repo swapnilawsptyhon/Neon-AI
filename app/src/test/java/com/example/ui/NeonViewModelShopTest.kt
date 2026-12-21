@@ -140,13 +140,13 @@ class NeonViewModelShopTest {
     }
 
     @Test
-    fun `diners club card fails wallet add and card removal updates selection`() {
+    fun `unknown bin card fails wallet add and card removal updates selection`() {
         val vm = createViewModel()
         vm.addCustomPaymentToCart("Fiber Internet", "INV-10", 6500)
 
         val badResult = vm.validateAndAddCard(
             cardholderName = "Alex Mercer",
-            cardNumberInput = "3612 3456 7890 12",
+            cardNumberInput = "9876 5432 1098 7654",
             expiryInput = "12/29",
             cvcInput = "123"
         )

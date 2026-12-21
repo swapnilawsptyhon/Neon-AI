@@ -60,6 +60,7 @@ import com.example.ai.PRIMARY_MODEL_NAME
 import com.example.ai.RESEARCH_PRIMARY_MODEL_ID
 import com.example.model.EngineUsed
 import com.example.ui.screens.LocalOpenInAppWeb
+import com.example.ui.screens.LocalOpenMuseHub
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
 import com.example.ui.theme.MistSlate
@@ -86,6 +87,54 @@ const val GEMINI_LOGO_URL =
     "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTMg-lOp34yfGtW37bLceEQk4_DridquqpLuJ60f_yKcA&s=10"
 const val GEMINI_HYDROGEN_LOGO_URL =
     "https://antigravity.google/assets/image/blog/4-Hydrogen---Wide.png"
+const val MUSE_AI_LOGO_URL =
+    "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQM35Zse5HzJX-DcNmVxBI343kDAz3ZjXZnr1NSeIOlwD8XtJqmDPtqd6g&s=10"
+
+@Composable
+fun MuseAiLogoBadge(
+    size: Dp,
+    modifier: Modifier = Modifier,
+    contentDescription: String = "muse.ai logo"
+) {
+    val context = LocalContext.current
+    val request = remember(context) {
+        ImageRequest.Builder(context)
+            .data(MUSE_AI_LOGO_URL)
+            .setHeader("User-Agent", LOGO_USER_AGENT)
+            .size(Size(320, 320))
+            .allowHardware(false)
+            .diskCachePolicy(CachePolicy.ENABLED)
+            .memoryCachePolicy(CachePolicy.ENABLED)
+            .crossfade(true)
+            .build()
+    }
+    SubcomposeAsyncImage(
+        model = request,
+        imageLoader = getStudioLogoImageLoader(context),
+        contentDescription = contentDescription,
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .border(1.dp, NeonMagenta.copy(alpha = 0.55f), CircleShape),
+        loading = {
+            Image(
+                painter = painterResource(id = R.drawable.ic_muse_ai_logo),
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        },
+        error = {
+            Image(
+                painter = painterResource(id = R.drawable.ic_muse_ai_logo),
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    )
+}
 
 private val META_AI_CANDIDATE_URLS = listOf(
     META_AI_LOGO_THUMB_URL,
@@ -544,6 +593,68 @@ fun StudioModelLineupCard(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            val openMuseHub = LocalOpenMuseHub.current
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = CyberSurface.copy(alpha = 0.94f),
+                border = BorderStroke(
+                    width = 1.dp,
+                    brush = Brush.horizontalGradient(
+                        listOf(NeonCyan.copy(alpha = 0.65f), NeonMagenta.copy(alpha = 0.65f))
+                    )
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .clickable {
+                        if (openMuseHub != null) {
+                            openMuseHub()
+                        } else {
+                            ExternalAiHandoff.openMuseAiInApp(context, webViewFallback = openInAppWeb)
+                        }
+                    }
+                    .testTag("open_muse_hub_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    MuseAiLogoBadge(size = 34.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "muse.ai • Agent Hub",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = StarlightWhite,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Ideas • Side Chats • Routines • Library • Sentinel • Voice",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MistSlate,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = NeonMagenta.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, NeonMagenta.copy(alpha = 0.55f))
+                    ) {
+                        Text(
+                            text = "OPEN",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NeonMagenta,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
                     }
                 }
             }

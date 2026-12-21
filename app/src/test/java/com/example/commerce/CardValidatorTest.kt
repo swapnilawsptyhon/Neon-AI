@@ -104,8 +104,8 @@ class CardValidatorTest {
     }
 
     @Test
-    fun `does not accept diners club prefixes`() {
-        listOf("3005 1234 5678 90", "3612 3456 7890 12", "3812 3456 7890 12").forEach { number ->
+    fun `accepts diners club global prefixes without luhn`() {
+        listOf("3005 123456 7890", "3612 345678 9012", "3812 345678 9012").forEach { number ->
             val dinersResult = CardValidator.validate(
                 cardholderName = "Alex Mercer",
                 cardNumberInput = number,
@@ -114,9 +114,33 @@ class CardValidatorTest {
                 currentYear = 2026,
                 currentMonth = 12
             )
-            assertFalse(dinersResult.isValid)
-            assertEquals(CardNetwork.UNKNOWN, dinersResult.network)
+            assertTrue(dinersResult.isValid)
+            assertEquals(CardNetwork.DINERS_CLUB, dinersResult.network)
         }
+    }
+
+    @Test
+    fun `recognizes additional global networks and classifies unknown MII`() {
+        val maestro = CardValidator.validate("Nova Sterling", "5018 0099 8877 6650", "10/29", "912", 2026, 12)
+        assertTrue(maestro.isValid)
+        assertEquals(CardNetwork.MAESTRO, maestro.network)
+
+        val mir = CardValidator.validate("Nova Sterling", "2200 1199 8877 6650", "10/29", "912", 2026, 12)
+        assertTrue(mir.isValid)
+        assertEquals(CardNetwork.MIR, mir.network)
+
+        val troy = CardValidator.validate("Nova Sterling", "9792 0099 8877 6650", "10/29", "912", 2026, 12)
+        assertTrue(troy.isValid)
+        assertEquals(CardNetwork.TROY, troy.network)
+
+        val rupay = CardValidator.validate("Nova Sterling", "6521 0099 8877 6650", "10/29", "912", 2026, 12)
+        assertTrue(rupay.isValid)
+        assertEquals(CardNetwork.RUPAY, rupay.network)
+
+        val unknown = CardValidator.validate("Nova Sterling", "7999 0099 8877 6650", "10/29", "912", 2026, 12)
+        assertFalse(unknown.isValid)
+        assertEquals(CardNetwork.UNKNOWN, unknown.network)
+        assertEquals("Petroleum & Future Industry", unknown.miiCategory)
     }
 
     @Test
