@@ -16,6 +16,7 @@ enum class AgentToolType(val label: String, val isSensitiveDefault: Boolean) {
 
 enum class AgentStepStatus {
     PENDING,
+    NEEDS_INPUT,
     WAITING_APPROVAL,
     RUNNING,
     SUCCEEDED,
@@ -38,6 +39,7 @@ data class AgentStep(
 enum class AgentRunStatus {
     IDLE,
     RUNNING,
+    NEEDS_INPUT,
     PAUSED_FOR_APPROVAL,
     COMPLETED,
     PARTIAL_FAILURE
@@ -61,8 +63,49 @@ data class AgentRun(
 
     val activeStepIndex: Int
         get() = steps.indexOfFirst {
-            it.status == AgentStepStatus.WAITING_APPROVAL ||
+            it.status == AgentStepStatus.NEEDS_INPUT ||
+                it.status == AgentStepStatus.WAITING_APPROVAL ||
                 it.status == AgentStepStatus.RUNNING ||
                 it.status == AgentStepStatus.PENDING
         }.coerceAtLeast(0)
 }
+
+/**
+ * Structured intent output produced by Neon AI (Firebase AI Logic) to replace
+ * brittle keyword-only routing. Nullable route fields must never be fabricated.
+ */
+data class AgentFlightIntent(
+    val originCode: String? = null,
+    val destCode: String? = null,
+    val departureDateIso: String? = null,
+    val cabinClass: String? = null,
+    val wantsCheckout: Boolean = false
+)
+
+data class AgentPlannerIntent(
+    val title: String,
+    val dateIso: String? = null,
+    val category: String = "Daily"
+)
+
+data class AgentFootballIntent(
+    val targetTab: String = "HOME"
+)
+
+data class AgentMemoryIntent(
+    val memoryText: String
+)
+
+data class AgentResearchIntent(
+    val topic: String
+)
+
+data class AgentIntentPlan(
+    val summary: String,
+    val flight: AgentFlightIntent? = null,
+    val planner: AgentPlannerIntent? = null,
+    val football: AgentFootballIntent? = null,
+    val memory: AgentMemoryIntent? = null,
+    val research: AgentResearchIntent? = null,
+    val missingInfoPrompt: String? = null
+)

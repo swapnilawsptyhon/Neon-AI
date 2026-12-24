@@ -2,6 +2,12 @@ package com.example.ai
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.agent.AgentFlightIntent
+import com.example.agent.AgentFootballIntent
+import com.example.agent.AgentIntentPlan
+import com.example.agent.AgentMemoryIntent
+import com.example.agent.AgentPlannerIntent
+import com.example.agent.AgentResearchIntent
 import com.example.model.EngineUsed
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
@@ -155,6 +161,84 @@ class NeonAiEngine(
         },
         systemInstruction = content {
             text("You are the Gemini 4 Neon Personal Shopper for Neon Shop. Recommend only IDs present in the catalog.")
+        }
+    )
+
+    private val agentIntentSchema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "summary" to Schema.string(description = "One concise sentence describing what the user wants to accomplish"),
+                "wantsFlight" to Schema.boolean(description = "True if the user wants to search, compare, plan, or book a flight"),
+                "flightOriginCode" to Schema.string(description = "3-letter IATA origin airport code ONLY if explicitly known from user goal or saved memory; null otherwise. Never guess or default.", nullable = true),
+                "flightDestCode" to Schema.string(description = "3-letter IATA destination airport code ONLY if explicitly known from user goal or saved memory; null otherwise. Never guess or default.", nullable = true),
+                "flightDateIso" to Schema.string(description = "Departure date in YYYY-MM-DD format if clearly stated or resolvable from todayIso; null otherwise.", nullable = true),
+                "flightCabin" to Schema.string(description = "Cabin class (Economy, Premium Economy, Business, First) if mentioned; null otherwise.", nullable = true),
+                "wantsCheckout" to Schema.boolean(description = "True only if the user intends to purchase, book, or pay for a flight"),
+                "wantsPlannerTask" to Schema.boolean(description = "True if the user wants to add a reminder, event, study session, drill, or to-do task"),
+                "plannerTitle" to Schema.string(description = "Concise task title when wantsPlannerTask is true", nullable = true),
+                "plannerDateIso" to Schema.string(description = "Task date in YYYY-MM-DD format when wantsPlannerTask is true", nullable = true),
+                "plannerCategory" to Schema.enumeration(
+                    values = listOf("Daily", "Study", "Soccer", "Travel"),
+                    description = "Best category for the planner task"
+                ),
+                "wantsFootballKingdom" to Schema.boolean(description = "True if the user wants to practice football/soccer skills, drills, quizzes, challenges, or open Football Kingdom"),
+                "footballTab" to Schema.enumeration(
+                    values = listOf("HOME", "CHALLENGES", "SKILLS", "QUIZ", "BADGES", "COACH"),
+                    description = "Most relevant Football Kingdom view"
+                ),
+                "wantsSaveMemory" to Schema.boolean(description = "True if the user wants Neon AI to remember a lasting personal preference or fact"),
+                "memoryText" to Schema.string(description = "Clean factual preference text to store when wantsSaveMemory is true", nullable = true),
+                "wantsResearch" to Schema.boolean(description = "True if the user wants current web/multi-AI research, news, or comparisons with multiple perspectives"),
+                "researchTopic" to Schema.string(description = "Focused research topic when wantsResearch is true", nullable = true),
+                "missingInfoPrompt" to Schema.string(description = "Clear prompt asking for missing required details (for example, departure or arrival airport codes); null if nothing is missing.", nullable = true)
+            ),
+            optionalProperties = listOf(
+                "flightOriginCode",
+                "flightDestCode",
+                "flightDateIso",
+                "flightCabin",
+                "plannerTitle",
+                "plannerDateIso",
+                "memoryText",
+                "researchTopic",
+                "missingInfoPrompt"
+            )
+        )
+    }
+
+    private val primaryAgentIntentModel by lazy {
+        createAgentIntentModel(modelName = PRIMARY_MODEL_NAME, level = ThinkingLevel.LOW)
+    }
+
+    private val fallbackAgentIntentModel by lazy {
+        createAgentIntentModel(modelName = FALLBACK_MODEL_NAME, level = ThinkingLevel.LOW)
+    }
+
+    private fun createAgentIntentModel(
+        modelName: String,
+        level: ThinkingLevel
+    ): GenerativeModel = Firebase.ai.generativeModel(
+        modelName = modelName,
+        generationConfig = generationConfig {
+            responseMimeType = "application/json"
+            responseSchema = agentIntentSchema
+            maxOutputTokens = 2048
+            thinkingConfig = thinkingConfig {
+                thinkingLevel = level
+            }
+        },
+        systemInstruction = content {
+            text(
+                """
+                You are Neon AI's intent classifier and tool planner.
+                Understand natural language goals, indirect phrasing, and user context to pick ONLY the tools the user actually needs.
+                CRITICAL RULES:
+                1. Never invent, assume, or default flight airport codes (never default to SFO or HND). Return null for flightOriginCode or flightDestCode unless the city/airport is explicitly provided by the user or saved memory.
+                2. When city names are explicitly named with an unambiguous primary airport (e.g., Austin -> AUS, Tokyo Haneda -> HND, Paris CDG -> CDG), you may convert them to the 3-letter IATA code. If ambiguous or missing, return null and explain what is needed in missingInfoPrompt.
+                3. Never claim a payment succeeded; wantsCheckout only queues an approval-gated checkout handoff.
+                4. Output pure schema-compliant JSON only.
+                """.trimIndent()
+            )
         }
     )
 
@@ -650,5 +734,123 @@ class NeonAiEngine(
             fallbackReason = result.fallbackReason,
             latencyMs = result.latencyMs
         )
+    }
+
+    suspend fun classifyAgentIntent(
+        goal: String,
+        enabledMemories: List<String>,
+        todayIso: String,
+        routingMode: RoutingMode
+    ): EngineExecutionResult<AgentIntentPlan> {
+        val memorySection = if (enabledMemories.isNotEmpty()) {
+            "Saved active user preferences:\n" + enabledMemories.joinToString("\n") { "- $it" }
+        } else {
+            "Saved active user preferences: none"
+        }
+        val prompt = """
+            Today's date (YYYY-MM-DD): $todayIso
+            $memorySection
+
+            User goal:
+            "${goal.trim()}"
+
+            Classify the user's intent and extract only explicitly supported parameters.
+        """.trimIndent()
+
+        val result = runWithNeonFallback(
+            primary = primaryAgentIntentModel,
+            fallback = fallbackAgentIntentModel,
+            routingMode = routingMode
+        ) { model, _ ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    buffer.append(delta)
+                }
+            }
+            buffer.toString()
+        }
+        if (result.value.isBlank()) {
+            throw IllegalStateException("Neon AI returned an empty intent plan.")
+        }
+        val plan = parseAgentIntentJson(result.value)
+        return EngineExecutionResult(
+            value = plan,
+            engineUsed = result.engineUsed,
+            fallbackTriggered = result.fallbackTriggered,
+            fallbackReason = result.fallbackReason,
+            latencyMs = result.latencyMs
+        )
+    }
+
+    fun parseAgentIntentJson(rawJson: String): AgentIntentPlan {
+        val json = JSONObject(rawJson)
+        val summary = json.optString("summary", "").trim()
+        val missingInfoPrompt = json.optNullableString("missingInfoPrompt")
+
+        val flight = if (json.optBoolean("wantsFlight", false)) {
+            AgentFlightIntent(
+                originCode = json.optNullableString("flightOriginCode"),
+                destCode = json.optNullableString("flightDestCode"),
+                departureDateIso = json.optNullableString("flightDateIso"),
+                cabinClass = json.optNullableString("flightCabin"),
+                wantsCheckout = json.optBoolean("wantsCheckout", false)
+            )
+        } else {
+            null
+        }
+
+        val planner = if (json.optBoolean("wantsPlannerTask", false)) {
+            val title = json.optNullableString("plannerTitle").orEmpty()
+            if (title.isNotBlank()) {
+                AgentPlannerIntent(
+                    title = title,
+                    dateIso = json.optNullableString("plannerDateIso"),
+                    category = json.optString("plannerCategory", "Daily").trim().ifBlank { "Daily" }
+                )
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+        val football = if (json.optBoolean("wantsFootballKingdom", false)) {
+            AgentFootballIntent(
+                targetTab = json.optString("footballTab", "HOME").trim().ifBlank { "HOME" }
+            )
+        } else {
+            null
+        }
+
+        val memory = if (json.optBoolean("wantsSaveMemory", false)) {
+            val text = json.optNullableString("memoryText").orEmpty()
+            if (text.isNotBlank()) AgentMemoryIntent(memoryText = text) else null
+        } else {
+            null
+        }
+
+        val research = if (json.optBoolean("wantsResearch", false)) {
+            val topic = json.optNullableString("researchTopic").orEmpty()
+            if (topic.isNotBlank()) AgentResearchIntent(topic = topic) else null
+        } else {
+            null
+        }
+
+        return AgentIntentPlan(
+            summary = summary.ifBlank { "Intent understood via Neon AI." },
+            flight = flight,
+            planner = planner,
+            football = football,
+            memory = memory,
+            research = research,
+            missingInfoPrompt = missingInfoPrompt
+        )
+    }
+
+    private fun JSONObject.optNullableString(key: String): String? {
+        if (!has(key) || isNull(key)) return null
+        return optString(key).trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
     }
 }

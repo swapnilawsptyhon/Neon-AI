@@ -1451,13 +1451,26 @@ class NeonViewModel(
                         val order = result.data
                         when (order.status) {
                             LiveFlightOrderStatus.TICKETED -> {
-                                verifiedTerminalOrders[order.orderId] = order
-                                pendingFlightOrderId = null
-                                pendingCheckoutSession = null
-                                activeCheckoutIdempotencyKey = null
-                                _selectedLiveOffer.value = null
-                                _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Confirmed(order)
-                                saveVerifiedLiveFlightOrder(order)
+                                val expectedSession = pendingCheckoutSession?.takeIf { it.orderId == order.orderId }
+                                val integrityError = com.example.travel.FlightBookingValidator.verifyOrderPaymentIntegrity(
+                                    order = order,
+                                    expectedSession = expectedSession
+                                )
+                                if (integrityError != null) {
+                                    pendingFlightOrderId = order.orderId
+                                    _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(
+                                        message = integrityError,
+                                        canRetryVerification = true
+                                    )
+                                } else {
+                                    verifiedTerminalOrders[order.orderId] = order
+                                    pendingFlightOrderId = null
+                                    pendingCheckoutSession = null
+                                    activeCheckoutIdempotencyKey = null
+                                    _selectedLiveOffer.value = null
+                                    _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Confirmed(order)
+                                    saveVerifiedLiveFlightOrder(order)
+                                }
                             }
                             LiveFlightOrderStatus.PENDING_PAYMENT -> {
                                 pendingFlightOrderId = order.orderId
@@ -1528,9 +1541,17 @@ class NeonViewModel(
     private fun applyTerminalOrderState(order: com.example.travel.LiveFlightOrder) {
         when (order.status) {
             LiveFlightOrderStatus.TICKETED -> {
-                _selectedLiveOffer.value = null
-                _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Confirmed(order)
-                saveVerifiedLiveFlightOrder(order)
+                val integrityError = com.example.travel.FlightBookingValidator.verifyOrderPaymentIntegrity(order)
+                if (integrityError != null) {
+                    _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(
+                        message = integrityError,
+                        canRetryVerification = true
+                    )
+                } else {
+                    _selectedLiveOffer.value = null
+                    _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Confirmed(order)
+                    saveVerifiedLiveFlightOrder(order)
+                }
             }
             LiveFlightOrderStatus.FAILED,
             LiveFlightOrderStatus.EXPIRED,
@@ -1830,20 +1851,73 @@ class NeonViewModel(
     fun startAgentTask(rawGoal: String) {
         val clean = rawGoal.trim()
         if (clean.isEmpty()) return
-        val enabledMemoryCount = if (_memoryEnabled.value) {
-            _memories.value.count { it.enabled }
+        agentRunnerJob?.cancel()
+        val enabledMemories = if (_memoryEnabled.value) {
+            _memories.value.filter { it.enabled }.map { it.text }
         } else {
-            0
+            emptyList()
         }
-        val run = NeonAgentPlanner.buildPlan(
+        val startedAt = currentTimestamp()
+        val analyzingRun = NeonAgentPlanner.buildAnalyzingRun(
             goal = clean,
-            enabledMemoryCount = enabledMemoryCount,
-            requireActionConfirmation = _requireActionConfirmation.value,
-            defaultDateIso = com.example.travel.FlightBookingValidator.defaultDepartureDate(7),
-            nowLabel = currentTimestamp()
+            enabledMemoryCount = enabledMemories.size,
+            nowLabel = startedAt
         )
-        _activeAgentRun.value = run
+        _activeAgentRun.value = analyzingRun
+
+        agentRunnerJob = viewModelScope.launch {
+            try {
+                val intentResult = engine.classifyAgentIntent(
+                    goal = clean,
+                    enabledMemories = enabledMemories,
+                    todayIso = com.example.travel.FlightBookingValidator.todayIsoDate(),
+                    routingMode = _routingMode.value
+                )
+                val plannedRun = NeonAgentPlanner.buildPlanFromIntent(
+                    goal = clean,
+                    intent = intentResult.value,
+                    enabledMemoryCount = enabledMemories.size,
+                    requireActionConfirmation = _requireActionConfirmation.value,
+                    defaultDateIso = com.example.travel.FlightBookingValidator.defaultDepartureDate(7),
+                    nowLabel = startedAt,
+                    existingRunId = analyzingRun.id
+                )
+                _activeAgentRun.value = plannedRun
+                runPendingAgentSteps()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Agent intent classification failed", e)
+                _activeAgentRun.value = NeonAgentPlanner.buildFailedAnalysisRun(
+                    goal = clean,
+                    errorMessage = e.localizedMessage ?: "Unable to understand goal with Neon AI. Check connection and retry.",
+                    enabledMemoryCount = enabledMemories.size,
+                    nowLabel = startedAt
+                )
+            }
+        }
+    }
+
+    fun submitAgentFlightRoute(
+        stepId: String,
+        origin: String,
+        dest: String,
+        dateIso: String
+    ): String? {
+        val current = _activeAgentRun.value ?: return "No active agent task."
+        val dateErr = com.example.travel.FlightBookingValidator.validateDepartureDate(dateIso)
+        if (dateErr != null) return dateErr
+        val (updated, routeErr) = NeonAgentPlanner.resolveFlightRoute(
+            run = current,
+            stepId = stepId,
+            rawOrigin = origin,
+            rawDest = dest,
+            rawDateIso = dateIso
+        )
+        if (routeErr != null) return routeErr
+        _activeAgentRun.value = updated
         advanceAgentRun()
+        return null
     }
 
     fun approveAgentStep(stepId: String) {
@@ -1866,6 +1940,11 @@ class NeonViewModel(
 
     fun retryAgentStep(stepId: String) {
         val current = _activeAgentRun.value ?: return
+        val target = current.steps.firstOrNull { it.id == stepId } ?: return
+        if (target.toolType == AgentToolType.ANALYZE_CONTEXT && current.steps.size == 1) {
+            startAgentTask(current.goal)
+            return
+        }
         _activeAgentRun.value = NeonAgentPlanner.updateStep(current, stepId) {
             it.copy(status = AgentStepStatus.PENDING, errorMessage = null, resultSummary = null)
         }
@@ -1880,20 +1959,25 @@ class NeonViewModel(
     private fun advanceAgentRun() {
         if (agentRunnerJob?.isActive == true) return
         agentRunnerJob = viewModelScope.launch {
-            while (true) {
-                val run = _activeAgentRun.value ?: break
-                val nextStep = run.steps.firstOrNull { it.status == AgentStepStatus.PENDING } ?: break
-                if (nextStep.requiresApproval) {
-                    _activeAgentRun.value = NeonAgentPlanner.updateStep(run, nextStep.id) {
-                        it.copy(status = AgentStepStatus.WAITING_APPROVAL)
-                    }
-                    break
-                }
+            runPendingAgentSteps()
+        }
+    }
+
+    private suspend fun runPendingAgentSteps() {
+        while (true) {
+            val run = _activeAgentRun.value ?: break
+            if (run.steps.any { it.status == AgentStepStatus.NEEDS_INPUT }) break
+            val nextStep = run.steps.firstOrNull { it.status == AgentStepStatus.PENDING } ?: break
+            if (nextStep.requiresApproval) {
                 _activeAgentRun.value = NeonAgentPlanner.updateStep(run, nextStep.id) {
-                    it.copy(status = AgentStepStatus.RUNNING, errorMessage = null)
+                    it.copy(status = AgentStepStatus.WAITING_APPROVAL)
                 }
-                executeAgentStep(nextStep)
+                break
             }
+            _activeAgentRun.value = NeonAgentPlanner.updateStep(run, nextStep.id) {
+                it.copy(status = AgentStepStatus.RUNNING, errorMessage = null)
+            }
+            executeAgentStep(nextStep)
         }
     }
 
@@ -1924,15 +2008,28 @@ class NeonViewModel(
                     updateAgentStepSuccess(step.id, "Added \"$title\" to Daily Planner ($category • $dateIso).")
                 }
                 AgentToolType.SEARCH_FLIGHTS -> {
-                    val origin = step.payload["origin"].orEmpty().ifBlank { "SFO" }
-                    val dest = step.payload["dest"].orEmpty().ifBlank { "HND" }
+                    val origin = NeonAgentPlanner.normalizeIata(step.payload["origin"])
+                    val dest = NeonAgentPlanner.normalizeIata(step.payload["dest"])
                     val dateIso = step.payload["dateIso"].orEmpty()
                         .ifBlank { com.example.travel.FlightBookingValidator.defaultDepartureDate(7) }
+                    val cabin = step.payload["cabin"].orEmpty().ifBlank { "Economy" }
+                    if (origin == null || dest == null || origin == dest) {
+                        val current = _activeAgentRun.value ?: return
+                        _activeAgentRun.value = NeonAgentPlanner.updateStep(current, step.id) {
+                            it.copy(
+                                status = AgentStepStatus.NEEDS_INPUT,
+                                title = "Airport route required",
+                                description = "Enter valid 3-letter origin and destination airports (for example, AUS → CDG) to search flights.",
+                                errorMessage = null
+                            )
+                        }
+                        return
+                    }
                     val req = FlightSearchRequest(
                         originCode = origin,
                         destCode = dest,
                         departureDate = dateIso,
-                        cabinClass = "Economy",
+                        cabinClass = cabin,
                         adults = 1
                     )
                     val validationError = com.example.travel.FlightBookingValidator.validateSearchRequest(req)
@@ -1951,7 +2048,7 @@ class NeonViewModel(
                 AgentToolType.OPEN_FLIGHT_CHECKOUT -> {
                     _selectedShopCategory.value = NeonShopCategory.FLIGHTS
                     _selectedTab.value = StudioTab.SHOP
-                    updateAgentStepSuccess(step.id, "Authorized! Opened Flights tab for you to select a verified fare and complete hosted HTTPS checkout.")
+                    updateAgentStepSuccess(step.id, "Handoff approved. Opened Flights tab — no payment has been charged or confirmed yet until the provider verifies the transaction.")
                 }
                 AgentToolType.OPEN_FOOTBALL_KINGDOM -> {
                     _openKingdomEvent.value = true

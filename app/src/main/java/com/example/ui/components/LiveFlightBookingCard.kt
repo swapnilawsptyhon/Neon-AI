@@ -93,8 +93,8 @@ fun LiveFlightBookingCard(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var origin by rememberSaveable { mutableStateOf("SFO") }
-    var dest by rememberSaveable { mutableStateOf("HND") }
+    var origin by rememberSaveable { mutableStateOf("") }
+    var dest by rememberSaveable { mutableStateOf("") }
     var departureDate by rememberSaveable { mutableStateOf(FlightBookingValidator.defaultDepartureDate(7)) }
     var cabin by rememberSaveable { mutableStateOf("Economy") }
     var adults by rememberSaveable { mutableIntStateOf(1) }
@@ -207,6 +207,7 @@ fun LiveFlightBookingCard(
                         localError = null
                     },
                     label = { Text("From (IATA)") },
+                    placeholder = { Text("e.g. AUS") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
                     colors = liveFlightFieldColors(),
@@ -221,6 +222,7 @@ fun LiveFlightBookingCard(
                         localError = null
                     },
                     label = { Text("To (IATA)") },
+                    placeholder = { Text("e.g. CDG") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
                     colors = liveFlightFieldColors(),

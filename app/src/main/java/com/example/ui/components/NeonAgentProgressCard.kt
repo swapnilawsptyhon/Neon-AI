@@ -42,9 +42,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.testTag
+import androidx.compose.material.icons.outlined.EditLocationAlt
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import java.util.Locale
 import com.example.agent.AgentRun
 import com.example.agent.AgentRunStatus
 import com.example.agent.AgentStep
@@ -63,7 +69,8 @@ fun NeonAgentProgressCard(
     onSkipStep: (String) -> Unit,
     onRetryStep: (String) -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onSubmitFlightRoute: (stepId: String, origin: String, dest: String, dateIso: String) -> String? = { _, _, _, _ -> null }
 ) {
     val palette = LocalNeonPalette.current
     val animatedProgress by animateFloatAsState(
@@ -73,6 +80,7 @@ fun NeonAgentProgressCard(
     )
     val statusColor = when (run.status) {
         AgentRunStatus.COMPLETED -> NeonMint
+        AgentRunStatus.NEEDS_INPUT,
         AgentRunStatus.PAUSED_FOR_APPROVAL -> NeonAmber
         AgentRunStatus.PARTIAL_FAILURE -> NeonCoral
         else -> palette.accentBlue
@@ -80,6 +88,7 @@ fun NeonAgentProgressCard(
     val statusLabel = when (run.status) {
         AgentRunStatus.IDLE -> "Idle"
         AgentRunStatus.RUNNING -> "Running tools…"
+        AgentRunStatus.NEEDS_INPUT -> "Needs missing details"
         AgentRunStatus.PAUSED_FOR_APPROVAL -> "Needs your approval"
         AgentRunStatus.COMPLETED -> "Completed"
         AgentRunStatus.PARTIAL_FAILURE -> "Finished with errors"
@@ -182,7 +191,10 @@ fun NeonAgentProgressCard(
                     step = step,
                     onApprove = { onApproveStep(step.id) },
                     onSkip = { onSkipStep(step.id) },
-                    onRetry = { onRetryStep(step.id) }
+                    onRetry = { onRetryStep(step.id) },
+                    onSubmitFlightRoute = { origin, dest, dateIso ->
+                        onSubmitFlightRoute(step.id, origin, dest, dateIso)
+                    }
                 )
             }
         }
@@ -194,11 +206,13 @@ private fun AgentStepRow(
     step: AgentStep,
     onApprove: () -> Unit,
     onSkip: () -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onSubmitFlightRoute: (origin: String, dest: String, dateIso: String) -> String?
 ) {
     val palette = LocalNeonPalette.current
     val accent = when (step.status) {
         AgentStepStatus.SUCCEEDED -> NeonMint
+        AgentStepStatus.NEEDS_INPUT,
         AgentStepStatus.WAITING_APPROVAL -> NeonAmber
         AgentStepStatus.RUNNING -> palette.accentBlue
         AgentStepStatus.FAILED -> NeonCoral
@@ -233,6 +247,12 @@ private fun AgentStepRow(
                             imageVector = Icons.Outlined.CheckCircle,
                             contentDescription = "Succeeded",
                             tint = NeonMint,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        AgentStepStatus.NEEDS_INPUT -> Icon(
+                            imageVector = Icons.Outlined.EditLocationAlt,
+                            contentDescription = "Missing input required",
+                            tint = NeonAmber,
                             modifier = Modifier.size(18.dp)
                         )
                         AgentStepStatus.WAITING_APPROVAL -> Icon(
@@ -329,6 +349,92 @@ private fun AgentStepRow(
                         Text("Approve", fontWeight = FontWeight.Bold)
                     }
                 }
+            } else if (step.status == AgentStepStatus.NEEDS_INPUT && step.toolType == AgentToolType.SEARCH_FLIGHTS) {
+                var originInput by remember(step.id) { mutableStateOf(step.payload["origin"].orEmpty()) }
+                var destInput by remember(step.id) { mutableStateOf(step.payload["dest"].orEmpty()) }
+                var dateInput by remember(step.id) { mutableStateOf(step.payload["dateIso"].orEmpty()) }
+                var inputError by remember(step.id) { mutableStateOf<String?>(null) }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = originInput,
+                        onValueChange = {
+                            originInput = it.filter { ch -> ch.isLetter() }.uppercase(Locale.US).take(3)
+                            inputError = null
+                        },
+                        label = { Text("From") },
+                        placeholder = { Text("AUS") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("agent_flight_origin_input")
+                    )
+                    OutlinedTextField(
+                        value = destInput,
+                        onValueChange = {
+                            destInput = it.filter { ch -> ch.isLetter() }.uppercase(Locale.US).take(3)
+                            inputError = null
+                        },
+                        label = { Text("To") },
+                        placeholder = { Text("CDG") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("agent_flight_dest_input")
+                    )
+                }
+                OutlinedTextField(
+                    value = dateInput,
+                    onValueChange = {
+                        dateInput = it.filter { ch -> ch.isDigit() || ch == '-' }.take(10)
+                        inputError = null
+                    },
+                    label = { Text("Departure Date (YYYY-MM-DD)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("agent_flight_date_input")
+                )
+                if (!inputError.isNullOrBlank()) {
+                    Text(
+                        text = inputError.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NeonCoral
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onSkip,
+                        border = BorderStroke(1.dp, palette.outline),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("agent_skip_route_button")
+                    ) {
+                        Text("Skip", color = palette.textSecondary)
+                    }
+                    Button(
+                        onClick = {
+                            inputError = onSubmitFlightRoute(originInput, destInput, dateInput)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NeonAmber,
+                            contentColor = palette.background
+                        ),
+                        modifier = Modifier
+                            .weight(1.5f)
+                            .height(48.dp)
+                            .testTag("agent_submit_route_button")
+                    ) {
+                        Text("Set Route & Continue", fontWeight = FontWeight.Bold)
+                    }
+                }
             } else if (step.status == AgentStepStatus.FAILED) {
                 OutlinedButton(
                     onClick = onRetry,
@@ -359,11 +465,11 @@ private fun PreviewAgentProgressCard() {
         NeonAgentProgressCard(
             run = AgentRun(
                 id = "run_prev",
-                goal = "Plan a flight SFO to HND and add a reminder",
+                goal = "Plan a flight AUS to CDG and add a reminder",
                 status = AgentRunStatus.PAUSED_FOR_APPROVAL,
                 steps = listOf(
-                    AgentStep("1", "Analyze goal & context", "Read 2 memories", AgentToolType.ANALYZE_CONTEXT, false, AgentStepStatus.SUCCEEDED, "Loaded 2 active preferences."),
-                    AgentStep("2", "Prepare flight search", "SFO → HND", AgentToolType.SEARCH_FLIGHTS, false, AgentStepStatus.SUCCEEDED, "Opened Flight Comparison."),
+                    AgentStep("1", "Understand intent & context", "Read 2 memories", AgentToolType.ANALYZE_CONTEXT, false, AgentStepStatus.SUCCEEDED, "Flight search and reminder identified."),
+                    AgentStep("2", "Prepare flight search", "AUS → CDG", AgentToolType.SEARCH_FLIGHTS, false, AgentStepStatus.SUCCEEDED, "Opened Flight Comparison."),
                     AgentStep("3", "Authorize payment & checkout", "Wait for user approval", AgentToolType.OPEN_FLIGHT_CHECKOUT, true, AgentStepStatus.WAITING_APPROVAL)
                 )
             ),

@@ -152,7 +152,13 @@ test('full end-to-end live flow: search -> checkout (authoritative fare + idempo
       return new Response(
         JSON.stringify({
           id: 'cs_test_session_001',
+          status: 'complete',
+          payment_status: 'paid',
+          amount_total: 89050,
+          currency: 'usd',
           payment_intent: {
+            id: 'pi_test_001',
+            status: 'succeeded',
             payment_method: {
               type: 'card',
               card: { brand: 'visa', last4: '4242', wallet: { type: 'google_pay' } },
@@ -340,7 +346,18 @@ test('amount mismatch blocks auto-ticketing; transient Duffel failure keeps PAID
       );
     }
     if (u.includes('/v1/checkout/sessions/cs_retry_01')) {
-      return new Response(JSON.stringify({ id: 'cs_retry_01', payment_method_types: ['card'] }), { status: 200 });
+      return new Response(
+        JSON.stringify({
+          id: 'cs_retry_01',
+          status: 'complete',
+          payment_status: 'paid',
+          amount_total: 89050,
+          currency: 'usd',
+          payment_intent: { id: 'pi_retry_01', status: 'succeeded' },
+          payment_method_types: ['card'],
+        }),
+        { status: 200 }
+      );
     }
     if (u.includes('/air/orders')) {
       if (failFirstIssue) {
@@ -421,15 +438,108 @@ test('amount mismatch blocks auto-ticketing; transient Duffel failure keeps PAID
   });
 });
 
-test('checkout return HTML page escapes/rejects XSS payloads and sets strict CSP', async () => {
+test('checkout return HTML page escapes/rejects XSS payloads, never fakes payment success, and sets strict CSP', async () => {
   await withServer({ config: makeBaseConfig() }, async (baseUrl) => {
     const res = await fetch(`${baseUrl}/v1/flights/checkout/return?order_id=%3Cscript%3Ealert(1)%3C/script%3E`);
     assert.equal(res.status, 200);
     const html = await res.text();
     assert.equal(html.includes('<script>'), false);
     assert.equal(html.includes('alert(1)'), false);
+    assert.equal(html.includes('Payment Received'), false);
+    assert.ok(html.includes('Payment Verification Pending'));
     assert.ok(res.headers.get('content-security-policy')?.includes("default-src 'none'"));
     assert.ok(html.includes('neonai://flights/return'));
+  });
+});
+
+test('webhook and return page verify Stripe actual transaction status before reporting success or ticketing', async () => {
+  let providerPaymentState = { status: 'open', payment_status: 'unpaid', amount_total: 89050, currency: 'usd', payment_intent: { id: 'pi_chk_1', status: 'processing' } };
+  let duffelOrders = 0;
+
+  const stubFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('/air/offer_requests')) {
+      return new Response(JSON.stringify({ data: { offers: [makeDuffelOfferFixture()] } }), { status: 200 });
+    }
+    if (u.includes('/v1/checkout/sessions') && init.method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'cs_verify_01', url: 'https://checkout.stripe.com/c/pay/cs_verify_01' }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/v1/checkout/sessions/cs_verify_01') && init.method === 'GET') {
+      return new Response(JSON.stringify({ id: 'cs_verify_01', ...providerPaymentState }), { status: 200 });
+    }
+    if (u.includes('/air/orders')) {
+      duffelOrders += 1;
+      return new Response(JSON.stringify({ data: { id: 'ord_verified_1', booking_reference: 'VER99A', documents: [] } }), { status: 201 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  await withServer({ config: makeBaseConfig(), fetchImpl: stubFetch }, async (baseUrl) => {
+    await fetch(`${baseUrl}/v1/flights/offers/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ originCode: 'SFO', destCode: 'HND', departureDate: '2026-12-24', cabinClass: 'Business', adults: 1 }),
+    });
+    const session = await (
+      await fetch(`${baseUrl}/v1/flights/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          offerId: 'off_test_sfo_hnd_001',
+          traveler: { firstName: 'Ada', lastName: 'Lovelace', dateOfBirth: '1992-05-14', email: 'ada@example.com', phone: '+14155550199' },
+        }),
+      })
+    ).json();
+
+    // 1. Return URL with mismatched session_id is rejected
+    const mismatchRes = await fetch(`${baseUrl}/v1/flights/checkout/return?order_id=${session.orderId}&session_id=cs_wrong`);
+    assert.equal(mismatchRes.status, 400);
+    assert.ok((await mismatchRes.text()).includes('Verification Mismatch'));
+
+    // 2. Return URL while Stripe says unpaid MUST NOT claim Payment Received
+    const unpaidReturn = await fetch(`${baseUrl}/v1/flights/checkout/return?order_id=${session.orderId}&session_id=cs_verify_01`);
+    const unpaidHtml = await unpaidReturn.text();
+    assert.equal(unpaidHtml.includes('Payment Verified'), false);
+    assert.ok(unpaidHtml.includes('Payment Verification Pending'));
+
+    // 3. Webhook claiming paid while Stripe API says unpaid MUST NOT issue ticket
+    const whBody = JSON.stringify({
+      id: 'evt_unverified_paid',
+      type: 'checkout.session.completed',
+      data: { object: { id: 'cs_verify_01', payment_status: 'paid', amount_total: 89050, currency: 'usd', metadata: { order_id: session.orderId } } },
+    });
+    const whRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signStripe(whBody) },
+      body: whBody,
+    });
+    const whData = await whRes.json();
+    assert.equal(whData.status, 'PENDING_PAYMENT');
+    assert.equal(whData.verified, false);
+    assert.equal(duffelOrders, 0);
+
+    // 4. Once Stripe actually confirms paid + succeeded, GET order reconciles and tickets
+    providerPaymentState = {
+      status: 'complete',
+      payment_status: 'paid',
+      amount_total: 89050,
+      currency: 'usd',
+      payment_intent: { id: 'pi_chk_1', status: 'succeeded' },
+    };
+    const reconciled = await (await fetch(`${baseUrl}/v1/flights/orders/${session.orderId}`)).json();
+    assert.equal(reconciled.status, 'TICKETED');
+    assert.equal(reconciled.paymentVerified, true);
+    assert.equal(reconciled.paymentStatus, 'paid');
+    assert.equal(reconciled.paymentTransactionId, 'pi_chk_1');
+    assert.equal(reconciled.expectedAmountCents, 89050);
+    assert.equal(duffelOrders, 1);
+
+    // 5. Return URL now accurately reports Payment Verified & Ticketed
+    const paidReturn = await (await fetch(`${baseUrl}/v1/flights/checkout/return?order_id=${session.orderId}&session_id=cs_verify_01`)).text();
+    assert.ok(paidReturn.includes('Payment Verified &amp; Ticketed'));
   });
 });
 

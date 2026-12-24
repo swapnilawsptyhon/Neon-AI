@@ -406,4 +406,55 @@ class FlightBookingClientTest {
         assertEquals(4, getOrderCalls)
         assertEquals(1, vm.orderReceipts.value.count { it.orderId == "LIVE-IDM99Z" })
     }
+
+    @Test
+    fun `verifyPendingFlightOrder refuses to confirm ticketed order when payment is unverified`() = runTest {
+        val client = FlightBookingClient(
+            rawBaseUrl = "https://flights.neonexample.com",
+            ioDispatcher = testDispatcher,
+            transport = { method, url, _, _ ->
+                when {
+                    method == "POST" && url.endsWith("/v1/flights/checkout") -> FlightHttpResponse(
+                        200,
+                        """{"orderId":"ord_unver_1","offerId":"off_1","checkoutUrl":"https://checkout.stripe.com/c/pay/cs_unver","amountCents":55000,"currency":"USD","status":"PENDING_PAYMENT"}"""
+                    )
+                    method == "GET" && url.endsWith("/v1/flights/orders/ord_unver_1") -> FlightHttpResponse(
+                        200,
+                        """{"orderId":"ord_unver_1","status":"TICKETED","pnrCode":"FAKE99","amountPaidCents":55000,"expectedAmountCents":55000,"currency":"USD","paymentVerified":false,"paymentStatus":"unpaid"}"""
+                    )
+                    else -> FlightHttpResponse(404, """{"error":"unexpected"}""")
+                }
+            }
+        )
+        val vm = NeonViewModel(
+            engine = NeonAiEngine(logWarn = { _, _ -> }),
+            flightBookingClient = client
+        )
+        val offer = LiveFlightOffer(
+            offerId = "off_1",
+            carrierCode = "UA",
+            carrierName = "United Airlines",
+            flightNumber = "UA 10",
+            originCode = "AUS",
+            destCode = "CDG",
+            departureDate = FlightBookingValidator.defaultDepartureDate(7),
+            departureTime = "10:00",
+            arrivalTime = "18:00",
+            durationLabel = "9h 00m",
+            stops = 0,
+            cabinClass = "Economy",
+            totalAmountCents = 55000,
+            currency = "USD"
+        )
+        val traveler = TravelerDetails("Ada", "Lovelace", "1992-05-14", "ada@example.com", "+14155550199")
+        vm.startLiveFlightCheckout(offer, traveler) {}
+        advanceUntilIdle()
+
+        vm.verifyPendingFlightOrder()
+        advanceUntilIdle()
+
+        val state = vm.liveFlightCheckoutState.value as LiveFlightCheckoutUiState.Error
+        assertTrue(state.canRetryVerification)
+        assertTrue(vm.orderReceipts.value.isEmpty())
+    }
 }

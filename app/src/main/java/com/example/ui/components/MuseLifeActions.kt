@@ -598,8 +598,8 @@ fun MuseFlightsSection(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var origin by rememberSaveable { mutableStateOf("SFO") }
-    var dest by rememberSaveable { mutableStateOf("HND") }
+    var origin by rememberSaveable { mutableStateOf("") }
+    var dest by rememberSaveable { mutableStateOf("") }
     var date by rememberSaveable { mutableStateOf(com.example.travel.FlightBookingValidator.defaultDepartureDate(7)) }
     var dateError by rememberSaveable { mutableStateOf<String?>(null) }
     var cabin by rememberSaveable { mutableStateOf("Economy") }
@@ -772,16 +772,18 @@ fun MuseFlightsSection(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = origin,
-                            onValueChange = { origin = it.uppercase().take(3) },
+                            onValueChange = { origin = it.filter { ch -> ch.isLetter() }.uppercase().take(3); dateError = null },
                             label = { Text("From") },
+                            placeholder = { Text("e.g. AUS") },
                             singleLine = true,
                             colors = lifeFieldColors(),
                             modifier = Modifier.weight(1f).testTag("muse_flight_origin_input")
                         )
                         OutlinedTextField(
                             value = dest,
-                            onValueChange = { dest = it.uppercase().take(3) },
+                            onValueChange = { dest = it.filter { ch -> ch.isLetter() }.uppercase().take(3); dateError = null },
                             label = { Text("To") },
+                            placeholder = { Text("e.g. CDG") },
                             singleLine = true,
                             colors = lifeFieldColors(),
                             modifier = Modifier.weight(1f).testTag("muse_flight_dest_input")
@@ -845,7 +847,9 @@ fun MuseFlightsSection(
                     )
                     Button(
                         onClick = {
-                            val err = com.example.travel.FlightBookingValidator.validateDepartureDate(date)
+                            val err = com.example.travel.FlightBookingValidator.validateSearchRequest(
+                                com.example.travel.FlightSearchRequest(origin, dest, date, cabin, 1)
+                            )
                             if (err != null) {
                                 dateError = err
                                 return@Button
@@ -874,7 +878,9 @@ fun MuseFlightsSection(
                         }
                         OutlinedButton(
                             onClick = {
-                                val err = com.example.travel.FlightBookingValidator.validateDepartureDate(date)
+                                val err = com.example.travel.FlightBookingValidator.validateSearchRequest(
+                                    com.example.travel.FlightSearchRequest(origin, dest, date, cabin, 1)
+                                )
                                 if (err != null) {
                                     dateError = err
                                     return@OutlinedButton

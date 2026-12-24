@@ -97,7 +97,11 @@ data class LiveFlightOrder(
     val currency: String,
     val paymentMethodSummary: String,
     val checkInUrl: String? = null,
-    val statusMessage: String = ""
+    val statusMessage: String = "",
+    val paymentVerified: Boolean? = null,
+    val paymentStatus: String = "",
+    val paymentTransactionId: String = "",
+    val expectedAmountCents: Int = 0
 )
 
 sealed interface LiveFlightResult<out T> {

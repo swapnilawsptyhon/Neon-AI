@@ -44,10 +44,97 @@ export function toPublicOrder(order) {
     cabinClass: order.offer?.cabinClass || 'Economy',
     passengerName,
     amountPaidCents: Number(order.amountPaidCents || 0),
+    expectedAmountCents: Number(order.amountCents || 0),
     currency: order.currency || 'USD',
     paymentMethodSummary: order.paymentMethodSummary || 'Stripe Hosted Checkout',
+    paymentVerified: Boolean(order.paymentVerified),
+    paymentStatus: order.paymentStatus || '',
+    paymentTransactionId: order.paymentTransactionId || '',
     ...(safeCheckIn ? { checkInUrl: safeCheckIn } : {}),
     statusMessage: order.statusMessage || '',
+  };
+}
+
+export function verifyStripeSessionPayment(stripeSession, order) {
+  if (!stripeSession || typeof stripeSession !== 'object') {
+    return { verified: false, outcome: 'PENDING', reason: 'Empty payment provider response.' };
+  }
+  const sessionStatus = String(stripeSession.status || '').trim().toLowerCase();
+  const paymentStatus = String(stripeSession.payment_status || '').trim().toLowerCase();
+  const paymentIntent = stripeSession.payment_intent;
+  const piObj = paymentIntent && typeof paymentIntent === 'object' ? paymentIntent : null;
+  const piStatus = String(piObj?.status || '').trim().toLowerCase();
+  const transactionId = String(piObj?.id || (typeof paymentIntent === 'string' ? paymentIntent : '') || '').trim();
+  const paidAmount = Number(stripeSession.amount_total);
+  const paidCurrency = String(stripeSession.currency || '').trim().toUpperCase();
+  const paymentMethodSummary = summarizeStripePaymentMethod(stripeSession);
+
+  if (sessionStatus === 'expired') {
+    return {
+      verified: false,
+      outcome: 'EXPIRED',
+      paymentStatus: paymentStatus || 'unpaid',
+      transactionId,
+      paymentMethodSummary,
+      reason: 'Checkout session expired before payment completed.',
+    };
+  }
+  if (piStatus === 'canceled') {
+    return {
+      verified: false,
+      outcome: 'FAILED',
+      paymentStatus: 'canceled',
+      transactionId,
+      paymentMethodSummary,
+      reason: 'Payment provider reported the transaction was canceled.',
+    };
+  }
+  if (paymentStatus !== 'paid') {
+    return {
+      verified: false,
+      outcome: 'PENDING',
+      paymentStatus: paymentStatus || 'unpaid',
+      transactionId,
+      paymentMethodSummary,
+      reason: `Payment provider reports status "${paymentStatus || 'unpaid'}", not paid.`,
+    };
+  }
+  if (piStatus && piStatus !== 'succeeded') {
+    return {
+      verified: false,
+      outcome: piStatus === 'requires_payment_method' ? 'FAILED' : 'PENDING',
+      paymentStatus: piStatus,
+      transactionId,
+      paymentMethodSummary,
+      reason: `PaymentIntent status is "${piStatus}", not succeeded.`,
+    };
+  }
+  if (
+    !Number.isSafeInteger(paidAmount) ||
+    paidAmount !== order.amountCents ||
+    !paidCurrency ||
+    paidCurrency !== order.currency
+  ) {
+    return {
+      verified: false,
+      outcome: 'AMOUNT_MISMATCH',
+      paymentStatus: 'paid',
+      amountPaidCents: Number.isSafeInteger(paidAmount) ? paidAmount : 0,
+      currency: paidCurrency,
+      transactionId,
+      paymentMethodSummary,
+      reason: 'Paid amount or currency did not match quoted fare; manual review required.',
+    };
+  }
+  return {
+    verified: true,
+    outcome: 'PAID',
+    paymentStatus: 'paid',
+    amountPaidCents: paidAmount,
+    currency: paidCurrency,
+    transactionId,
+    paymentMethodSummary,
+    reason: 'Payment verified directly with Stripe.',
   };
 }
 
@@ -149,12 +236,20 @@ function sendHtml(res, statusCode, html, scriptNonce = '') {
   res.end(html);
 }
 
-function renderCheckoutResultPage({ title, subtitle, orderId, isCancel, appReturnScheme }) {
+function renderCheckoutResultPage({
+  title,
+  subtitle,
+  badgeText,
+  accent,
+  orderId,
+  appReturnScheme,
+}) {
   const safeOrderId = isValidOrderId(orderId) ? escapeHtml(orderId) : '';
-  const accent = isCancel ? '#FFB347' : '#3DF5B0';
+  const safeBadge = escapeHtml(badgeText || 'STATUS CHECK');
+  const safeAccent = /^#[0-9A-Fa-f]{6}$/.test(String(accent || '')) ? accent : '#FFB347';
   const returnLink = appReturnScheme
     ? `<a class="btn" href="${escapeHtml(appReturnScheme)}">Return to Neon AI</a>`
-    : '<p class="hint">Close this tab to return to Neon AI and verify your booking.</p>';
+    : '<p class="hint">Close this tab to return to Neon AI and check your booking status.</p>';
 
   return `<!doctype html>
 <html lang="en">
@@ -165,21 +260,21 @@ function renderCheckoutResultPage({ title, subtitle, orderId, isCancel, appRetur
 <style>
   body { margin:0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     background:#090B12; color:#F2F5FA; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:24px; }
-  .card { max-width:440px; width:100%; background:#121726; border:1px solid ${accent}66; border-radius:20px; padding:28px; text-align:center; }
+  .card { max-width:440px; width:100%; background:#121726; border:1px solid ${safeAccent}66; border-radius:20px; padding:28px; text-align:center; }
   .badge { display:inline-block; padding:4px 12px; border-radius:99px; font-size:12px; font-weight:700; letter-spacing:0.06em;
-    color:${accent}; background:${accent}22; border:1px solid ${accent}66; margin-bottom:16px; }
+    color:${safeAccent}; background:${safeAccent}22; border:1px solid ${safeAccent}66; margin-bottom:16px; }
   h1 { font-size:22px; margin:0 0 10px; }
   p { color:#B6C2D9; line-height:1.5; font-size:14px; margin:0 0 14px; }
   .order { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:13px; color:#FFFFFF;
     background:#0B0E17; border:1px solid #26314A; border-radius:10px; padding:10px; margin:14px 0; }
-  .btn { display:inline-block; margin-top:8px; background:${accent}; color:#090B12; font-weight:700;
+  .btn { display:inline-block; margin-top:8px; background:${safeAccent}; color:#090B12; font-weight:700;
     text-decoration:none; padding:12px 22px; border-radius:12px; }
   .hint { font-size:13px; color:#95A3BC; margin-top:12px; }
 </style>
 </head>
 <body>
   <div class="card">
-    <div class="badge">${isCancel ? 'CHECKOUT PAUSED' : 'PAYMENT SUBMITTED'}</div>
+    <div class="badge">${safeBadge}</div>
     <h1>${escapeHtml(title)}</h1>
     <p>${escapeHtml(subtitle)}</p>
     ${safeOrderId ? `<div class="order">Order ID: ${safeOrderId}</div>` : ''}
@@ -319,6 +414,69 @@ export function createApp({
     }
   }
 
+  async function reconcileOrderWithStripe(order, services) {
+    if (!order || order.status !== 'PENDING_PAYMENT') return order;
+    if (!services.stripe.isConfigured || !order.stripeSessionId) return order;
+    let session;
+    try {
+      session = await services.stripe.retrieveCheckoutSession(order.stripeSessionId);
+    } catch {
+      return order;
+    }
+    const result = verifyStripeSessionPayment(session, order);
+    if (result.outcome === 'PAID') {
+      const paidOrder = activeStore.saveOrder({
+        ...order,
+        status: 'PAID_ISSUING',
+        paymentVerified: true,
+        paymentStatus: result.paymentStatus,
+        paymentTransactionId: result.transactionId,
+        amountPaidCents: result.amountPaidCents,
+        paymentMethodSummary: result.paymentMethodSummary,
+        statusMessage: 'Payment verified with Stripe. Issuing airline ticket…',
+      });
+      return await issueAirlineOrder(paidOrder, services.duffel);
+    }
+    if (result.outcome === 'AMOUNT_MISMATCH') {
+      return activeStore.saveOrder({
+        ...order,
+        status: 'PAID_ISSUING',
+        paymentVerified: false,
+        paymentStatus: 'amount_mismatch',
+        paymentTransactionId: result.transactionId,
+        amountPaidCents: result.amountPaidCents || 0,
+        paymentMethodSummary: result.paymentMethodSummary,
+        statusMessage: result.reason,
+      });
+    }
+    if (result.outcome === 'EXPIRED') {
+      return activeStore.saveOrder({
+        ...order,
+        status: 'EXPIRED',
+        paymentVerified: false,
+        paymentStatus: result.paymentStatus,
+        paymentTransactionId: result.transactionId,
+        statusMessage: result.reason,
+      });
+    }
+    if (result.outcome === 'FAILED') {
+      return activeStore.saveOrder({
+        ...order,
+        status: 'FAILED',
+        paymentVerified: false,
+        paymentStatus: result.paymentStatus,
+        paymentTransactionId: result.transactionId,
+        statusMessage: result.reason,
+      });
+    }
+    return activeStore.saveOrder({
+      ...order,
+      paymentVerified: false,
+      paymentStatus: result.paymentStatus,
+      statusMessage: result.reason,
+    });
+  }
+
   async function handleStripeWebhook(req, res, activeConfig, services) {
     const rawBody = await readBoundedBody(req);
     const verification = verifyStripeWebhookSignature({
@@ -354,11 +512,13 @@ export function createApp({
     }
 
     if (eventType === 'checkout.session.completed' || eventType === 'checkout.session.async_payment_succeeded') {
-      if (obj.payment_status && obj.payment_status !== 'paid') {
+      if (obj.payment_status !== 'paid') {
         activeStore.saveOrder({
           ...order,
           status: 'PENDING_PAYMENT',
-          statusMessage: 'Awaiting asynchronous payment settlement from provider.',
+          paymentVerified: false,
+          paymentStatus: String(obj.payment_status || 'unpaid'),
+          statusMessage: 'Awaiting verified paid settlement from payment provider.',
         });
         activeStore.markEventProcessed(eventId);
         return sendJson(res, 200, { received: true, orderId: order.orderId, status: 'PENDING_PAYMENT' });
@@ -369,11 +529,14 @@ export function createApp({
       if (
         !Number.isSafeInteger(paidAmount) ||
         paidAmount !== order.amountCents ||
-        (paidCurrency && paidCurrency !== order.currency)
+        !paidCurrency ||
+        paidCurrency !== order.currency
       ) {
         const flagged = activeStore.saveOrder({
           ...order,
           status: 'PAID_ISSUING',
+          paymentVerified: false,
+          paymentStatus: 'amount_mismatch',
           amountPaidCents: Number.isSafeInteger(paidAmount) ? paidAmount : 0,
           paymentMethodSummary: summarizeStripePaymentMethod(obj),
           statusMessage: 'Paid amount or currency did not match quoted fare; manual review required.',
@@ -387,21 +550,75 @@ export function createApp({
         });
       }
 
-      let paymentMethodSummary = summarizeStripePaymentMethod(obj);
+      let verifiedResult = verifyStripeSessionPayment(obj, order);
       if (services.stripe.isConfigured && sessionId) {
+        let providerSession;
         try {
-          const expanded = await services.stripe.retrieveCheckoutSession(sessionId);
-          paymentMethodSummary = summarizeStripePaymentMethod(expanded);
+          providerSession = await services.stripe.retrieveCheckoutSession(sessionId);
         } catch {
-          // Keep summary derived from the signed webhook payload if expansion fails.
+          // Do not mark paid or issue a ticket without verifying directly with the payment provider.
+          activeStore.saveOrder({
+            ...order,
+            status: 'PENDING_PAYMENT',
+            paymentVerified: false,
+            paymentStatus: 'verification_unavailable',
+            statusMessage: 'Could not verify transaction with Stripe right now; awaiting provider retry.',
+          });
+          return sendJson(res, 502, { error: 'Unable to verify payment session with Stripe; retry webhook.' });
+        }
+        verifiedResult = verifyStripeSessionPayment(providerSession, order);
+        if (verifiedResult.outcome === 'AMOUNT_MISMATCH') {
+          const flagged = activeStore.saveOrder({
+            ...order,
+            status: 'PAID_ISSUING',
+            paymentVerified: false,
+            paymentStatus: 'amount_mismatch',
+            paymentTransactionId: verifiedResult.transactionId,
+            amountPaidCents: verifiedResult.amountPaidCents || 0,
+            paymentMethodSummary: verifiedResult.paymentMethodSummary,
+            statusMessage: verifiedResult.reason,
+          });
+          activeStore.markEventProcessed(eventId);
+          return sendJson(res, 200, {
+            received: true,
+            orderId: flagged.orderId,
+            status: flagged.status,
+            flagged: true,
+          });
+        }
+        if (!verifiedResult.verified) {
+          const nextStatus =
+            verifiedResult.outcome === 'EXPIRED'
+              ? 'EXPIRED'
+              : verifiedResult.outcome === 'FAILED'
+                ? 'FAILED'
+                : 'PENDING_PAYMENT';
+          activeStore.saveOrder({
+            ...order,
+            status: nextStatus,
+            paymentVerified: false,
+            paymentStatus: verifiedResult.paymentStatus,
+            paymentTransactionId: verifiedResult.transactionId,
+            statusMessage: verifiedResult.reason,
+          });
+          activeStore.markEventProcessed(eventId);
+          return sendJson(res, 200, {
+            received: true,
+            orderId: order.orderId,
+            status: nextStatus,
+            verified: false,
+          });
         }
       }
 
       order = activeStore.saveOrder({
         ...order,
         status: 'PAID_ISSUING',
-        amountPaidCents: paidAmount,
-        paymentMethodSummary,
+        paymentVerified: true,
+        paymentStatus: verifiedResult.paymentStatus,
+        paymentTransactionId: verifiedResult.transactionId,
+        amountPaidCents: verifiedResult.amountPaidCents,
+        paymentMethodSummary: verifiedResult.paymentMethodSummary,
         statusMessage: 'Payment verified. Issuing airline ticket…',
       });
 
@@ -411,6 +628,7 @@ export function createApp({
         received: true,
         orderId: updated.orderId,
         status: updated.status,
+        verified: true,
       });
     }
 
@@ -574,18 +792,76 @@ export function createApp({
         });
       }
 
-      // Stripe Checkout redirect landing pages (XSS-safe HTML)
+      // Stripe Checkout redirect landing pages (XSS-safe HTML, verified against provider status)
       if (req.method === 'GET' && pathname === '/v1/flights/checkout/return') {
         const orderId = url.searchParams.get('order_id') || '';
+        const querySessionId = String(url.searchParams.get('session_id') || '').trim();
+        let order = isValidOrderId(orderId) ? activeStore.getOrder(orderId) : null;
+        if (order && querySessionId && order.stripeSessionId && querySessionId !== order.stripeSessionId) {
+          return sendHtml(
+            res,
+            400,
+            renderCheckoutResultPage({
+              title: 'Verification Mismatch',
+              subtitle:
+                'The checkout session did not match this order. Return to Neon AI to check your real order status before retrying.',
+              badgeText: 'UNVERIFIED RETURN',
+              accent: '#FF6B6B',
+              orderId,
+              appReturnScheme: activeConfig.appReturnScheme,
+            })
+          );
+        }
+        if (order && order.status === 'PENDING_PAYMENT') {
+          order = await reconcileOrderWithStripe(order, services);
+        }
+
+        let title = 'Payment Verification Pending';
+        let subtitle =
+          'We have not yet confirmed a completed payment from the provider. Return to Neon AI and tap Verify PNR to check live status.';
+        let badgeText = 'NOT YET CONFIRMED';
+        let accent = '#FFB347';
+
+        if (order) {
+          if (order.status === 'TICKETED' && order.paymentVerified) {
+            title = 'Payment Verified & Ticketed';
+            subtitle =
+              'The payment provider confirmed your charge and your airline ticket is issued. Return to Neon AI to view your PNR receipt.';
+            badgeText = 'PAYMENT VERIFIED';
+            accent = '#3DF5B0';
+          } else if (order.status === 'PAID_ISSUING' && order.paymentVerified) {
+            title = 'Payment Verified';
+            subtitle =
+              'Stripe confirmed your payment and we are issuing your airline ticket. Return to Neon AI and tap Verify PNR shortly.';
+            badgeText = 'PAYMENT VERIFIED';
+            accent = '#3DF5B0';
+          } else if (order.status === 'PAID_ISSUING' && !order.paymentVerified) {
+            title = 'Payment Under Review';
+            subtitle = order.statusMessage || 'Amount or currency did not match the quoted fare; ticket issuance is paused.';
+            badgeText = 'VERIFICATION REQUIRED';
+            accent = '#FF6B6B';
+          } else if (order.status === 'EXPIRED') {
+            title = 'Checkout Expired';
+            subtitle = 'This checkout session expired before payment completed. No ticket was issued.';
+            badgeText = 'SESSION EXPIRED';
+            accent = '#FF6B6B';
+          } else if (order.status === 'FAILED' || order.status === 'CANCELLED') {
+            title = 'Payment Not Completed';
+            subtitle = order.statusMessage || 'The payment provider did not complete this transaction.';
+            badgeText = 'PAYMENT FAILED';
+            accent = '#FF6B6B';
+          }
+        }
+
         return sendHtml(
           res,
           200,
           renderCheckoutResultPage({
-            title: 'Payment Received',
-            subtitle:
-              'Your booking is being confirmed with the airline. Return to Neon AI and tap Verify PNR to save your live e-ticket receipt.',
+            title,
+            subtitle,
+            badgeText,
+            accent,
             orderId,
-            isCancel: false,
             appReturnScheme: activeConfig.appReturnScheme,
           })
         );
@@ -599,8 +875,9 @@ export function createApp({
           renderCheckoutResultPage({
             title: 'Checkout Cancelled',
             subtitle: 'No charge was completed. You can return to Neon AI to pick another fare or retry payment.',
+            badgeText: 'CHECKOUT PAUSED',
+            accent: '#FFB347',
             orderId,
-            isCancel: true,
             appReturnScheme: activeConfig.appReturnScheme,
           })
         );
@@ -721,23 +998,26 @@ export function createApp({
             error: `Order status ${order.status} is not eligible for ticketing retry.`,
           });
         }
-        if (order.amountPaidCents !== order.amountCents) {
+        if (!order.paymentVerified || order.amountPaidCents !== order.amountCents) {
           return sendJson(res, 409, {
-            error: 'Paid amount does not match quoted fare; cannot auto-issue ticket.',
+            error: 'Payment is not verified or paid amount does not match quoted fare; cannot auto-issue ticket.',
           });
         }
         const updated = await issueAirlineOrder(order, services.duffel);
         return sendJson(res, 200, toPublicOrder(updated));
       }
 
-      // 4) Poll order status & confirmed PNR (PII scrubbed)
+      // 4) Poll order status & confirmed PNR (reconciles pending orders directly with Stripe, PII scrubbed)
       const orderMatch = pathname.match(/^\/v1\/flights\/orders\/([^/]+)$/);
       if (req.method === 'GET' && orderMatch) {
         if (!requireClientAuth(req, res, activeConfig)) return;
         const orderId = safeDecodeSegment(orderMatch[1]);
         if (!orderId || !isValidOrderId(orderId)) return sendJson(res, 400, { error: 'Invalid order identifier.' });
-        const order = activeStore.getOrder(orderId);
+        let order = activeStore.getOrder(orderId);
         if (!order) return sendJson(res, 404, { error: 'Flight order not found.' });
+        if (order.status === 'PENDING_PAYMENT') {
+          order = await reconcileOrderWithStripe(order, services);
+        }
         return sendJson(res, 200, toPublicOrder(order));
       }
 

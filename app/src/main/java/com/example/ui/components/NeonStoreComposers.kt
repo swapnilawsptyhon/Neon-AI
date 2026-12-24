@@ -379,9 +379,11 @@ fun NeonFlightBuilderCard(
             // Direct real airline booking + Google Flights browser handoff
             Button(
                 onClick = {
-                    val dateErr = com.example.travel.FlightBookingValidator.validateDepartureDate(departureDate)
-                    if (dateErr != null) {
-                        errorMessage = dateErr
+                    val reqErr = com.example.travel.FlightBookingValidator.validateSearchRequest(
+                        com.example.travel.FlightSearchRequest(originCode, destCode, departureDate, selectedCabin, 1)
+                    )
+                    if (reqErr != null) {
+                        errorMessage = reqErr
                         return@Button
                     }
                     errorMessage = null

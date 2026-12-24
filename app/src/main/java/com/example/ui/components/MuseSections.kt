@@ -419,12 +419,7 @@ fun MuseApprovalsSection(
                                             )
                                             MuseApprovalKind.TRAVEL -> AirlineDirectory.openHttpsUrl(
                                                 context = context,
-                                                url = AirlineDirectory.buildGoogleFlightsUrl(
-                                                    originCode = "SFO",
-                                                    destCode = "HND",
-                                                    departureDate = "2026-12-24",
-                                                    cabinClass = "Economy"
-                                                )
+                                                url = "https://www.google.com/travel/flights"
                                             )
                                             else -> ExternalAiHandoff.copyPromptWithToast(
                                                 context = context,
@@ -1154,12 +1149,7 @@ fun MuseConnectSection(
                 onClick = {
                     AirlineDirectory.openHttpsUrl(
                         context = context,
-                        url = AirlineDirectory.buildGoogleFlightsUrl(
-                            originCode = "SFO",
-                            destCode = "HND",
-                            departureDate = "2026-12-24",
-                            cabinClass = "Economy"
-                        )
+                        url = "https://www.google.com/travel/flights"
                     )
                     onRecordAudit("Connector Opened", "Google Flights Search", MuseRiskLevel.MEDIUM, "Allowed")
                 }

@@ -477,6 +477,7 @@ fun NeonAiApp(
                                 onSkipAgentStep = viewModel::skipAgentStep,
                                 onRetryAgentStep = viewModel::retryAgentStep,
                                 onDismissAgentRun = viewModel::dismissAgentRun,
+                                onSubmitAgentFlightRoute = viewModel::submitAgentFlightRoute,
                                 modifier = Modifier.weight(1f)
                             )
 

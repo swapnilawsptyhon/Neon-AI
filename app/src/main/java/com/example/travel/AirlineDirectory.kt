@@ -93,8 +93,11 @@ object AirlineDirectory {
         cabinClass: String,
         carrierCode: String? = null
     ): String {
-        val origin = originCode.filter { it.isLetter() }.uppercase().take(3).ifEmpty { "SFO" }
-        val dest = destCode.filter { it.isLetter() }.uppercase().take(3).ifEmpty { "HND" }
+        val origin = originCode.filter { it.isLetter() }.uppercase().take(3)
+        val dest = destCode.filter { it.isLetter() }.uppercase().take(3)
+        if (origin.length != 3 || dest.length != 3 || origin == dest) {
+            return "https://www.google.com/travel/flights"
+        }
         val date = departureDate.filter { it.isDigit() || it == '-' }.take(10)
             .takeIf { FlightBookingValidator.validateDepartureDate(it) == null }
             ?: FlightBookingValidator.defaultDepartureDate(7)

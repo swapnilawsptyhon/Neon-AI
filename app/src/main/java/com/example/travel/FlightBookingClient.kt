@@ -340,6 +340,45 @@ object FlightBookingValidator {
 
     fun isValidOrderId(orderId: String): Boolean = ORDER_ID_REGEX.matches(orderId.trim())
 
+    private val PAID_PROVIDER_STATUSES = setOf("paid", "succeeded", "complete", "completed")
+
+    /**
+     * Verifies that an order claiming to be [LiveFlightOrderStatus.TICKETED] actually reflects
+     * a verified, matching payment transaction from the payment provider.
+     * Returns an actionable error string when verification fails, or null when verified.
+     */
+    fun verifyOrderPaymentIntegrity(
+        order: LiveFlightOrder,
+        expectedSession: HostedCheckoutSession? = null
+    ): String? {
+        if (order.status != LiveFlightOrderStatus.TICKETED) return null
+        if (order.paymentVerified == false) {
+            return "Payment provider has not verified this transaction yet. Do not treat this booking as confirmed."
+        }
+        val normalizedPayStatus = order.paymentStatus.trim().lowercase(Locale.US)
+        if (normalizedPayStatus.isNotEmpty() && normalizedPayStatus !in PAID_PROVIDER_STATUSES) {
+            return "Payment provider reports status '${order.paymentStatus}' rather than paid."
+        }
+        if (order.amountPaidCents <= 0) {
+            return "Order is missing a verified payment amount from the provider."
+        }
+        if (order.expectedAmountCents > 0 && order.amountPaidCents != order.expectedAmountCents) {
+            return "Paid amount (${order.amountPaidCents}) does not match expected fare (${order.expectedAmountCents})."
+        }
+        if (expectedSession != null && expectedSession.orderId == order.orderId) {
+            if (order.amountPaidCents != expectedSession.amountCents) {
+                return "Paid amount did not match the quoted checkout amount."
+            }
+            if (!order.currency.equals(expectedSession.currency, ignoreCase = true)) {
+                return "Paid currency (${order.currency}) did not match checkout currency (${expectedSession.currency})."
+            }
+        }
+        if (order.pnrCode.isBlank()) {
+            return "Booking is missing a confirmed airline PNR code."
+        }
+        return null
+    }
+
     fun isValidIsoDate(raw: String): Boolean {
         if (!ISO_DATE_REGEX.matches(raw)) return false
         val year = raw.substring(0, 4).toIntOrNull() ?: return false
@@ -588,7 +627,15 @@ class FlightBookingClient(
             currency = obj.optString("currency", "USD").trim().uppercase(Locale.US).take(3),
             paymentMethodSummary = obj.optString("paymentMethodSummary", "Hosted Checkout").trim(),
             checkInUrl = safeCheckIn,
-            statusMessage = obj.optString("statusMessage", "").trim()
+            statusMessage = obj.optString("statusMessage", "").trim(),
+            paymentVerified = if (obj.has("paymentVerified") && !obj.isNull("paymentVerified")) {
+                obj.optBoolean("paymentVerified")
+            } else {
+                null
+            },
+            paymentStatus = obj.optString("paymentStatus", "").trim(),
+            paymentTransactionId = obj.optString("paymentTransactionId", "").trim(),
+            expectedAmountCents = obj.optInt("expectedAmountCents", 0).coerceAtLeast(0)
         )
     }
 

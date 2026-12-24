@@ -1,16 +1,37 @@
 package com.example.agent
 
+import com.example.ai.NeonAiEngine
+import com.example.travel.AirlineDirectory
+import com.example.travel.FlightBookingValidator
+import com.example.travel.HostedCheckoutSession
+import com.example.travel.LiveFlightOrder
+import com.example.travel.LiveFlightOrderStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
+@RunWith(RobolectricTestRunner::class)
 class NeonAgentPlannerTest {
 
     @Test
-    fun buildPlan_flightGoal_createsSearchAndGatedPaymentAuthorization() {
-        val run = NeonAgentPlanner.buildPlan(
-            goal = "Book flight SFO to HND on 2026-12-30",
+    fun buildPlanFromIntent_explicitFlightRoute_createsSearchAndGatedCheckout() {
+        val run = NeonAgentPlanner.buildPlanFromIntent(
+            goal = "Book a flight from Austin to Paris on Dec 30",
+            intent = AgentIntentPlan(
+                summary = "Search and prepare checkout for AUS → CDG.",
+                flight = AgentFlightIntent(
+                    originCode = "aus",
+                    destCode = "cdg",
+                    departureDateIso = "2026-12-30",
+                    cabinClass = "Economy",
+                    wantsCheckout = true
+                )
+            ),
             enabledMemoryCount = 2,
             requireActionConfirmation = false,
             defaultDateIso = "2026-12-25",
@@ -34,8 +55,8 @@ class NeonAgentPlannerTest {
 
         val searchStep = run.steps.first { it.toolType == AgentToolType.SEARCH_FLIGHTS }
         assertFalse(searchStep.requiresApproval)
-        assertEquals("SFO", searchStep.payload["origin"])
-        assertEquals("HND", searchStep.payload["dest"])
+        assertEquals("AUS", searchStep.payload["origin"])
+        assertEquals("CDG", searchStep.payload["dest"])
         assertEquals("2026-12-30", searchStep.payload["dateIso"])
 
         val paymentStep = run.steps.first { it.toolType == AgentToolType.OPEN_FLIGHT_CHECKOUT }
@@ -43,91 +64,163 @@ class NeonAgentPlannerTest {
     }
 
     @Test
-    fun buildPlan_memoryGoal_alwaysRequiresApprovalAndExtractsMemoryText() {
-        val run = NeonAgentPlanner.buildPlan(
-            goal = "Please remember that I prefer aisle seats",
+    fun buildPlanFromIntent_missingFlightRoute_neverDefaultsToSfoHnd_andPromptsForInput() {
+        val run = NeonAgentPlanner.buildPlanFromIntent(
+            goal = "Book me a flight next week",
+            intent = AgentIntentPlan(
+                summary = "Needs departure and arrival airports.",
+                flight = AgentFlightIntent(
+                    originCode = null,
+                    destCode = null,
+                    wantsCheckout = true
+                ),
+                missingInfoPrompt = "Which airports are you flying between?"
+            ),
+            enabledMemoryCount = 0,
+            requireActionConfirmation = true,
+            defaultDateIso = "2026-12-31"
+        )
+
+        assertEquals(AgentRunStatus.NEEDS_INPUT, run.status)
+        val flightStep = run.steps.first { it.toolType == AgentToolType.SEARCH_FLIGHTS }
+        assertEquals(AgentStepStatus.NEEDS_INPUT, flightStep.status)
+        assertNull(flightStep.payload["origin"])
+        assertNull(flightStep.payload["dest"])
+        assertTrue(run.steps.none { it.toolType == AgentToolType.OPEN_FLIGHT_CHECKOUT })
+
+        val (_, sameErr) = NeonAgentPlanner.resolveFlightRoute(run, flightStep.id, "LAX", "LAX", "2026-12-31")
+        assertNotNull(sameErr)
+
+        val (_, shortErr) = NeonAgentPlanner.resolveFlightRoute(run, flightStep.id, "LA", "CDG", "2026-12-31")
+        assertNotNull(shortErr)
+
+        val (resolved, okErr) = NeonAgentPlanner.resolveFlightRoute(run, flightStep.id, "aus", "cdg", "2026-12-31")
+        assertNull(okErr)
+        assertEquals(AgentRunStatus.RUNNING, resolved.status)
+        val updatedSearch = resolved.steps.first { it.toolType == AgentToolType.SEARCH_FLIGHTS }
+        assertEquals(AgentStepStatus.PENDING, updatedSearch.status)
+        assertEquals("AUS", updatedSearch.payload["origin"])
+        assertEquals("CDG", updatedSearch.payload["dest"])
+        val checkout = resolved.steps.first { it.toolType == AgentToolType.OPEN_FLIGHT_CHECKOUT }
+        assertTrue(checkout.requiresApproval)
+    }
+
+    @Test
+    fun parseAgentIntentJson_keepsMissingAirportsNullAndExtractsStructuredIntents() {
+        val engine = NeonAiEngine(logWarn = { _, _ -> })
+        val plan = engine.parseAgentIntentJson(
+            """
+            {
+              "summary": "User wants to find a flight and remember a seat preference.",
+              "wantsFlight": true,
+              "flightOriginCode": null,
+              "flightDestCode": "null",
+              "flightDateIso": "2027-01-10",
+              "flightCabin": "Business",
+              "wantsCheckout": false,
+              "wantsPlannerTask": true,
+              "plannerTitle": "Pack travel documents",
+              "plannerDateIso": "2027-01-09",
+              "plannerCategory": "Travel",
+              "wantsFootballKingdom": true,
+              "footballTab": "SKILLS",
+              "wantsSaveMemory": true,
+              "memoryText": "Prefer aisle seats",
+              "wantsResearch": true,
+              "researchTopic": "Best carry-on luggage",
+              "missingInfoPrompt": "Please provide origin and destination airport codes."
+            }
+            """.trimIndent()
+        )
+
+        assertNotNull(plan.flight)
+        assertNull(plan.flight?.originCode)
+        assertNull(plan.flight?.destCode)
+        assertEquals("Business", plan.flight?.cabinClass)
+        assertEquals("Pack travel documents", plan.planner?.title)
+        assertEquals("Travel", plan.planner?.category)
+        assertEquals("SKILLS", plan.football?.targetTab)
+        assertEquals("Prefer aisle seats", plan.memory?.memoryText)
+        assertEquals("Best carry-on luggage", plan.research?.topic)
+    }
+
+    @Test
+    fun buildGoogleFlightsUrl_neverDefaultsMissingRouteToSfoHnd() {
+        val blankUrl = AirlineDirectory.buildGoogleFlightsUrl("", "", "2026-12-30", "Economy")
+        assertEquals("https://www.google.com/travel/flights", blankUrl)
+        assertFalse(blankUrl.contains("SFO"))
+        assertFalse(blankUrl.contains("HND"))
+
+        val explicitUrl = AirlineDirectory.buildGoogleFlightsUrl("AUS", "CDG", "2026-12-30", "Economy")
+        assertTrue(explicitUrl.contains("AUS"))
+        assertTrue(explicitUrl.contains("CDG"))
+    }
+
+    @Test
+    fun buildPlanFromIntent_memoryAndResearchApprovalGates_andFailedAnalysis() {
+        val run = NeonAgentPlanner.buildPlanFromIntent(
+            goal = "Remember I like quiet study rooms and research battery tech",
+            intent = AgentIntentPlan(
+                summary = "Save preference and run research council.",
+                memory = AgentMemoryIntent("I like quiet study rooms"),
+                research = AgentResearchIntent("battery tech")
+            ),
             enabledMemoryCount = 1,
-            requireActionConfirmation = false,
-            defaultDateIso = "2026-12-25"
-        )
-
-        val memoryStep = run.steps.first { it.toolType == AgentToolType.SAVE_MEMORY }
-        assertTrue(memoryStep.requiresApproval)
-        assertEquals("I prefer aisle seats", memoryStep.payload["memoryText"])
-    }
-
-    @Test
-    fun buildPlan_footballAndPlannerGoal_createsSoccerTaskAndKingdomLaunch() {
-        val run = NeonAgentPlanner.buildPlan(
-            goal = "Schedule soccer dribble drill tomorrow",
-            enabledMemoryCount = 0,
             requireActionConfirmation = true,
             defaultDateIso = "2026-12-25"
         )
+        assertTrue(run.steps.first { it.toolType == AgentToolType.SAVE_MEMORY }.requiresApproval)
+        assertTrue(run.steps.first { it.toolType == AgentToolType.RESEARCH_COUNCIL }.requiresApproval)
 
-        val plannerStep = run.steps.first { it.toolType == AgentToolType.ADD_PLANNER_TASK }
-        assertEquals("Soccer", plannerStep.payload["category"])
-        assertEquals("2026-12-25", plannerStep.payload["dateIso"])
-
-        val kingdomStep = run.steps.first { it.toolType == AgentToolType.OPEN_FOOTBALL_KINGDOM }
-        assertEquals("SKILLS", kingdomStep.payload["tab"])
+        val failed = NeonAgentPlanner.buildFailedAnalysisRun(
+            goal = "Help me plan something",
+            errorMessage = "Network offline",
+            enabledMemoryCount = 0
+        )
+        assertEquals(AgentRunStatus.PARTIAL_FAILURE, failed.status)
+        assertEquals(AgentStepStatus.FAILED, failed.steps.single().status)
+        assertEquals("Network offline", failed.steps.single().errorMessage)
     }
 
     @Test
-    fun buildPlan_researchGoal_respectsRequireActionConfirmation() {
-        val gatedRun = NeonAgentPlanner.buildPlan(
-            goal = "Research latest battery technology news",
-            enabledMemoryCount = 0,
-            requireActionConfirmation = true,
-            defaultDateIso = "2026-12-25"
+    fun verifyOrderPaymentIntegrity_blocksUnverifiedOrMismatchedTransactions() {
+        val session = HostedCheckoutSession(
+            orderId = "ord_100",
+            offerId = "off_100",
+            checkoutUrl = "https://checkout.stripe.com/c/pay/cs_100",
+            amountCents = 74500,
+            currency = "USD"
         )
-        assertTrue(
-            gatedRun.steps.first { it.toolType == AgentToolType.RESEARCH_COUNCIL }.requiresApproval
+        val validOrder = LiveFlightOrder(
+            orderId = "ord_100",
+            status = LiveFlightOrderStatus.TICKETED,
+            pnrCode = "ABC123",
+            eTicketNumber = "016-1234567890",
+            carrierCode = "UA",
+            carrierName = "United",
+            flightNumber = "UA 100",
+            originCode = "AUS",
+            destCode = "CDG",
+            departureDate = "2026-12-30",
+            departureTime = "10:00",
+            arrivalTime = "18:00",
+            cabinClass = "Economy",
+            passengerName = "Ada Lovelace",
+            amountPaidCents = 74500,
+            currency = "USD",
+            paymentMethodSummary = "Visa 4242",
+            paymentVerified = true,
+            paymentStatus = "paid",
+            paymentTransactionId = "pi_100",
+            expectedAmountCents = 74500
         )
 
-        val ungatedRun = NeonAgentPlanner.buildPlan(
-            goal = "Research latest battery technology news",
-            enabledMemoryCount = 0,
-            requireActionConfirmation = false,
-            defaultDateIso = "2026-12-25"
-        )
-        assertFalse(
-            ungatedRun.steps.first { it.toolType == AgentToolType.RESEARCH_COUNCIL }.requiresApproval
-        )
-    }
-
-    @Test
-    fun updateStep_andDeriveRunStatus_tracksApprovalFailureCompletionAndProgress() {
-        val initial = NeonAgentPlanner.buildPlan(
-            goal = "Remember I like quiet study rooms",
-            enabledMemoryCount = 0,
-            requireActionConfirmation = true,
-            defaultDateIso = "2026-12-25"
-        )
-        val ctxId = initial.steps[0].id
-        val memId = initial.steps[1].id
-        val briefId = initial.steps[2].id
-
-        val paused = NeonAgentPlanner.updateStep(
-            NeonAgentPlanner.updateStep(initial, ctxId) { it.copy(status = AgentStepStatus.SUCCEEDED) },
-            memId
-        ) { it.copy(status = AgentStepStatus.WAITING_APPROVAL) }
-        assertEquals(AgentRunStatus.PAUSED_FOR_APPROVAL, paused.status)
-        assertEquals(1, paused.completedStepCount)
-        assertEquals(1f / 3f, paused.progressFraction, 0.001f)
-        assertEquals(1, paused.activeStepIndex)
-
-        val partialFailure = NeonAgentPlanner.updateStep(
-            NeonAgentPlanner.updateStep(paused, memId) { it.copy(status = AgentStepStatus.SKIPPED) },
-            briefId
-        ) { it.copy(status = AgentStepStatus.FAILED, errorMessage = "Offline") }
-        assertEquals(AgentRunStatus.PARTIAL_FAILURE, partialFailure.status)
-        assertEquals(2, partialFailure.completedStepCount)
-
-        val completed = NeonAgentPlanner.updateStep(partialFailure, briefId) {
-            it.copy(status = AgentStepStatus.SUCCEEDED, errorMessage = null)
-        }
-        assertEquals(AgentRunStatus.COMPLETED, completed.status)
-        assertEquals(1f, completed.progressFraction, 0.001f)
+        assertNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder, session))
+        assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(paymentVerified = false), session))
+        assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(paymentStatus = "processing"), session))
+        assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(amountPaidCents = 0), session))
+        assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(amountPaidCents = 50000), session))
+        assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(currency = "EUR"), session))
+        assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(pnrCode = ""), session))
     }
 }

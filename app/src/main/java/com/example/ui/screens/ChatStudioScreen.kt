@@ -154,7 +154,8 @@ fun ChatStudioScreen(
     onApproveAgentStep: (String) -> Unit = {},
     onSkipAgentStep: (String) -> Unit = {},
     onRetryAgentStep: (String) -> Unit = {},
-    onDismissAgentRun: () -> Unit = {}
+    onDismissAgentRun: () -> Unit = {},
+    onSubmitAgentFlightRoute: (stepId: String, origin: String, dest: String, dateIso: String) -> String? = { _, _, _, _ -> null }
 ) {
     val palette = LocalNeonPalette.current
     var draftPrompt by rememberSaveable { mutableStateOf("") }
@@ -311,6 +312,7 @@ fun ChatStudioScreen(
                     onSkipStep = onSkipAgentStep,
                     onRetryStep = onRetryAgentStep,
                     onDismiss = onDismissAgentRun,
+                    onSubmitFlightRoute = onSubmitAgentFlightRoute,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                 )
             }
