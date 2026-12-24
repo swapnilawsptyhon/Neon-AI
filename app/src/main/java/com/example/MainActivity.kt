@@ -222,6 +222,8 @@ fun NeonAiApp(
     val customPersonas by viewModel.customPersonas.collectAsStateWithLifecycle()
     val activeCustomPersonaId by viewModel.activeCustomPersonaId.collectAsStateWithLifecycle()
     val plannerTasks by viewModel.plannerTasks.collectAsStateWithLifecycle()
+    val activeAgentRun by viewModel.activeAgentRun.collectAsStateWithLifecycle()
+    val openKingdomEvent by viewModel.openKingdomEvent.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -291,6 +293,13 @@ fun NeonAiApp(
     var isControlsHubOpen by rememberSaveable { mutableStateOf(false) }
     var pendingCouncilTopic by remember { mutableStateOf<String?>(null) }
     val palette = LocalNeonPalette.current
+
+    LaunchedEffect(openKingdomEvent) {
+        if (openKingdomEvent) {
+            isFootballKingdomOpen = true
+            viewModel.consumeOpenKingdomEvent()
+        }
+    }
 
     // Handle system back on secondary tabs when overlays are closed
     BackHandler(
@@ -461,6 +470,13 @@ fun NeonAiApp(
                                 },
                                 onOpenFootballKingdom = { isFootballKingdomOpen = true },
                                 onOpenControlsHub = { isControlsHubOpen = true },
+                                activeAgentRun = activeAgentRun,
+                                enabledMemoryCount = if (memoryEnabled) memories.count { it.enabled } else 0,
+                                onStartAgentTask = viewModel::startAgentTask,
+                                onApproveAgentStep = viewModel::approveAgentStep,
+                                onSkipAgentStep = viewModel::skipAgentStep,
+                                onRetryAgentStep = viewModel::retryAgentStep,
+                                onDismissAgentRun = viewModel::dismissAgentRun,
                                 modifier = Modifier.weight(1f)
                             )
 

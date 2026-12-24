@@ -92,10 +92,12 @@ import com.example.model.ChatStreamState
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.StarterPrompt
+import com.example.agent.AgentRun
 import com.example.ui.components.AiCouncilPanel
 import com.example.ui.components.ExternalAiHandoffRow
 import com.example.ui.components.MetaAiOrb
 import com.example.ui.components.NeonAccessQuotaBanner
+import com.example.ui.components.NeonAgentProgressCard
 import com.example.ui.components.NeonConnectingCard
 import com.example.ui.components.NeonErrorBanner
 import com.example.ui.components.NeonMessageBubble
@@ -145,7 +147,14 @@ fun ChatStudioScreen(
     onToggleSpeakMessage: (String, String) -> Unit = { _, _ -> },
     onVoiceError: (String) -> Unit = {},
     onOpenFootballKingdom: () -> Unit = {},
-    onOpenControlsHub: () -> Unit = {}
+    onOpenControlsHub: () -> Unit = {},
+    activeAgentRun: AgentRun? = null,
+    enabledMemoryCount: Int = 0,
+    onStartAgentTask: (String) -> Unit = {},
+    onApproveAgentStep: (String) -> Unit = {},
+    onSkipAgentStep: (String) -> Unit = {},
+    onRetryAgentStep: (String) -> Unit = {},
+    onDismissAgentRun: () -> Unit = {}
 ) {
     val palette = LocalNeonPalette.current
     var draftPrompt by rememberSaveable { mutableStateOf("") }
@@ -240,6 +249,32 @@ fun ChatStudioScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (enabledMemoryCount > 0) {
+                    item(key = "memory_active_pill") {
+                        FilterChip(
+                            selected = true,
+                            onClick = onOpenControlsHub,
+                            shape = RoundedCornerShape(50),
+                            label = {
+                                Text(
+                                    text = "Memory ($enabledMemoryCount)",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = palette.accentPurple.copy(alpha = 0.2f),
+                                selectedLabelColor = palette.accentPurple
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = true,
+                                borderColor = palette.outline,
+                                selectedBorderColor = palette.accentPurple.copy(alpha = 0.65f)
+                            ),
+                            modifier = Modifier.testTag("memory_status_chip")
+                        )
+                    }
+                }
                 items(NeonPersona.entries, key = { it.id }) { persona ->
                     val isSelected = persona == selectedPersona
                     FilterChip(
@@ -253,20 +288,31 @@ fun ChatStudioScreen(
                             )
                         },
                         colors = FilterChipDefaults.filterChipColors(
-                            containerColor = CyberSurfaceElevated,
-                            labelColor = MistSlate,
-                            selectedContainerColor = NeonCyan.copy(alpha = 0.18f),
-                            selectedLabelColor = StarlightWhite
+                            containerColor = palette.surfaceElevated,
+                            labelColor = palette.textSecondary,
+                            selectedContainerColor = palette.accentBlue.copy(alpha = 0.18f),
+                            selectedLabelColor = palette.textPrimary
                         ),
                         border = FilterChipDefaults.filterChipBorder(
                             enabled = true,
                             selected = isSelected,
-                            borderColor = SubtleOutline,
-                            selectedBorderColor = NeonCyan.copy(alpha = 0.65f)
+                            borderColor = palette.outline,
+                            selectedBorderColor = palette.accentBlue.copy(alpha = 0.65f)
                         ),
                         modifier = Modifier.testTag("persona_chip_${persona.id}")
                     )
                 }
+            }
+
+            if (activeAgentRun != null) {
+                NeonAgentProgressCard(
+                    run = activeAgentRun,
+                    onApproveStep = onApproveAgentStep,
+                    onSkipStep = onSkipAgentStep,
+                    onRetryStep = onRetryAgentStep,
+                    onDismiss = onDismissAgentRun,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
             }
 
             if (messages.isEmpty() && streamState is ChatStreamState.Idle && aiCouncilState is AiCouncilUiState.Idle) {
@@ -540,38 +586,81 @@ fun ChatStudioScreen(
                 Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
                     AnimatedVisibility(visible = draftPrompt.trim().length >= 4) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = NeonCyan.copy(alpha = 0.14f),
-                                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.55f)),
+                            Row(
                                 modifier = Modifier
-                                    .padding(horizontal = 8.dp, vertical = 2.dp)
-                                    .minimumInteractiveComponentSize()
-                                    .clickable {
-                                        val topic = draftPrompt.trim()
-                                        if (topic.isNotEmpty()) {
-                                            draftPrompt = ""
-                                            onAskAllCouncil(topic)
-                                        }
-                                    }
-                                    .testTag("ask_all_5_composer_button")
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = palette.accentPurple.copy(alpha = 0.16f),
+                                    border = BorderStroke(1.dp, palette.accentPurple.copy(alpha = 0.6f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .clickable {
+                                            val goal = draftPrompt.trim()
+                                            if (goal.isNotEmpty()) {
+                                                draftPrompt = ""
+                                                onStartAgentTask(goal)
+                                            }
+                                        }
+                                        .testTag("run_agent_task_button")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.AutoAwesome,
-                                        contentDescription = null,
-                                        tint = NeonCyan,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Text(
-                                        text = "All 5 AIs research & report in separate sections",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = NeonCyan
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = palette.accentPurple,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "Run Agent Task",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.accentPurple,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = palette.accentBlue.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, palette.accentBlue.copy(alpha = 0.55f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .clickable {
+                                            val topic = draftPrompt.trim()
+                                            if (topic.isNotEmpty()) {
+                                                draftPrompt = ""
+                                                onAskAllCouncil(topic)
+                                            }
+                                        }
+                                        .testTag("ask_all_5_composer_button")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = palette.accentBlue,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "5-AI Research",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.accentBlue,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
                             }
                             ExternalAiHandoffRow(
