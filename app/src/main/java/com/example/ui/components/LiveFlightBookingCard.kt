@@ -58,6 +58,7 @@ import com.example.travel.FlightSearchRequest
 import com.example.travel.HostedCheckoutSession
 import com.example.travel.LiveFlightCheckoutUiState
 import com.example.travel.LiveFlightOffer
+import com.example.travel.LiveFlightOrderStatus
 import com.example.travel.LiveFlightSearchUiState
 import com.example.travel.TravelerDetails
 import com.example.ui.theme.CyberSurface
@@ -94,7 +95,7 @@ fun LiveFlightBookingCard(
     val context = LocalContext.current
     var origin by rememberSaveable { mutableStateOf("SFO") }
     var dest by rememberSaveable { mutableStateOf("HND") }
-    var departureDate by rememberSaveable { mutableStateOf("2026-12-24") }
+    var departureDate by rememberSaveable { mutableStateOf(FlightBookingValidator.defaultDepartureDate(7)) }
     var cabin by rememberSaveable { mutableStateOf("Economy") }
     var adults by rememberSaveable { mutableIntStateOf(1) }
     var selectedCarrierCode by rememberSaveable { mutableStateOf("UA") }
@@ -233,18 +234,19 @@ fun LiveFlightBookingCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                OutlinedTextField(
+                FlightDatePickerField(
                     value = departureDate,
-                    onValueChange = {
+                    label = "Departure Date",
+                    onDateSelected = {
                         departureDate = it
                         localError = null
                     },
-                    label = { Text("Date (YYYY-MM-DD)") },
-                    singleLine = true,
+                    minDateIso = FlightBookingValidator.todayIsoDate(),
+                    maxDateIso = FlightBookingValidator.defaultDepartureDate(365),
+                    isError = localError?.contains("date", ignoreCase = true) == true,
                     colors = liveFlightFieldColors(),
-                    modifier = Modifier
-                        .weight(1.3f)
-                        .testTag("live_flight_date_input")
+                    fieldTestTag = "live_flight_date_input",
+                    modifier = Modifier.weight(1.3f)
                 )
                 OutlinedTextField(
                     value = adults.toString(),
@@ -411,8 +413,8 @@ fun LiveFlightBookingCard(
 
                 OutlinedButton(
                     onClick = {
-                        if (!ExternalAiHandoff.launchCustomTabOrBrowser(context, selectedCarrier.bookingUrl)) {
-                            localError = "No browser available to open ${selectedCarrier.name}."
+                        if (!ExternalAiHandoff.launchTrustedCheckoutUrl(context, selectedCarrier.bookingUrl)) {
+                            localError = "Unable to open checkout: untrusted URL or no browser available."
                         }
                     },
                     border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.7f)),
@@ -507,15 +509,19 @@ fun LiveFlightBookingCard(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedTextField(
+                    FlightDatePickerField(
                         value = dateOfBirth,
-                        onValueChange = { dateOfBirth = it; localError = null },
-                        label = { Text("DOB (YYYY-MM-DD)") },
-                        singleLine = true,
+                        label = "Date of Birth",
+                        onDateSelected = {
+                            dateOfBirth = it
+                            localError = null
+                        },
+                        minDateIso = "1905-01-01",
+                        maxDateIso = FlightBookingValidator.todayIsoDate(),
+                        isError = localError?.contains("birth", ignoreCase = true) == true,
                         colors = liveFlightFieldColors(),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("live_traveler_dob_input")
+                        fieldTestTag = "live_traveler_dob_input",
+                        modifier = Modifier.weight(1f)
                     )
                     OutlinedTextField(
                         value = phone,
@@ -557,12 +563,12 @@ fun LiveFlightBookingCard(
                         } else {
                             localError = null
                             onStartCheckout(selectedOffer, traveler) { session ->
-                                val opened = ExternalAiHandoff.launchCustomTabOrBrowser(
+                                val opened = ExternalAiHandoff.launchTrustedCheckoutUrl(
                                     context,
                                     session.checkoutUrl
                                 )
                                 if (!opened) {
-                                    localError = "No browser available to open secure checkout."
+                                    localError = "Blocked untrusted checkout URL or no browser available."
                                 } else {
                                     onFeedback("Secure payment checkout opened. Return here after paying to verify your PNR.")
                                 }
@@ -633,15 +639,19 @@ fun LiveFlightBookingCard(
                                 if (checkoutState.session.checkoutUrl.isNotBlank()) {
                                     OutlinedButton(
                                         onClick = {
-                                            ExternalAiHandoff.launchCustomTabOrBrowser(
-                                                context,
-                                                checkoutState.session.checkoutUrl
-                                            )
+                                            if (!ExternalAiHandoff.launchTrustedCheckoutUrl(
+                                                    context,
+                                                    checkoutState.session.checkoutUrl
+                                                )
+                                            ) {
+                                                localError = "Blocked untrusted checkout URL or no browser available."
+                                            }
                                         },
                                         border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.65f)),
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(48.dp)
+                                            .testTag("live_reopen_checkout_button")
                                     ) {
                                         Text("Reopen Checkout", color = NeonCyan)
                                     }
@@ -686,12 +696,93 @@ fun LiveFlightBookingCard(
                         )
                     }
                 }
+                is LiveFlightCheckoutUiState.Pending -> {
+                    val isIssuing = checkoutState.order.status == LiveFlightOrderStatus.PAID_ISSUING
+                    val accent = if (isIssuing) NeonCyan else NeonAmber
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = accent.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("live_checkout_pending_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    color = accent,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "ORDER ${checkoutState.order.orderId} • ${checkoutState.order.status.label.uppercase()}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = accent
+                                )
+                            }
+                            Text(
+                                text = checkoutState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StarlightWhite
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (!isIssuing && checkoutState.checkoutUrl.isNotBlank()) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (!ExternalAiHandoff.launchTrustedCheckoutUrl(
+                                                    context,
+                                                    checkoutState.checkoutUrl
+                                                )
+                                            ) {
+                                                localError = "Blocked untrusted checkout URL or no browser available."
+                                            }
+                                        },
+                                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.65f)),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("live_reopen_checkout_button")
+                                    ) {
+                                        Text("Reopen Checkout", color = NeonCyan)
+                                    }
+                                }
+                                Button(
+                                    onClick = onVerifyOrder,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = accent,
+                                        contentColor = ObsidianVoid
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("live_verify_order_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Check Again", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
                 is LiveFlightCheckoutUiState.Confirmed -> {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = NeonMint.copy(alpha = 0.12f),
                         border = BorderStroke(1.dp, NeonMint),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("live_checkout_confirmed_card")
                     ) {
                         Column(
                             modifier = Modifier.padding(12.dp),
@@ -728,6 +819,41 @@ fun LiveFlightBookingCard(
                         }
                     }
                 }
+                is LiveFlightCheckoutUiState.PaymentFailed -> {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = NeonCoral.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, NeonCoral.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("live_checkout_failed_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "ORDER ${checkoutState.orderId} • ${checkoutState.status.label.uppercase()}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonCoral
+                            )
+                            Text(
+                                text = checkoutState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StarlightWhite
+                            )
+                            OutlinedButton(
+                                onClick = onDismissCheckoutState,
+                                border = BorderStroke(1.dp, NeonCoral.copy(alpha = 0.7f)),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("live_retry_new_checkout_button")
+                            ) {
+                                Text("Start New Checkout", color = NeonCoral)
+                            }
+                        }
+                    }
+                }
                 is LiveFlightCheckoutUiState.Error -> {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -744,12 +870,29 @@ fun LiveFlightBookingCard(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = NeonCoral
                             )
-                            OutlinedButton(
-                                onClick = onDismissCheckoutState,
-                                border = BorderStroke(1.dp, NeonCoral.copy(alpha = 0.6f)),
-                                modifier = Modifier.height(48.dp)
-                            ) {
-                                Text("Dismiss", color = NeonCoral)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (checkoutState.canRetryVerification) {
+                                    Button(
+                                        onClick = onVerifyOrder,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = NeonCyan,
+                                            contentColor = ObsidianVoid
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("live_retry_verify_button")
+                                    ) {
+                                        Text("Retry Verification", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onDismissCheckoutState,
+                                    border = BorderStroke(1.dp, NeonCoral.copy(alpha = 0.6f)),
+                                    modifier = Modifier.height(48.dp)
+                                ) {
+                                    Text("Dismiss", color = NeonCoral)
+                                }
                             }
                         }
                     }

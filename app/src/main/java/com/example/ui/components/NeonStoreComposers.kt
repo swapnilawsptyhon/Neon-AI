@@ -215,7 +215,7 @@ fun NeonFlightBuilderCard(
     var passengerName by remember { mutableStateOf("") }
     var originCode by remember { mutableStateOf("SFO") }
     var destCode by remember { mutableStateOf("HND") }
-    var departureDate by remember { mutableStateOf("2026-12-24") }
+    var departureDate by remember { mutableStateOf(com.example.travel.FlightBookingValidator.defaultDepartureDate(7)) }
     var selectedCabin by remember { mutableStateOf(cabinOptions.first()) }
     var pnrCode by remember { mutableStateOf("") }
     var seatCode by remember { mutableStateOf("") }
@@ -328,15 +328,18 @@ fun NeonFlightBuilderCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                OutlinedTextField(
+                FlightDatePickerField(
                     value = departureDate,
-                    onValueChange = { departureDate = it },
-                    label = { Text("Date (YYYY-MM-DD)") },
-                    singleLine = true,
+                    label = "Departure Date",
+                    onDateSelected = {
+                        departureDate = it
+                        errorMessage = null
+                    },
+                    minDateIso = com.example.travel.FlightBookingValidator.todayIsoDate(),
+                    maxDateIso = com.example.travel.FlightBookingValidator.defaultDepartureDate(365),
                     colors = composerFieldColors(),
-                    modifier = Modifier
-                        .weight(1.2f)
-                        .testTag("flight_date_input")
+                    fieldTestTag = "flight_date_input",
+                    modifier = Modifier.weight(1.2f)
                 )
 
                 OutlinedTextField(
@@ -376,6 +379,12 @@ fun NeonFlightBuilderCard(
             // Direct real airline booking + Google Flights browser handoff
             Button(
                 onClick = {
+                    val dateErr = com.example.travel.FlightBookingValidator.validateDepartureDate(departureDate)
+                    if (dateErr != null) {
+                        errorMessage = dateErr
+                        return@Button
+                    }
+                    errorMessage = null
                     val url = AirlineDirectory.buildGoogleFlightsUrl(
                         originCode = originCode,
                         destCode = destCode,
@@ -412,8 +421,8 @@ fun NeonFlightBuilderCard(
             ) {
                 OutlinedButton(
                     onClick = {
-                        if (!ExternalAiHandoff.launchCustomTabOrBrowser(context, selectedCarrier.bookingUrl)) {
-                            errorMessage = "No browser available to open ${selectedCarrier.name}."
+                        if (!ExternalAiHandoff.launchTrustedCheckoutUrl(context, selectedCarrier.bookingUrl)) {
+                            errorMessage = "Blocked untrusted URL or no browser available to open ${selectedCarrier.name}."
                         }
                     },
                     border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.65f)),

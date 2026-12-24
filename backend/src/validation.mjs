@@ -15,6 +15,36 @@ export const CABIN_CLASS_MAP = Object.freeze({
   first: 'first',
 });
 
+const TRUSTED_CHECKOUT_DOMAINS = Object.freeze([
+  'checkout.stripe.com',
+  'pay.stripe.com',
+  'billing.stripe.com',
+  'invoice.stripe.com',
+  'pay.duffel.com',
+  'links.duffel.com',
+  'checkout.adyen.com',
+  'paypal.com',
+  'united.com',
+  'delta.com',
+  'aa.com',
+  'ana.co.jp',
+  'britishairways.com',
+  'lufthansa.com',
+  'airfrance.us',
+  'emirates.com',
+]);
+const MAX_ADVANCE_BOOKING_DAYS = 365;
+const MS_PER_DAY = 86_400_000;
+
+export function getUtcTodayIso(nowMs = Date.now()) {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+function addDaysIso(isoDate, days) {
+  const ms = Date.parse(`${isoDate}T00:00:00Z`) + days * MS_PER_DAY;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
 export function isValidIsoDate(raw) {
   if (typeof raw !== 'string' || !ISO_DATE_REGEX.test(raw)) return false;
   const year = Number.parseInt(raw.slice(0, 4), 10);
@@ -24,6 +54,25 @@ export function isValidIsoDate(raw) {
   const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
   const maxDay = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
   return day >= 1 && day <= maxDay;
+}
+
+export function validateTrustedCheckoutUrl(rawUrl, allowedDomains = TRUSTED_CHECKOUT_DOMAINS) {
+  const validHttps = validatePublicHttpsUrl(rawUrl);
+  if (!validHttps) return null;
+  let parsed;
+  try {
+    parsed = new URL(validHttps);
+  } catch {
+    return null;
+  }
+  if (parsed.port && parsed.port !== '443') return null;
+  const host = parsed.hostname.trim().toLowerCase().replace(/\.+$/, '');
+  if (!/^[a-z0-9.-]+$/.test(host)) return null;
+  const allowed = allowedDomains.some((rawDomain) => {
+    const domain = String(rawDomain || '').trim().toLowerCase().replace(/\.+$/, '');
+    return domain && (host === domain || host.endsWith(`.${domain}`));
+  });
+  return allowed ? parsed.toString() : null;
 }
 
 export function validatePublicHttpsUrl(rawUrl) {
@@ -69,7 +118,7 @@ function isDisallowedHost(host) {
   return false;
 }
 
-export function validateSearchRequest(body) {
+export function validateSearchRequest(body, { todayIso = getUtcTodayIso() } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { error: 'Request body must be a JSON object.' };
   }
@@ -92,6 +141,13 @@ export function validateSearchRequest(body) {
   }
   if (!isValidIsoDate(departureDate)) {
     return { error: 'Enter a valid departure date in YYYY-MM-DD format.' };
+  }
+  if (departureDate < todayIso) {
+    return { error: `Departure date cannot be in the past. Choose ${todayIso} or later.` };
+  }
+  const maxDateIso = addDaysIso(todayIso, MAX_ADVANCE_BOOKING_DAYS);
+  if (departureDate > maxDateIso) {
+    return { error: `Departure date must be within the next ${MAX_ADVANCE_BOOKING_DAYS} days (on or before ${maxDateIso}).` };
   }
   if (!duffelCabin) {
     return { error: 'Cabin class must be Economy, Premium Economy, Business, or First.' };
@@ -129,7 +185,7 @@ export function formatCabinDisplay(duffelCabin) {
   }
 }
 
-export function validateCheckoutRequest(body, idempotencyKeyHeader) {
+export function validateCheckoutRequest(body, idempotencyKeyHeader, { todayIso = getUtcTodayIso() } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { error: 'Request body must be a JSON object.' };
   }
@@ -159,6 +215,9 @@ export function validateCheckoutRequest(body, idempotencyKeyHeader) {
   }
   if (!isValidIsoDate(dateOfBirth)) {
     return { error: 'Enter date of birth in YYYY-MM-DD format.' };
+  }
+  if (dateOfBirth > todayIso) {
+    return { error: 'Date of birth cannot be in the future.' };
   }
   if (!EMAIL_REGEX.test(email) || email.length > 160) {
     return { error: 'Enter a valid email address for the airline e-ticket.' };

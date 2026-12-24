@@ -600,7 +600,8 @@ fun MuseFlightsSection(
     val context = LocalContext.current
     var origin by rememberSaveable { mutableStateOf("SFO") }
     var dest by rememberSaveable { mutableStateOf("HND") }
-    var date by rememberSaveable { mutableStateOf("2026-12-24") }
+    var date by rememberSaveable { mutableStateOf(com.example.travel.FlightBookingValidator.defaultDepartureDate(7)) }
+    var dateError by rememberSaveable { mutableStateOf<String?>(null) }
     var cabin by rememberSaveable { mutableStateOf("Economy") }
     var selectedCarrierCode by rememberSaveable { mutableStateOf("UA") }
     var showAddCard by rememberSaveable { mutableStateOf(false) }
@@ -786,14 +787,27 @@ fun MuseFlightsSection(
                             modifier = Modifier.weight(1f).testTag("muse_flight_dest_input")
                         )
                     }
-                    OutlinedTextField(
+                    FlightDatePickerField(
                         value = date,
-                        onValueChange = { date = it },
-                        label = { Text("Departure Date (YYYY-MM-DD)") },
-                        singleLine = true,
+                        label = "Departure Date",
+                        onDateSelected = {
+                            date = it
+                            dateError = null
+                        },
+                        minDateIso = com.example.travel.FlightBookingValidator.todayIsoDate(),
+                        maxDateIso = com.example.travel.FlightBookingValidator.defaultDepartureDate(365),
+                        isError = !dateError.isNullOrBlank(),
                         colors = lifeFieldColors(),
+                        fieldTestTag = "muse_flight_date_input",
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (!dateError.isNullOrBlank()) {
+                        Text(
+                            text = dateError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = NeonCoral
+                        )
+                    }
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(cabins) { item ->
                             FilterChip(
@@ -831,6 +845,12 @@ fun MuseFlightsSection(
                     )
                     Button(
                         onClick = {
+                            val err = com.example.travel.FlightBookingValidator.validateDepartureDate(date)
+                            if (err != null) {
+                                dateError = err
+                                return@Button
+                            }
+                            dateError = null
                             val url = AirlineDirectory.buildGoogleFlightsUrl(origin, dest, date, cabin, selectedCarrierCode)
                             ExternalAiHandoff.launchCustomTabOrBrowser(context, url)
                             onRecordAudit("Google Flights Opened", "$origin → $dest ($date)", MuseRiskLevel.MEDIUM, "Allowed")
@@ -844,7 +864,7 @@ fun MuseFlightsSection(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = {
-                                ExternalAiHandoff.launchCustomTabOrBrowser(context, selectedCarrier.bookingUrl)
+                                ExternalAiHandoff.launchTrustedCheckoutUrl(context, selectedCarrier.bookingUrl)
                                 onRecordAudit("Airline Booking Opened", selectedCarrier.name, MuseRiskLevel.HIGH, "Allowed")
                             },
                             border = BorderStroke(1.dp, NeonMagenta.copy(alpha = 0.65f)),
@@ -854,6 +874,12 @@ fun MuseFlightsSection(
                         }
                         OutlinedButton(
                             onClick = {
+                                val err = com.example.travel.FlightBookingValidator.validateDepartureDate(date)
+                                if (err != null) {
+                                    dateError = err
+                                    return@OutlinedButton
+                                }
+                                dateError = null
                                 onQueueFlightApproval(origin, dest, date, cabin, selectedCarrier.name)
                             },
                             border = BorderStroke(1.dp, NeonAmber.copy(alpha = 0.65f)),

@@ -119,6 +119,19 @@ sealed interface LiveFlightCheckoutUiState {
     data object CreatingSession : LiveFlightCheckoutUiState
     data class ReadyToVerify(val session: HostedCheckoutSession, val message: String) : LiveFlightCheckoutUiState
     data object VerifyingOrder : LiveFlightCheckoutUiState
+    data class Pending(
+        val order: LiveFlightOrder,
+        val checkoutUrl: String,
+        val message: String
+    ) : LiveFlightCheckoutUiState
     data class Confirmed(val order: LiveFlightOrder) : LiveFlightCheckoutUiState
-    data class Error(val message: String) : LiveFlightCheckoutUiState
+    data class PaymentFailed(
+        val orderId: String,
+        val status: LiveFlightOrderStatus,
+        val message: String
+    ) : LiveFlightCheckoutUiState
+    data class Error(
+        val message: String,
+        val canRetryVerification: Boolean = false
+    ) : LiveFlightCheckoutUiState
 }

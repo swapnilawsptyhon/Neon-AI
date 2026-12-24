@@ -217,6 +217,12 @@ object ExternalAiHandoff {
         webViewFallback?.invoke(target)
     }
 
+    fun launchTrustedCheckoutUrl(context: Context, url: String): Boolean {
+        val safeUrl = com.example.travel.FlightBookingValidator.validateTrustedCheckoutUrl(url)
+            ?: return false
+        return launchCustomTabOrBrowser(context, safeUrl)
+    }
+
     fun launchCustomTabOrBrowser(context: Context, url: String): Boolean {
         if (!url.startsWith("https://")) return false
         val uri = Uri.parse(url)

@@ -16,6 +16,7 @@ import { createOrderStore } from './store.mjs';
 import { createStripeClient, summarizeStripePaymentMethod } from './stripe.mjs';
 import {
   escapeHtml,
+  getUtcTodayIso,
   isValidOrderId,
   validateCheckoutRequest,
   validatePublicHttpsUrl,
@@ -622,7 +623,7 @@ export function createApp({
       if (req.method === 'POST' && pathname === '/v1/flights/offers/search') {
         if (!requireClientAuth(req, res, activeConfig)) return;
         const body = parseJsonBody(await readBoundedBody(req));
-        const { value, error } = validateSearchRequest(body);
+        const { value, error } = validateSearchRequest(body, { todayIso: getUtcTodayIso(now()) });
         if (error) return sendJson(res, 400, { error });
 
         const offers = await services.duffel.searchOffers(value);
@@ -639,7 +640,9 @@ export function createApp({
         if (!requireClientAuth(req, res, activeConfig)) return;
         const body = parseJsonBody(await readBoundedBody(req));
         const idempotencyHeader = req.headers['idempotency-key'];
-        const { value, error } = validateCheckoutRequest(body, idempotencyHeader);
+        const { value, error } = validateCheckoutRequest(body, idempotencyHeader, {
+          todayIso: getUtcTodayIso(now()),
+        });
         if (error) return sendJson(res, 400, { error });
 
         if (value.idempotencyKey) {

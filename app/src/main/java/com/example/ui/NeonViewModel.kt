@@ -266,6 +266,12 @@ class NeonViewModel(
     val aiCouncilState: StateFlow<AiCouncilUiState> = _aiCouncilState.asStateFlow()
 
     private var pendingFlightOrderId: String? = null
+    private var pendingCheckoutSession: HostedCheckoutSession? = null
+    private var activeCheckoutIdempotencyKey: Pair<String, String>? = null
+    private var verifyOrderJob: Job? = null
+    private var verifyingOrderId: String? = null
+    private val verifiedTerminalOrders = mutableMapOf<String, com.example.travel.LiveFlightOrder>()
+    private val savedLiveOrderIds = mutableSetOf<String>()
 
     private val _lastFailedPrompt = MutableStateFlow<Pair<String, Bitmap?>?>(null)
 
@@ -1121,6 +1127,16 @@ class NeonViewModel(
             _liveFlightSearchState.value = LiveFlightSearchUiState.Error(FlightBookingClient.NOT_CONFIGURED_MESSAGE)
             return
         }
+        val validationError = com.example.travel.FlightBookingValidator.validateSearchRequest(request)
+        if (validationError != null) {
+            _liveFlightSearchState.value = LiveFlightSearchUiState.Error(validationError)
+            return
+        }
+        verifyOrderJob?.cancel()
+        verifyingOrderId = null
+        pendingFlightOrderId = null
+        pendingCheckoutSession = null
+        activeCheckoutIdempotencyKey = null
         _selectedLiveOffer.value = null
         _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Idle
         _liveFlightSearchState.value = LiveFlightSearchUiState.Searching
@@ -1144,8 +1160,15 @@ class NeonViewModel(
     }
 
     fun selectLiveFlightOffer(offer: LiveFlightOffer?) {
+        val previous = _selectedLiveOffer.value
         _selectedLiveOffer.value = offer
-        if (offer != null && _liveFlightCheckoutState.value !is LiveFlightCheckoutUiState.ReadyToVerify) {
+        if (offer != null && offer.offerId != previous?.offerId) {
+            activeCheckoutIdempotencyKey = null
+        }
+        if (offer != null &&
+            _liveFlightCheckoutState.value !is LiveFlightCheckoutUiState.ReadyToVerify &&
+            _liveFlightCheckoutState.value !is LiveFlightCheckoutUiState.Pending
+        ) {
             _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Idle
         }
     }
@@ -1155,23 +1178,56 @@ class NeonViewModel(
         traveler: TravelerDetails,
         onLaunchCheckoutUrl: (HostedCheckoutSession) -> Unit
     ) {
+        if (_liveFlightCheckoutState.value is LiveFlightCheckoutUiState.CreatingSession) {
+            return
+        }
         if (!offer.checkoutSupported) {
             _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(
                 "This offer does not support hosted in-app checkout. Book directly on the airline site."
             )
             return
         }
+        val travelerError = com.example.travel.FlightBookingValidator.validateTraveler(traveler)
+        if (travelerError != null) {
+            _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(travelerError)
+            return
+        }
+        val attemptFingerprint = "${offer.offerId}|${traveler.email.trim().lowercase(Locale.US)}"
+        val idempotencyKey = activeCheckoutIdempotencyKey
+            ?.takeIf { it.first == attemptFingerprint }
+            ?.second
+            ?: UUID.randomUUID().toString().also { generated ->
+                activeCheckoutIdempotencyKey = attemptFingerprint to generated
+            }
+
         _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.CreatingSession
         viewModelScope.launch {
-            when (val result = flightBookingClient.createCheckoutSession(offer.offerId, traveler)) {
+            when (
+                val result = flightBookingClient.createCheckoutSession(
+                    offerId = offer.offerId,
+                    traveler = traveler,
+                    idempotencyKey = idempotencyKey
+                )
+            ) {
                 is LiveFlightResult.Success -> {
                     val session = result.data
-                    pendingFlightOrderId = session.orderId
+                    val trustedUrl = com.example.travel.FlightBookingValidator.validateTrustedCheckoutUrl(
+                        session.checkoutUrl
+                    )
+                    if (trustedUrl == null) {
+                        _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(
+                            "Blocked untrusted checkout URL. Only verified payment-processor and airline HTTPS domains are allowed."
+                        )
+                        return@launch
+                    }
+                    val safeSession = session.copy(checkoutUrl = trustedUrl)
+                    pendingFlightOrderId = safeSession.orderId
+                    pendingCheckoutSession = safeSession
                     _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.ReadyToVerify(
-                        session = session,
+                        session = safeSession,
                         message = "Complete payment securely in the checkout tab, then return to verify your airline PNR."
                     )
-                    onLaunchCheckoutUrl(session)
+                    onLaunchCheckoutUrl(safeSession)
                 }
                 is LiveFlightResult.NotConfigured -> {
                     _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(result.message)
@@ -1183,75 +1239,165 @@ class NeonViewModel(
         }
     }
 
-    fun verifyPendingFlightOrder(explicitOrderId: String? = null) {
-        val targetOrderId = explicitOrderId ?: pendingFlightOrderId ?: return
+    fun verifyPendingFlightOrder(
+        explicitOrderId: String? = null,
+        forceRefresh: Boolean = false
+    ) {
+        val targetOrderId = (explicitOrderId ?: pendingFlightOrderId)?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return
+
+        // Idempotency guard 1: if this exact order is already being verified, don't fire a duplicate request.
+        if (verifyOrderJob?.isActive == true && verifyingOrderId == targetOrderId) {
+            return
+        }
+
+        // Idempotency guard 2: if this order already reached a terminal state, return cached result.
+        val cachedTerminal = verifiedTerminalOrders[targetOrderId]
+        if (cachedTerminal != null && !forceRefresh) {
+            applyTerminalOrderState(cachedTerminal)
+            return
+        }
+
+        verifyOrderJob?.cancel()
+        verifyingOrderId = targetOrderId
         _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.VerifyingOrder
-        viewModelScope.launch {
-            when (val result = flightBookingClient.getOrderStatus(targetOrderId)) {
-                is LiveFlightResult.Success -> {
-                    val order = result.data
-                    when (order.status) {
-                        LiveFlightOrderStatus.TICKETED -> {
-                            pendingFlightOrderId = null
-                            _selectedLiveOffer.value = null
-                            _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Confirmed(order)
-                            saveVerifiedLiveFlightOrder(order)
-                        }
-                        LiveFlightOrderStatus.PENDING_PAYMENT,
-                        LiveFlightOrderStatus.PAID_ISSUING -> {
-                            pendingFlightOrderId = order.orderId
-                            val currentSession = HostedCheckoutSession(
-                                orderId = order.orderId,
-                                offerId = "",
-                                checkoutUrl = "",
-                                amountCents = order.amountPaidCents,
-                                currency = order.currency,
-                                status = order.status
-                            )
-                            _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.ReadyToVerify(
-                                session = currentSession,
-                                message = order.statusMessage.ifBlank { "${order.status.label}. Check again in a moment." }
-                            )
-                        }
-                        LiveFlightOrderStatus.FAILED,
-                        LiveFlightOrderStatus.EXPIRED,
-                        LiveFlightOrderStatus.CANCELLED -> {
-                            pendingFlightOrderId = null
-                            _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(
-                                order.statusMessage.ifBlank { "Order ${order.orderId}: ${order.status.label}." }
-                            )
+        verifyOrderJob = viewModelScope.launch {
+            try {
+                when (val result = flightBookingClient.getOrderStatus(targetOrderId)) {
+                    is LiveFlightResult.Success -> {
+                        val order = result.data
+                        when (order.status) {
+                            LiveFlightOrderStatus.TICKETED -> {
+                                verifiedTerminalOrders[order.orderId] = order
+                                pendingFlightOrderId = null
+                                pendingCheckoutSession = null
+                                activeCheckoutIdempotencyKey = null
+                                _selectedLiveOffer.value = null
+                                _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Confirmed(order)
+                                saveVerifiedLiveFlightOrder(order)
+                            }
+                            LiveFlightOrderStatus.PENDING_PAYMENT -> {
+                                pendingFlightOrderId = order.orderId
+                                val preservedUrl = pendingCheckoutSession
+                                    ?.takeIf { it.orderId == order.orderId }
+                                    ?.checkoutUrl
+                                    ?.let { com.example.travel.FlightBookingValidator.validateTrustedCheckoutUrl(it) }
+                                    .orEmpty()
+                                _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Pending(
+                                    order = order,
+                                    checkoutUrl = preservedUrl,
+                                    message = order.statusMessage.ifBlank {
+                                        "Payment is still pending. Complete checkout or check status again in a moment."
+                                    }
+                                )
+                            }
+                            LiveFlightOrderStatus.PAID_ISSUING -> {
+                                pendingFlightOrderId = order.orderId
+                                // Never expose Reopen Checkout after payment has been captured.
+                                pendingCheckoutSession = null
+                                _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Pending(
+                                    order = order,
+                                    checkoutUrl = "",
+                                    message = order.statusMessage.ifBlank {
+                                        "Payment received. Waiting for the airline to finish issuing your e-ticket."
+                                    }
+                                )
+                            }
+                            LiveFlightOrderStatus.FAILED,
+                            LiveFlightOrderStatus.EXPIRED,
+                            LiveFlightOrderStatus.CANCELLED -> {
+                                verifiedTerminalOrders[order.orderId] = order
+                                pendingFlightOrderId = null
+                                pendingCheckoutSession = null
+                                activeCheckoutIdempotencyKey = null
+                                _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.PaymentFailed(
+                                    orderId = order.orderId,
+                                    status = order.status,
+                                    message = order.statusMessage.ifBlank {
+                                        "Order ${order.orderId}: ${order.status.label}. You can safely start a new checkout."
+                                    }
+                                )
+                            }
                         }
                     }
+                    is LiveFlightResult.NotConfigured -> {
+                        _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(
+                            message = result.message,
+                            canRetryVerification = false
+                        )
+                    }
+                    is LiveFlightResult.Failure -> {
+                        // Preserve pendingFlightOrderId so the user can idempotently retry verification.
+                        _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(
+                            message = result.message,
+                            canRetryVerification = pendingFlightOrderId != null
+                        )
+                    }
                 }
-                is LiveFlightResult.NotConfigured -> {
-                    _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(result.message)
-                }
-                is LiveFlightResult.Failure -> {
-                    _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(result.message)
+            } finally {
+                if (verifyingOrderId == targetOrderId) {
+                    verifyingOrderId = null
                 }
             }
+        }
+    }
+
+    private fun applyTerminalOrderState(order: com.example.travel.LiveFlightOrder) {
+        when (order.status) {
+            LiveFlightOrderStatus.TICKETED -> {
+                _selectedLiveOffer.value = null
+                _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Confirmed(order)
+                saveVerifiedLiveFlightOrder(order)
+            }
+            LiveFlightOrderStatus.FAILED,
+            LiveFlightOrderStatus.EXPIRED,
+            LiveFlightOrderStatus.CANCELLED -> {
+                _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.PaymentFailed(
+                    orderId = order.orderId,
+                    status = order.status,
+                    message = order.statusMessage.ifBlank {
+                        "Order ${order.orderId}: ${order.status.label}."
+                    }
+                )
+            }
+            else -> Unit
         }
     }
 
     fun refreshPendingFlightOrderIfNeeded() {
         val orderId = pendingFlightOrderId ?: return
         val current = _liveFlightCheckoutState.value
-        if (current is LiveFlightCheckoutUiState.ReadyToVerify) {
+        if (current is LiveFlightCheckoutUiState.ReadyToVerify ||
+            current is LiveFlightCheckoutUiState.Pending
+        ) {
             verifyPendingFlightOrder(orderId)
         }
     }
 
     fun dismissLiveFlightCheckoutState() {
-        if (_liveFlightCheckoutState.value !is LiveFlightCheckoutUiState.VerifyingOrder &&
-            _liveFlightCheckoutState.value !is LiveFlightCheckoutUiState.CreatingSession
+        val current = _liveFlightCheckoutState.value
+        if (current !is LiveFlightCheckoutUiState.VerifyingOrder &&
+            current !is LiveFlightCheckoutUiState.CreatingSession
         ) {
+            if (current is LiveFlightCheckoutUiState.PaymentFailed ||
+                current is LiveFlightCheckoutUiState.Confirmed
+            ) {
+                pendingFlightOrderId = null
+                pendingCheckoutSession = null
+                activeCheckoutIdempotencyKey = null
+            }
             _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Idle
         }
     }
 
     private fun saveVerifiedLiveFlightOrder(order: com.example.travel.LiveFlightOrder) {
         val receiptId = "LIVE-${order.pnrCode.ifBlank { order.orderId }}"
+        if (!savedLiveOrderIds.add(order.orderId) && _orderReceipts.value.any { it.orderId == receiptId }) {
+            return
+        }
         if (_orderReceipts.value.any { it.orderId == receiptId }) return
+        savedLiveOrderIds.add(order.orderId)
         val carrier = AirlineDirectory.findByCode(order.carrierCode)
         val ticket = DemoFlightTicket(
             ticketNumber = order.eTicketNumber.ifBlank { "${order.carrierCode}-ORD-${order.orderId}" },

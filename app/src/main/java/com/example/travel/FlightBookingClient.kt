@@ -97,6 +97,35 @@ object FlightBookingValidator {
     private val EMAIL_REGEX = Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$")
     private val PHONE_REGEX = Regex("^\\+?[0-9()\\-\\s]{7,20}$")
     private val ORDER_ID_REGEX = Regex("^[A-Za-z0-9_\\-]{3,80}$")
+    private val ASCII_HOST_REGEX = Regex("^[a-z0-9.-]+$")
+    private const val MAX_ADVANCE_BOOKING_DAYS = 365
+    private const val MAX_TRAVELER_AGE_YEARS = 120
+    private const val MS_PER_DAY = 86_400_000L
+
+    /**
+     * Explicit allowlist of trusted payment-processor and official airline HTTPS domains
+     * permitted for opening hosted flight checkout sessions.
+     */
+    val TRUSTED_CHECKOUT_DOMAINS: Set<String> = setOf(
+        // PCI-compliant hosted payment processors
+        "checkout.stripe.com",
+        "pay.stripe.com",
+        "billing.stripe.com",
+        "invoice.stripe.com",
+        "pay.duffel.com",
+        "links.duffel.com",
+        "checkout.adyen.com",
+        "paypal.com",
+        // Official airline booking/checkout domains
+        "united.com",
+        "delta.com",
+        "aa.com",
+        "ana.co.jp",
+        "britishairways.com",
+        "lufthansa.com",
+        "airfrance.us",
+        "emirates.com"
+    )
 
     /**
      * Ensures a URL uses `https://`, has no embedded credentials, and does not target
@@ -105,6 +134,7 @@ object FlightBookingValidator {
     fun validatePublicHttpsUrl(rawUrl: String): String? {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty() || trimmed.length > 2048) return null
+        if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return null
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
         if (!uri.scheme.equals("https", ignoreCase = true)) return null
         if (uri.userInfo != null) return null
@@ -114,6 +144,26 @@ object FlightBookingValidator {
         return trimmed
     }
 
+    /**
+     * Strictly verifies that a checkout URL uses `https://` on default port 443 with no
+     * credentials and belongs to an exact or subdomain match in [allowedDomains].
+     */
+    fun validateTrustedCheckoutUrl(
+        rawUrl: String,
+        allowedDomains: Set<String> = TRUSTED_CHECKOUT_DOMAINS
+    ): String? {
+        val validHttps = validatePublicHttpsUrl(rawUrl) ?: return null
+        val uri = runCatching { URI(validHttps) }.getOrNull() ?: return null
+        if (uri.port != -1 && uri.port != 443) return null
+        val host = uri.host?.trim()?.lowercase(Locale.US)?.trimEnd('.') ?: return null
+        if (!ASCII_HOST_REGEX.matches(host)) return null
+        val isAllowed = allowedDomains.any { rawDomain ->
+            val domain = rawDomain.trim().lowercase(Locale.US).trimEnd('.')
+            domain.isNotEmpty() && (host == domain || host.endsWith(".$domain"))
+        }
+        return if (isAllowed) validHttps else null
+    }
+
     fun normalizeBaseUrl(rawBaseUrl: String): String? {
         val valid = validatePublicHttpsUrl(rawBaseUrl) ?: return null
         return valid.trimEnd('/')
@@ -121,7 +171,14 @@ object FlightBookingValidator {
 
     private fun isDisallowedHost(host: String): Boolean {
         if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true
-        if (host == "::1" || host == "0:0:0:0:0:0:0:1" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
+        if (
+            host == "::1" ||
+            host == "0:0:0:0:0:0:0:1" ||
+            host.startsWith("::ffff:") ||
+            host.startsWith("fe80:") ||
+            host.startsWith("fc") ||
+            host.startsWith("fd")
+        ) {
             return true
         }
         val ipv4Parts = host.split(".")
@@ -136,7 +193,92 @@ object FlightBookingValidator {
         return false
     }
 
-    fun validateSearchRequest(request: FlightSearchRequest): String? {
+    fun todayIsoDate(): String {
+        val cal = java.util.Calendar.getInstance()
+        return String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            cal.get(java.util.Calendar.YEAR),
+            cal.get(java.util.Calendar.MONTH) + 1,
+            cal.get(java.util.Calendar.DAY_OF_MONTH)
+        )
+    }
+
+    fun defaultDepartureDate(daysAhead: Int = 7, baseIso: String = todayIsoDate()): String {
+        val baseMillis = parseIsoDateToUtcMillis(baseIso) ?: parseIsoDateToUtcMillis(todayIsoDate()) ?: return todayIsoDate()
+        return formatUtcMillisToIsoDate(baseMillis + (daysAhead.coerceAtLeast(0) * MS_PER_DAY))
+    }
+
+    fun parseIsoDateToUtcMillis(raw: String): Long? {
+        val trimmed = raw.trim()
+        if (!isValidIsoDate(trimmed)) return null
+        val year = trimmed.substring(0, 4).toIntOrNull() ?: return null
+        val month = trimmed.substring(5, 7).toIntOrNull() ?: return null
+        val day = trimmed.substring(8, 10).toIntOrNull() ?: return null
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+            isLenient = false
+            clear()
+            set(year, month - 1, day, 0, 0, 0)
+        }
+        return runCatching { cal.timeInMillis }.getOrNull()
+    }
+
+    fun formatUtcMillisToIsoDate(utcMillis: Long): String {
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+            timeInMillis = utcMillis
+        }
+        return String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            cal.get(java.util.Calendar.YEAR),
+            cal.get(java.util.Calendar.MONTH) + 1,
+            cal.get(java.util.Calendar.DAY_OF_MONTH)
+        )
+    }
+
+    fun validateDepartureDate(raw: String, todayIso: String = todayIsoDate()): String? {
+        val trimmed = raw.trim()
+        if (!isValidIsoDate(trimmed)) {
+            return "Select a valid departure date in YYYY-MM-DD format."
+        }
+        val selectedMillis = parseIsoDateToUtcMillis(trimmed)
+            ?: return "Select a valid departure date."
+        val todayMillis = parseIsoDateToUtcMillis(todayIso)
+            ?: return "Unable to verify today's date."
+        if (selectedMillis < todayMillis) {
+            return "Departure date cannot be in the past. Choose $todayIso or later."
+        }
+        val maxMillis = todayMillis + (MAX_ADVANCE_BOOKING_DAYS * MS_PER_DAY)
+        if (selectedMillis > maxMillis) {
+            val maxIso = formatUtcMillisToIsoDate(maxMillis)
+            return "Departure date must be within the next $MAX_ADVANCE_BOOKING_DAYS days (on or before $maxIso)."
+        }
+        return null
+    }
+
+    fun validateDateOfBirth(raw: String, todayIso: String = todayIsoDate()): String? {
+        val trimmed = raw.trim()
+        if (!isValidIsoDate(trimmed)) {
+            return "Select a valid date of birth in YYYY-MM-DD format."
+        }
+        val dobMillis = parseIsoDateToUtcMillis(trimmed)
+            ?: return "Select a valid date of birth."
+        val todayMillis = parseIsoDateToUtcMillis(todayIso)
+            ?: return "Unable to verify today's date."
+        if (dobMillis > todayMillis) {
+            return "Date of birth cannot be in the future."
+        }
+        val minMillis = todayMillis - (MAX_TRAVELER_AGE_YEARS * 366L * MS_PER_DAY)
+        if (dobMillis < minMillis) {
+            return "Enter a realistic date of birth."
+        }
+        return null
+    }
+
+    fun validateSearchRequest(
+        request: FlightSearchRequest,
+        todayIso: String = todayIsoDate()
+    ): String? {
         val origin = request.originCode.trim().uppercase(Locale.US)
         val dest = request.destCode.trim().uppercase(Locale.US)
         if (!IATA_REGEX.matches(origin) || !IATA_REGEX.matches(dest)) {
@@ -145,16 +287,17 @@ object FlightBookingValidator {
         if (origin == dest) {
             return "Origin and destination airports must be different."
         }
-        if (!isValidIsoDate(request.departureDate.trim())) {
-            return "Enter a valid departure date in YYYY-MM-DD format."
-        }
+        validateDepartureDate(request.departureDate, todayIso)?.let { return it }
         if (request.adults !in 1..6) {
             return "Passengers must be between 1 and 6."
         }
         return null
     }
 
-    fun validateTraveler(traveler: TravelerDetails): String? {
+    fun validateTraveler(
+        traveler: TravelerDetails,
+        todayIso: String = todayIsoDate()
+    ): String? {
         val first = traveler.firstName.trim()
         val last = traveler.lastName.trim()
         if (first.length < 2 || !first.any { it.isLetter() }) {
@@ -163,9 +306,7 @@ object FlightBookingValidator {
         if (last.length < 2 || !last.any { it.isLetter() }) {
             return "Enter the traveler's legal last name."
         }
-        if (!isValidIsoDate(traveler.dateOfBirth.trim())) {
-            return "Enter date of birth in YYYY-MM-DD format."
-        }
+        validateDateOfBirth(traveler.dateOfBirth, todayIso)?.let { return it }
         if (!EMAIL_REGEX.matches(traveler.email.trim())) {
             return "Enter a valid email address for the airline e-ticket."
         }
@@ -301,7 +442,7 @@ class FlightBookingClient(
                 }
                 val session = parseCheckoutSession(response.body)
                     ?: return@withContext LiveFlightResult.Failure(
-                        "Server returned an invalid or non-HTTPS checkout link."
+                        "Blocked untrusted checkout URL. Only verified payment-processor and airline HTTPS domains are allowed."
                     )
                 LiveFlightResult.Success(session)
             }.getOrElse { ex ->
@@ -379,7 +520,7 @@ class FlightBookingClient(
         val obj = JSONObject(rawJson)
         val orderId = obj.optString("orderId").trim()
         val offerId = obj.optString("offerId").trim()
-        val safeCheckoutUrl = FlightBookingValidator.validatePublicHttpsUrl(obj.optString("checkoutUrl"))
+        val safeCheckoutUrl = FlightBookingValidator.validateTrustedCheckoutUrl(obj.optString("checkoutUrl"))
             ?: return null
         val amount = obj.optInt("amountCents", -1)
         if (!FlightBookingValidator.isValidOrderId(orderId) || offerId.isEmpty() || amount <= 0) {

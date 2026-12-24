@@ -55,41 +55,85 @@ class FlightBookingClientTest {
     }
 
     @Test
+    fun `trusted checkout url validator allows verified payment and airline domains and blocks lookalikes`() {
+        assertEquals(
+            "https://checkout.stripe.com/c/pay/cs_live_123",
+            FlightBookingValidator.validateTrustedCheckoutUrl("https://checkout.stripe.com/c/pay/cs_live_123")
+        )
+        assertEquals(
+            "https://www.united.com/en/us/book-flight",
+            FlightBookingValidator.validateTrustedCheckoutUrl("https://www.united.com/en/us/book-flight")
+        )
+        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://evil-stripe.com/pay"))
+        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://checkout.stripe.com.evil.com/pay"))
+        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://checkout.stripe.com:8443/pay"))
+        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://[::ffff:127.0.0.1]/pay"))
+        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("http://checkout.stripe.com/pay"))
+        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://user:pass@checkout.stripe.com/pay"))
+    }
+
+    @Test
     fun `search and traveler validators enforce route date and contact rules`() {
+        val fixedToday = "2026-12-23"
         assertNull(
             FlightBookingValidator.validateSearchRequest(
-                FlightSearchRequest("sfo", "hnd", "2026-12-24", "Economy", 1)
+                FlightSearchRequest("sfo", "hnd", "2026-12-24", "Economy", 1),
+                todayIso = fixedToday
             )
         )
         assertNotNull(
             FlightBookingValidator.validateSearchRequest(
-                FlightSearchRequest("SFO", "SFO", "2026-12-24", "Economy", 1)
+                FlightSearchRequest("SFO", "HND", "2026-12-22", "Economy", 1),
+                todayIso = fixedToday
             )
         )
         assertNotNull(
             FlightBookingValidator.validateSearchRequest(
-                FlightSearchRequest("SF", "HND", "2026-12-24", "Economy", 1)
+                FlightSearchRequest("SFO", "HND", "2028-02-01", "Economy", 1),
+                todayIso = fixedToday
             )
         )
         assertNotNull(
             FlightBookingValidator.validateSearchRequest(
-                FlightSearchRequest("SFO", "HND", "2026-02-30", "Economy", 1)
+                FlightSearchRequest("SFO", "SFO", "2026-12-24", "Economy", 1),
+                todayIso = fixedToday
+            )
+        )
+        assertNotNull(
+            FlightBookingValidator.validateSearchRequest(
+                FlightSearchRequest("SF", "HND", "2026-12-24", "Economy", 1),
+                todayIso = fixedToday
+            )
+        )
+        assertNotNull(
+            FlightBookingValidator.validateSearchRequest(
+                FlightSearchRequest("SFO", "HND", "2026-02-30", "Economy", 1),
+                todayIso = fixedToday
             )
         )
 
         assertNull(
             FlightBookingValidator.validateTraveler(
-                TravelerDetails("Nova", "Sterling", "1994-05-12", "nova@example.com", "+1 415 555 0199")
+                TravelerDetails("Nova", "Sterling", "1994-05-12", "nova@example.com", "+1 415 555 0199"),
+                todayIso = fixedToday
             )
         )
         assertNotNull(
             FlightBookingValidator.validateTraveler(
-                TravelerDetails("N", "Sterling", "1994-05-12", "nova@example.com", "+1 415 555 0199")
+                TravelerDetails("Nova", "Sterling", "2026-12-25", "nova@example.com", "+1 415 555 0199"),
+                todayIso = fixedToday
             )
         )
         assertNotNull(
             FlightBookingValidator.validateTraveler(
-                TravelerDetails("Nova", "Sterling", "1994-05-12", "not-an-email", "+1 415 555 0199")
+                TravelerDetails("N", "Sterling", "1994-05-12", "nova@example.com", "+1 415 555 0199"),
+                todayIso = fixedToday
+            )
+        )
+        assertNotNull(
+            FlightBookingValidator.validateTraveler(
+                TravelerDetails("Nova", "Sterling", "1994-05-12", "not-an-email", "+1 415 555 0199"),
+                todayIso = fixedToday
             )
         )
     }
@@ -256,5 +300,110 @@ class FlightBookingClientTest {
         val result = client.getOrderStatus("../admin")
         assertTrue(result is LiveFlightResult.Failure)
         assertFalse(called)
+    }
+
+    @Test
+    fun `createCheckoutSession rejects untrusted https checkout domain`() = runTest {
+        val client = FlightBookingClient(
+            rawBaseUrl = "https://flights.neonexample.com",
+            transport = { _, _, _, _ ->
+                FlightHttpResponse(
+                    200,
+                    """{"orderId":"ord_evil","offerId":"off_1","checkoutUrl":"https://phishing-checkout.example/pay","amountCents":50000,"currency":"USD","status":"PENDING_PAYMENT"}"""
+                )
+            }
+        )
+        val result = client.createCheckoutSession(
+            offerId = "off_1",
+            traveler = TravelerDetails("Nova", "Sterling", "1994-05-12", "nova@example.com", "+14155550199")
+        )
+        assertTrue(result is LiveFlightResult.Failure)
+    }
+
+    @Test
+    fun `verifyPendingFlightOrder is idempotent and handles pending paid_issuing retryable error and failure`() = runTest {
+        var orderResponseIndex = 0
+        var getOrderCalls = 0
+        val responses = listOf(
+            // 1) Transient network failure keeps order retryable
+            FlightHttpResponse(503, """{"error":"Temporary server outage"}"""),
+            // 2) Pending payment keeps trusted checkoutUrl available
+            FlightHttpResponse(200, """{"orderId":"ord_flow_1","status":"PENDING_PAYMENT","amountPaidCents":0,"currency":"USD","statusMessage":"Complete payment"}"""),
+            // 3) Payment received, issuing ticket hides checkoutUrl so user cannot pay twice
+            FlightHttpResponse(200, """{"orderId":"ord_flow_1","status":"PAID_ISSUING","amountPaidCents":64000,"currency":"USD","statusMessage":"Issuing ticket"}"""),
+            // 4) Terminal confirmed ticket
+            FlightHttpResponse(200, """{"orderId":"ord_flow_1","status":"TICKETED","pnrCode":"IDM99Z","eTicketNumber":"016-1122334455","carrierCode":"UA","carrierName":"United Airlines","flightNumber":"UA 837","originCode":"SFO","destCode":"HND","departureDate":"2026-12-30","departureTime":"10:00","arrivalTime":"14:15+1","cabinClass":"Economy","passengerName":"Nova Sterling","amountPaidCents":64000,"currency":"USD","paymentMethodSummary":"Visa 4242"}""")
+        )
+        val client = FlightBookingClient(
+            rawBaseUrl = "https://flights.neonexample.com",
+            ioDispatcher = testDispatcher,
+            transport = { method, url, _, _ ->
+                when {
+                    method == "POST" && url.endsWith("/v1/flights/checkout") -> FlightHttpResponse(
+                        200,
+                        """{"orderId":"ord_flow_1","offerId":"off_ua_1","checkoutUrl":"https://checkout.stripe.com/c/pay/cs_idemp","amountCents":64000,"currency":"USD","status":"PENDING_PAYMENT"}"""
+                    )
+                    method == "GET" && url.endsWith("/v1/flights/orders/ord_flow_1") -> {
+                        getOrderCalls++
+                        responses[orderResponseIndex++.coerceAtMost(responses.lastIndex)]
+                    }
+                    else -> FlightHttpResponse(404, """{"error":"unexpected"}""")
+                }
+            }
+        )
+        val vm = NeonViewModel(
+            engine = NeonAiEngine(logWarn = { _, _ -> }),
+            flightBookingClient = client
+        )
+        val offer = LiveFlightOffer(
+            offerId = "off_ua_1",
+            carrierCode = "UA",
+            carrierName = "United Airlines",
+            flightNumber = "UA 837",
+            originCode = "SFO",
+            destCode = "HND",
+            departureDate = FlightBookingValidator.defaultDepartureDate(7),
+            departureTime = "10:00",
+            arrivalTime = "14:15+1",
+            durationLabel = "11h 15m",
+            stops = 0,
+            cabinClass = "Economy",
+            totalAmountCents = 64000,
+            currency = "USD"
+        )
+        val traveler = TravelerDetails("Nova", "Sterling", "1994-05-12", "nova@example.com", "+14155550199")
+        vm.startLiveFlightCheckout(offer, traveler) {}
+        advanceUntilIdle()
+
+        // 1) Transient 503 preserves pending order for retry
+        vm.verifyPendingFlightOrder()
+        advanceUntilIdle()
+        val errState = vm.liveFlightCheckoutState.value as LiveFlightCheckoutUiState.Error
+        assertTrue(errState.canRetryVerification)
+
+        // 2) Pending payment preserves trusted checkout URL
+        vm.verifyPendingFlightOrder()
+        advanceUntilIdle()
+        val pendingPayState = vm.liveFlightCheckoutState.value as LiveFlightCheckoutUiState.Pending
+        assertEquals("https://checkout.stripe.com/c/pay/cs_idemp", pendingPayState.checkoutUrl)
+
+        // 3) Paid issuing clears checkout URL to prevent double payment
+        vm.verifyPendingFlightOrder()
+        advanceUntilIdle()
+        val issuingState = vm.liveFlightCheckoutState.value as LiveFlightCheckoutUiState.Pending
+        assertEquals("", issuingState.checkoutUrl)
+
+        // 4) Ticketed confirms and saves one receipt
+        vm.verifyPendingFlightOrder()
+        advanceUntilIdle()
+        assertTrue(vm.liveFlightCheckoutState.value is LiveFlightCheckoutUiState.Confirmed)
+        assertEquals(4, getOrderCalls)
+        assertEquals(1, vm.orderReceipts.value.count { it.orderId == "LIVE-IDM99Z" })
+
+        // 5) Re-verifying the same terminal order uses cached state without duplicate network call or receipt
+        vm.verifyPendingFlightOrder("ord_flow_1")
+        advanceUntilIdle()
+        assertEquals(4, getOrderCalls)
+        assertEquals(1, vm.orderReceipts.value.count { it.orderId == "LIVE-IDM99Z" })
     }
 }

@@ -95,7 +95,9 @@ object AirlineDirectory {
     ): String {
         val origin = originCode.filter { it.isLetter() }.uppercase().take(3).ifEmpty { "SFO" }
         val dest = destCode.filter { it.isLetter() }.uppercase().take(3).ifEmpty { "HND" }
-        val date = departureDate.filter { it.isDigit() || it == '-' }.take(10).ifEmpty { "2026-12-24" }
+        val date = departureDate.filter { it.isDigit() || it == '-' }.take(10)
+            .takeIf { FlightBookingValidator.validateDepartureDate(it) == null }
+            ?: FlightBookingValidator.defaultDepartureDate(7)
         val carrierSuffix = carrierCode?.takeIf { it.isNotBlank() }?.let { " on ${findByCode(it).name}" }.orEmpty()
         val rawQuery = "Flights from $origin to $dest on $date $cabinClass$carrierSuffix"
         return "https://www.google.com/travel/flights?q=${percentEncode(rawQuery)}"

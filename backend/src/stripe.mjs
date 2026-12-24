@@ -1,4 +1,4 @@
-import { validatePublicHttpsUrl } from './validation.mjs';
+import { validatePublicHttpsUrl, validateTrustedCheckoutUrl } from './validation.mjs';
 
 export function createStripeClient({ config, fetchImpl = globalThis.fetch, timeoutMs = 15_000 }) {
   const isConfigured = Boolean(config.secretKey);
@@ -107,9 +107,9 @@ export function createStripeClient({ config, fetchImpl = globalThis.fetch, timeo
       idempotencyKey || `checkout_${orderId}`
     );
 
-    const safeCheckoutUrl = validatePublicHttpsUrl(session?.url);
+    const safeCheckoutUrl = validateTrustedCheckoutUrl(session?.url);
     if (!safeCheckoutUrl) {
-      const err = new Error('Stripe returned an invalid or non-HTTPS checkout URL.');
+      const err = new Error('Stripe returned an untrusted or non-HTTPS checkout URL.');
       err.statusCode = 502;
       throw err;
     }

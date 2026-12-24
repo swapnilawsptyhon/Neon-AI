@@ -8,7 +8,12 @@ import { loadConfig } from '../src/config.mjs';
 import { createSecretStore } from '../src/secretStore.mjs';
 import { createApp } from '../src/server.mjs';
 import { createOrderStore } from '../src/store.mjs';
-import { validatePublicHttpsUrl } from '../src/validation.mjs';
+import {
+  validateCheckoutRequest,
+  validatePublicHttpsUrl,
+  validateSearchRequest,
+  validateTrustedCheckoutUrl,
+} from '../src/validation.mjs';
 
 const TEST_NOW_MS = Date.parse('2026-12-23T20:00:00.000Z');
 const STRIPE_WEBHOOK_SECRET = 'whsec_test_local_signing_secret_123456';
@@ -686,4 +691,46 @@ test('ADMIN_API_TOKEN env var disables first-run claim and /setup emits fresh CS
   } finally {
     fs.rmSync(tmpVaultDir, { recursive: true, force: true });
   }
+});
+
+test('trusted checkout URL allowlist and past/future date validation block unsafe inputs', () => {
+  assert.equal(
+    validateTrustedCheckoutUrl('https://checkout.stripe.com/c/pay/cs_test_123'),
+    'https://checkout.stripe.com/c/pay/cs_test_123'
+  );
+  assert.equal(
+    validateTrustedCheckoutUrl('https://www.united.com/en/us/book-flight'),
+    'https://www.united.com/en/us/book-flight'
+  );
+  assert.equal(validateTrustedCheckoutUrl('https://evil-stripe.com/pay'), null);
+  assert.equal(validateTrustedCheckoutUrl('https://checkout.stripe.com.evil.com/pay'), null);
+  assert.equal(validateTrustedCheckoutUrl('https://checkout.stripe.com:8443/pay'), null);
+  assert.equal(validateTrustedCheckoutUrl('http://checkout.stripe.com/pay'), null);
+
+  const pastSearch = validateSearchRequest(
+    { originCode: 'SFO', destCode: 'HND', departureDate: '2026-12-22', cabinClass: 'Economy', adults: 1 },
+    { todayIso: '2026-12-23' }
+  );
+  assert.ok(pastSearch.error);
+  const farFutureSearch = validateSearchRequest(
+    { originCode: 'SFO', destCode: 'HND', departureDate: '2028-02-01', cabinClass: 'Economy', adults: 1 },
+    { todayIso: '2026-12-23' }
+  );
+  assert.ok(farFutureSearch.error);
+
+  const futureDob = validateCheckoutRequest(
+    {
+      offerId: 'off_valid_1',
+      traveler: {
+        firstName: 'Nova',
+        lastName: 'Sterling',
+        dateOfBirth: '2026-12-25',
+        email: 'nova@example.com',
+        phone: '+14155550199',
+      },
+    },
+    '',
+    { todayIso: '2026-12-23' }
+  );
+  assert.ok(futureDob.error);
 });
