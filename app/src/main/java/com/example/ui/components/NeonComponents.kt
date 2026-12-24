@@ -42,14 +42,18 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
@@ -91,10 +95,10 @@ fun NeonAuroraBackground(
 ) {
     val transition = rememberInfiniteTransition(label = "aurora")
     val pulse by transition.animateFloat(
-        initialValue = 0.7f,
+        initialValue = 0.72f,
         targetValue = 1.0f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4800, easing = LinearEasing),
+            animation = tween(durationMillis = 5200, easing = LinearEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "aurora_pulse"
@@ -104,72 +108,37 @@ fun NeonAuroraBackground(
         modifier = modifier
             .fillMaxSize()
             .background(ObsidianVoid)
-            .drawBehind {
-                // Top-left electric cyan aura
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            NeonCyan.copy(alpha = 0.14f * pulse),
-                            Color.Transparent
-                        ),
-                        center = Offset(size.width * 0.15f, size.height * 0.08f),
-                        radius = size.maxDimension * 0.55f
-                    ),
-                    center = Offset(size.width * 0.15f, size.height * 0.08f),
-                    radius = size.maxDimension * 0.55f
-                )
-                // Right-center ultraviolet aura
-                drawCircle(
-                    brush = Brush.radialGradient(
+    ) {
+        // Serene Meta AI-inspired ambient halo (no grid lines or heavy neon tint)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = pulse }
+                .drawWithCache {
+                    val topCenter = Offset(size.width * 0.5f, size.height * 0.04f)
+                    val topRadius = size.maxDimension * 0.58f
+                    val topBrush = Brush.radialGradient(
                         colors = listOf(
                             Ultraviolet.copy(alpha = 0.14f),
+                            NeonCyan.copy(alpha = 0.08f),
                             Color.Transparent
                         ),
-                        center = Offset(size.width * 0.9f, size.height * 0.42f),
-                        radius = size.maxDimension * 0.5f
-                    ),
-                    center = Offset(size.width * 0.9f, size.height * 0.42f),
-                    radius = size.maxDimension * 0.5f
-                )
-                // Bottom-left neon magenta aura
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            NeonMagenta.copy(alpha = 0.11f * pulse),
-                            Color.Transparent
-                        ),
-                        center = Offset(size.width * 0.15f, size.height * 0.88f),
-                        radius = size.maxDimension * 0.45f
-                    ),
-                    center = Offset(size.width * 0.15f, size.height * 0.88f),
-                    radius = size.maxDimension * 0.45f
-                )
-
-                // Subtle cyber grid lines
-                val step = 48.dp.toPx()
-                val gridColor = NeonCyan.copy(alpha = 0.035f)
-                var x = 0f
-                while (x < size.width) {
-                    drawLine(
-                        color = gridColor,
-                        start = Offset(x, 0f),
-                        end = Offset(x, size.height),
-                        strokeWidth = 1f
+                        center = topCenter,
+                        radius = topRadius
                     )
-                    x += step
-                }
-                var y = 0f
-                while (y < size.height) {
-                    drawLine(
-                        color = gridColor,
-                        start = Offset(0f, y),
-                        end = Offset(size.width, y),
-                        strokeWidth = 1f
+                    val sideCenter = Offset(size.width * 0.85f, size.height * 0.82f)
+                    val sideRadius = size.maxDimension * 0.42f
+                    val sideBrush = Brush.radialGradient(
+                        colors = listOf(NeonMagenta.copy(alpha = 0.06f), Color.Transparent),
+                        center = sideCenter,
+                        radius = sideRadius
                     )
-                    y += step
+                    onDrawBehind {
+                        drawCircle(brush = topBrush, center = topCenter, radius = topRadius)
+                        drawCircle(brush = sideBrush, center = sideCenter, radius = sideRadius)
+                    }
                 }
-            }
-    ) {
+        )
         content()
     }
 }
@@ -197,118 +166,91 @@ fun NeonTopHeader(
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = CyberSurface.copy(alpha = 0.86f),
-        border = BorderStroke(
-            width = 1.dp,
-            brush = Brush.horizontalGradient(
-                listOf(
-                    NeonCyan.copy(alpha = 0.35f),
-                    Ultraviolet.copy(alpha = 0.25f),
-                    NeonMagenta.copy(alpha = 0.3f)
-                )
-            )
-        )
+        color = ObsidianVoid.copy(alpha = 0.86f)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
+        Column {
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(42.dp)
-                        .clip(CircleShape)
-                        .border(
-                            width = 1.5.dp,
-                            brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
-                            shape = CircleShape
-                        )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_neon_avatar_1797298814382),
-                        contentDescription = stringResource(R.string.cd_neon_avatar),
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(12.dp))
-
-                Column {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.brand_title),
-                            style = MaterialTheme.typography.titleLarge,
-                            color = StarlightWhite
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = NeonCyan.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.5f)),
-                            modifier = Modifier
-                                .clickable(onClick = onOpenEngine)
-                                .testTag("header_engine_pill")
-                        ) {
-                            Text(
-                                text = if (routingMode == RoutingMode.AUTO_FAILOVER) {
-                                    "3-STAGE • G4"
-                                } else {
-                                    "3-STAGE • G4H"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = NeonCyan,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = tierColor.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, tierColor.copy(alpha = 0.55f)),
-                            modifier = Modifier
-                                .clickable(onClick = onOpenMembership)
-                                .testTag("header_membership_pill")
-                        ) {
-                            Text(
-                                text = tierPillText,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = tierColor,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
-                    }
+                    MetaAiOrb(size = 30.dp, showGlow = false)
                     Text(
-                        text = stringResource(R.string.brand_subtitle),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MistSlate,
+                        text = stringResource(R.string.brand_title),
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                        color = StarlightWhite,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = CyberSurfaceElevated,
+                        border = BorderStroke(1.dp, SubtleOutline),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable(onClick = onOpenEngine)
+                            .testTag("header_engine_pill")
+                    ) {
+                        Text(
+                            text = if (routingMode == RoutingMode.AUTO_FAILOVER) "G4" else "G4H",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NeonCyan,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
                 }
-            }
 
-            if (showNewChatAction) {
-                IconButton(
-                    onClick = onNewChat,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("new_chat_button")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AddComment,
-                        contentDescription = stringResource(R.string.new_session),
-                        tint = NeonCyan
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = tierColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, tierColor.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable(onClick = onOpenMembership)
+                            .testTag("header_membership_pill")
+                    ) {
+                        Text(
+                            text = tierPillText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tierColor,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+
+                    if (showNewChatAction) {
+                        IconButton(
+                            onClick = onNewChat,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("new_chat_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AddComment,
+                                contentDescription = stringResource(R.string.new_session),
+                                tint = StarlightWhite,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
                 }
             }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(SubtleOutline.copy(alpha = 0.7f))
+            )
         }
     }
 }
@@ -467,17 +409,12 @@ fun NeonMessageBubble(
             horizontalArrangement = Arrangement.End
         ) {
             Surface(
-                modifier = Modifier.widthIn(max = 320.dp),
-                shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
-                color = Ultraviolet.copy(alpha = 0.22f),
-                border = BorderStroke(
-                    width = 1.dp,
-                    brush = Brush.linearGradient(
-                        listOf(Ultraviolet.copy(alpha = 0.7f), NeonMagenta.copy(alpha = 0.7f))
-                    )
-                )
+                modifier = Modifier.widthIn(max = 310.dp),
+                shape = RoundedCornerShape(22.dp, 22.dp, 6.dp, 22.dp),
+                color = NeonCyan.copy(alpha = 0.22f),
+                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.35f))
             ) {
-                Column(modifier = Modifier.padding(14.dp)) {
+                Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 12.dp)) {
                     if (message.imageBitmap != null) {
                         Image(
                             bitmap = message.imageBitmap.asImageBitmap(),
@@ -486,7 +423,7 @@ fun NeonMessageBubble(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(160.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(14.dp))
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                     } else if (message.imageUri != null) {
@@ -497,7 +434,7 @@ fun NeonMessageBubble(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(160.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(14.dp))
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                     }
@@ -510,68 +447,73 @@ fun NeonMessageBubble(
             }
         }
     } else {
-        Row(
-            modifier = modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.Start
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    MetaAiOrb(size = 22.dp, animate = false, showGlow = false)
+                    if (message.engineUsed != null) {
+                        NeonEngineBadge(
+                            engineUsed = message.engineUsed,
+                            fallbackTriggered = message.fallbackTriggered,
+                            latencyMs = message.latencyMs,
+                            fallbackReason = message.fallbackReason,
+                            pipelineTrace = message.pipelineTrace
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.brand_title),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = StarlightWhite
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = {
+                        clipboardManager.setText(AnnotatedString(message.text))
+                        onCopied()
+                    },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("copy_response_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.ContentCopy,
+                        contentDescription = stringResource(R.string.copy_response),
+                        tint = MistSlate,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp, 20.dp, 20.dp, 6.dp),
-                color = CyberSurfaceElevated.copy(alpha = 0.92f),
-                border = BorderStroke(
-                    width = 1.dp,
-                    brush = Brush.linearGradient(
-                        listOf(
-                            NeonCyan.copy(alpha = 0.45f),
-                            SubtleOutline
-                        )
-                    )
-                )
+                shape = RoundedCornerShape(20.dp),
+                color = CyberSurfaceElevated.copy(alpha = 0.72f),
+                border = BorderStroke(0.75.dp, SubtleOutline.copy(alpha = 0.7f))
             ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        if (message.engineUsed != null) {
-                            NeonEngineBadge(
-                                engineUsed = message.engineUsed,
-                                fallbackTriggered = message.fallbackTriggered,
-                                latencyMs = message.latencyMs,
-                                fallbackReason = message.fallbackReason,
-                                pipelineTrace = message.pipelineTrace,
-                                modifier = Modifier.weight(1f)
-                            )
-                        } else {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-
-                        IconButton(
-                            onClick = {
-                                clipboardManager.setText(AnnotatedString(message.text))
-                                onCopied()
-                            },
-                            modifier = Modifier
-                                .size(36.dp)
-                                .testTag("copy_response_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.ContentCopy,
-                                contentDescription = stringResource(R.string.copy_response),
-                                tint = MistSlate,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    FormattedNeonResponse(text = message.text)
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    ExternalAiHandoffRow(text = message.text)
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    FormattedNeonResponse(text = message.text, onCopied = onCopied)
+                    ExternalAiHandoffRow(
+                        text = message.text,
+                        labelPrefix = "Get help from all 5 AI platforms (★ recommended):"
+                    )
                 }
             }
         }
@@ -581,9 +523,11 @@ fun NeonMessageBubble(
 @Composable
 fun FormattedNeonResponse(
     text: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCopied: (() -> Unit)? = null
 ) {
-    val segments = splitCodeBlocks(text)
+    val clipboardManager = LocalClipboardManager.current
+    val segments = remember(text) { splitCodeBlocks(text) }
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -596,21 +540,41 @@ fun FormattedNeonResponse(
                     border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.25f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        if (segment.language.isNotBlank()) {
+                    Column(modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text(
-                                text = segment.language.uppercase(),
+                                text = segment.language.ifBlank { "code" }.uppercase(),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = NeonCyan,
-                                modifier = Modifier.padding(bottom = 6.dp)
+                                color = NeonCyan
                             )
+                            IconButton(
+                                onClick = {
+                                    clipboardManager.setText(AnnotatedString(segment.content))
+                                    onCopied?.invoke()
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("copy_code_block_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ContentCopy,
+                                    contentDescription = stringResource(R.string.copy_response),
+                                    tint = MistSlate,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                         Text(
                             text = segment.content,
                             style = MaterialTheme.typography.bodyMedium.copy(
                                 fontFamily = JetBrainsMonoFontFamily
                             ),
-                            color = StarlightWhite
+                            color = StarlightWhite,
+                            modifier = Modifier.padding(end = 8.dp)
                         )
                     }
                 }
@@ -631,9 +595,10 @@ private data class TextSegment(
     val language: String = ""
 )
 
+private val CODE_BLOCK_REGEX = Regex("```([a-zA-Z0-9_-]*)\\n([\\s\\S]*?)```")
+
 private fun splitCodeBlocks(input: String): List<TextSegment> {
-    val regex = Regex("```([a-zA-Z0-9_-]*)\\n([\\s\\S]*?)```")
-    val matches = regex.findAll(input).toList()
+    val matches = CODE_BLOCK_REGEX.findAll(input).toList()
     if (matches.isEmpty()) {
         return listOf(TextSegment(content = input.trim(), isCode = false))
     }

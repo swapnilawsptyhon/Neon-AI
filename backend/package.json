@@ -1,0 +1,16 @@
+{
+  "name": "neon-ai-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Production HTTPS backend proxy for Neon AI live flight booking (Duffel + Stripe Checkout) and 5-platform AI Council orchestration.",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "node --watch src/server.mjs",
+    "setup": "node src/setupCli.mjs",
+    "test": "node --test"
+  }
+}

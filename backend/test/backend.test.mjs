@@ -1,0 +1,686 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { loadConfig } from '../src/config.mjs';
+import { createSecretStore } from '../src/secretStore.mjs';
+import { createApp } from '../src/server.mjs';
+import { createOrderStore } from '../src/store.mjs';
+import { validatePublicHttpsUrl } from '../src/validation.mjs';
+
+const TEST_NOW_MS = Date.parse('2026-12-23T20:00:00.000Z');
+const STRIPE_WEBHOOK_SECRET = 'whsec_test_local_signing_secret_123456';
+const DUFFEL_WEBHOOK_SECRET = 'duffel_whsec_test_secret_654321';
+
+function signStripe(rawBody, secret = STRIPE_WEBHOOK_SECRET, timestampSec = Math.floor(TEST_NOW_MS / 1000)) {
+  const hmac = crypto
+    .createHmac('sha256', secret)
+    .update(`${timestampSec}.${rawBody}`)
+    .digest('hex');
+  return `t=${timestampSec},v1=${hmac}`;
+}
+
+function makeBaseConfig(overrides = {}) {
+  return loadConfig({
+    NODE_ENV: 'test',
+    PUBLIC_BASE_URL: 'https://api.neonai.example',
+    DUFFEL_ACCESS_TOKEN: 'duffel_test_token',
+    DUFFEL_WEBHOOK_SECRET,
+    STRIPE_SECRET_KEY: 'sk_test_secret',
+    STRIPE_WEBHOOK_SECRET,
+    ADMIN_API_TOKEN: 'admin_test_token_value',
+    APP_RETURN_SCHEME: 'neonai://flights/return',
+    ...overrides,
+  });
+}
+
+function makeDuffelOfferFixture(overrides = {}) {
+  return {
+    id: 'off_test_sfo_hnd_001',
+    owner: { iata_code: 'NH', name: 'All Nippon Airways' },
+    total_amount: '890.50',
+    total_currency: 'USD',
+    expires_at: '2026-12-24T20:00:00.000Z',
+    passengers: [{ id: 'pas_test_001', type: 'adult' }],
+    slices: [
+      {
+        duration: 'PT11H15M',
+        origin: { iata_code: 'SFO' },
+        destination: { iata_code: 'HND' },
+        segments: [
+          {
+            origin: { iata_code: 'SFO' },
+            destination: { iata_code: 'HND' },
+            departing_at: '2026-12-24T11:25:00',
+            arriving_at: '2026-12-25T15:40:00',
+            marketing_carrier: { iata_code: 'NH', name: 'All Nippon Airways' },
+            marketing_carrier_flight_number: '7',
+            passengers: [
+              {
+                cabin_class: 'business',
+                baggages: [
+                  { type: 'checked', quantity: 2 },
+                  { type: 'carry_on', quantity: 1 },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+async function withServer(options, fn) {
+  const server = createApp({ now: () => TEST_NOW_MS, ...options });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    await fn(baseUrl);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test('health endpoint reports boolean flags and never leaks secret values', async () => {
+  const config = makeBaseConfig({ XAI_API_KEY: 'xai_super_secret', ANTHROPIC_API_KEY: 'sk-ant-secret' });
+  await withServer({ config, fetchImpl: async () => { throw new Error('unused'); } }, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/health`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.flights.duffelConfigured, true);
+    assert.equal(body.flights.stripeConfigured, true);
+    assert.equal(body.flights.stripeWebhookConfigured, true);
+    assert.equal(body.aiCouncil.grok, true);
+    assert.equal(body.aiCouncil.claude, true);
+    assert.equal(body.aiCouncil.chatgpt, false);
+    const raw = JSON.stringify(body);
+    assert.equal(raw.includes('duffel_test_token'), false);
+    assert.equal(raw.includes('sk_test_secret'), false);
+    assert.equal(raw.includes('xai_super_secret'), false);
+    assert.equal(raw.includes('sk-ant-secret'), false);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  });
+});
+
+test('validatePublicHttpsUrl blocks http, credentials, loopback, private IPs, and IPv4-mapped IPv6', () => {
+  assert.ok(validatePublicHttpsUrl('https://checkout.stripe.com/c/pay/cs_test_123'));
+  assert.equal(validatePublicHttpsUrl('http://checkout.stripe.com/c/pay/cs_test_123'), null);
+  assert.equal(validatePublicHttpsUrl('https://user:pass@example.com/pay'), null);
+  assert.equal(validatePublicHttpsUrl('https://localhost:8080/pay'), null);
+  assert.equal(validatePublicHttpsUrl('https://127.0.0.1/pay'), null);
+  assert.equal(validatePublicHttpsUrl('https://169.254.169.254/latest/meta-data'), null);
+  assert.equal(validatePublicHttpsUrl('https://10.0.0.5/pay'), null);
+  assert.equal(validatePublicHttpsUrl('https://192.168.1.2/pay'), null);
+  assert.equal(validatePublicHttpsUrl('https://[::ffff:127.0.0.1]/pay'), null);
+});
+
+test('full end-to-end live flow: search -> checkout (authoritative fare + idempotency) -> signed Stripe webhook -> Duffel ticketing -> PII-scrubbed order lookup', async () => {
+  let duffelOrderCalls = 0;
+  let stripeSessionCalls = 0;
+  let capturedStripeBody = '';
+  let capturedDuffelOrderBody = null;
+
+  const stubFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('/air/offer_requests')) {
+      return new Response(JSON.stringify({ data: { offers: [makeDuffelOfferFixture()] } }), { status: 200 });
+    }
+    if (u.includes('/v1/checkout/sessions') && init.method === 'POST') {
+      stripeSessionCalls += 1;
+      capturedStripeBody = String(init.body || '');
+      return new Response(
+        JSON.stringify({
+          id: 'cs_test_session_001',
+          url: 'https://checkout.stripe.com/c/pay/cs_test_session_001',
+          expires_at: Math.floor(TEST_NOW_MS / 1000) + 1800,
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/v1/checkout/sessions/cs_test_session_001') && init.method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          id: 'cs_test_session_001',
+          payment_intent: {
+            payment_method: {
+              type: 'card',
+              card: { brand: 'visa', last4: '4242', wallet: { type: 'google_pay' } },
+            },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/air/orders') && init.method === 'POST') {
+      duffelOrderCalls += 1;
+      capturedDuffelOrderBody = JSON.parse(String(init.body));
+      return new Response(
+        JSON.stringify({
+          data: {
+            id: 'ord_duffel_live_777',
+            booking_reference: 'NH8K2Q',
+            documents: [{ unique_identifier: '205-9876543210' }],
+            owner: { airline_url: 'https://www.ana.co.jp/en/us/travel-information/check-in/' },
+          },
+        }),
+        { status: 201 }
+      );
+    }
+    return new Response(JSON.stringify({ error: { message: `Unexpected call: ${u}` } }), { status: 500 });
+  };
+
+  await withServer({ config: makeBaseConfig(), fetchImpl: stubFetch }, async (baseUrl) => {
+    // 1. Validation guard
+    const badSearch = await fetch(`${baseUrl}/v1/flights/offers/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ originCode: 'SFO', destCode: 'SFO', departureDate: '2026-02-29', cabinClass: 'Economy', adults: 1 }),
+    });
+    assert.equal(badSearch.status, 400);
+
+    // 2. Search live offers
+    const searchRes = await fetch(`${baseUrl}/v1/flights/offers/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        originCode: 'sfo',
+        destCode: 'hnd',
+        departureDate: '2026-12-24',
+        cabinClass: 'Business',
+        adults: 1,
+        preferredCarrierCode: 'NH',
+      }),
+    });
+    assert.equal(searchRes.status, 200);
+    const searchData = await searchRes.json();
+    assert.equal(searchData.offers.length, 1);
+    assert.equal(searchData.offers[0].totalAmountCents, 89050);
+    assert.equal(searchData.offers[0].durationLabel, '11h 15m');
+    assert.equal(searchData.offers[0].flightNumber, 'NH 7');
+
+    // 3. Create checkout with tampered client price (server MUST ignore client price)
+    const checkoutPayload = {
+      offerId: 'off_test_sfo_hnd_001',
+      totalAmountCents: 100, // tampered attempt
+      currency: 'EUR',       // tampered attempt
+      traveler: {
+        firstName: 'Ada',
+        lastName: 'Lovelace',
+        dateOfBirth: '1992-05-14',
+        email: 'ada@example.com',
+        phone: '+1 415 555 0199',
+        title: 'ms',
+        gender: 'f',
+      },
+    };
+    const coRes1 = await fetch(`${baseUrl}/v1/flights/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-key-flight-001' },
+      body: JSON.stringify(checkoutPayload),
+    });
+    assert.equal(coRes1.status, 201);
+    const session1 = await coRes1.json();
+    assert.equal(session1.amountCents, 89050);
+    assert.equal(session1.currency, 'USD');
+    assert.equal(session1.status, 'PENDING_PAYMENT');
+    assert.ok(capturedStripeBody.includes('unit_amount%5D=89050'));
+    assert.ok(capturedStripeBody.includes('currency%5D=usd'));
+
+    // Idempotency replay returns same order without creating a second Stripe session
+    const coRes2 = await fetch(`${baseUrl}/v1/flights/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-key-flight-001' },
+      body: JSON.stringify(checkoutPayload),
+    });
+    assert.equal(coRes2.status, 200);
+    const session2 = await coRes2.json();
+    assert.equal(session2.orderId, session1.orderId);
+    assert.equal(stripeSessionCalls, 1);
+
+    // 4. Reject unsigned webhook
+    const webhookBody = JSON.stringify({
+      id: 'evt_stripe_paid_001',
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          id: 'cs_test_session_001',
+          payment_status: 'paid',
+          amount_total: 89050,
+          currency: 'usd',
+          metadata: { order_id: session1.orderId, offer_id: 'off_test_sfo_hnd_001' },
+        },
+      },
+    });
+    const unsignedRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: webhookBody,
+    });
+    assert.equal(unsignedRes.status, 400);
+
+    // 5. Reject expired webhook timestamp
+    const staleSig = signStripe(webhookBody, STRIPE_WEBHOOK_SECRET, Math.floor(TEST_NOW_MS / 1000) - 999);
+    const staleRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': staleSig },
+      body: webhookBody,
+    });
+    assert.equal(staleRes.status, 400);
+
+    // 6. Accept valid signed Stripe webhook -> issues Duffel order
+    const validSig = signStripe(webhookBody);
+    const whRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': validSig },
+      body: webhookBody,
+    });
+    assert.equal(whRes.status, 200);
+    const whData = await whRes.json();
+    assert.equal(whData.status, 'TICKETED');
+    assert.equal(duffelOrderCalls, 1);
+    assert.equal(capturedDuffelOrderBody.data.passengers[0].title, 'ms');
+    assert.equal(capturedDuffelOrderBody.data.passengers[0].gender, 'f');
+    assert.equal(capturedDuffelOrderBody.data.payments[0].amount, '890.50');
+
+    // Duplicate webhook replay must NOT double-book Duffel
+    const dupRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': validSig },
+      body: webhookBody,
+    });
+    assert.equal(dupRes.status, 200);
+    assert.equal((await dupRes.json()).duplicate, true);
+    assert.equal(duffelOrderCalls, 1);
+
+    // 7. Fetch public order status — verify exact Android contract fields and zero PII leakage
+    const orderRes = await fetch(`${baseUrl}/v1/flights/orders/${session1.orderId}`);
+    assert.equal(orderRes.status, 200);
+    const order = await orderRes.json();
+    assert.equal(order.status, 'TICKETED');
+    assert.equal(order.pnrCode, 'NH8K2Q');
+    assert.equal(order.eTicketNumber, '205-9876543210');
+    assert.equal(order.passengerName, 'Ada Lovelace');
+    assert.equal(order.amountPaidCents, 89050);
+    assert.equal(order.paymentMethodSummary, 'VISA •••• 4242 (google pay)');
+    assert.equal(order.checkInUrl, 'https://www.ana.co.jp/en/us/travel-information/check-in/');
+    const orderRaw = JSON.stringify(order);
+    assert.equal(orderRaw.includes('ada@example.com'), false);
+    assert.equal(orderRaw.includes('1992-05-14'), false);
+    assert.equal(orderRaw.includes('+14155550199'), false);
+    assert.equal(orderRaw.includes('cs_test_session_001'), false);
+
+    // Bad percent encoding returns 400 cleanly
+    const badEncodingRes = await fetch(`${baseUrl}/v1/flights/orders/%E0%A4%A`);
+    assert.equal(badEncodingRes.status, 400);
+  });
+});
+
+test('amount mismatch blocks auto-ticketing; transient Duffel failure keeps PAID_ISSUING until admin retry succeeds', async () => {
+  let failFirstIssue = true;
+  const stubFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('/air/offer_requests')) {
+      return new Response(JSON.stringify({ data: { offers: [makeDuffelOfferFixture()] } }), { status: 200 });
+    }
+    if (u.includes('/v1/checkout/sessions') && init.method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'cs_retry_01', url: 'https://checkout.stripe.com/c/pay/cs_retry_01' }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/v1/checkout/sessions/cs_retry_01')) {
+      return new Response(JSON.stringify({ id: 'cs_retry_01', payment_method_types: ['card'] }), { status: 200 });
+    }
+    if (u.includes('/air/orders')) {
+      if (failFirstIssue) {
+        failFirstIssue = false;
+        return new Response(JSON.stringify({ errors: [{ message: 'Supplier timeout' }] }), { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({ data: { id: 'ord_retry_ok', booking_reference: 'TRY123', documents: [] } }),
+        { status: 201 }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  await withServer({ config: makeBaseConfig(), fetchImpl: stubFetch }, async (baseUrl) => {
+    await fetch(`${baseUrl}/v1/flights/offers/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ originCode: 'SFO', destCode: 'HND', departureDate: '2026-12-24', cabinClass: 'Business', adults: 1 }),
+    });
+    const session = await (
+      await fetch(`${baseUrl}/v1/flights/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          offerId: 'off_test_sfo_hnd_001',
+          traveler: { firstName: 'Grace', lastName: 'Hopper', dateOfBirth: '1988-12-09', email: 'grace@example.com', phone: '+14155550100' },
+        }),
+      })
+    ).json();
+
+    // Underpaid webhook must NOT issue ticket
+    const underpaidBody = JSON.stringify({
+      id: 'evt_underpaid',
+      type: 'checkout.session.completed',
+      data: { object: { id: 'cs_retry_01', payment_status: 'paid', amount_total: 100, currency: 'usd', metadata: { order_id: session.orderId } } },
+    });
+    const underpaidRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'Stripe-Signature': signStripe(underpaidBody) },
+      body: underpaidBody,
+    });
+    assert.equal((await underpaidRes.json()).flagged, true);
+
+    // Retry blocked because paid amount doesn't match fare
+    const blockedRetry = await fetch(`${baseUrl}/v1/flights/orders/${session.orderId}/retry-issue`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin_test_token_value' },
+    });
+    assert.equal(blockedRetry.status, 409);
+
+    // Now simulate valid payment webhook hitting transient Duffel failure
+    const paidBody = JSON.stringify({
+      id: 'evt_full_paid',
+      type: 'checkout.session.completed',
+      data: { object: { id: 'cs_retry_01', payment_status: 'paid', amount_total: 89050, currency: 'usd', metadata: { order_id: session.orderId } } },
+    });
+    const failRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'Stripe-Signature': signStripe(paidBody) },
+      body: paidBody,
+    });
+    assert.equal((await failRes.json()).status, 'PAID_ISSUING');
+
+    // Retry without admin token fails closed
+    const unauthRetry = await fetch(`${baseUrl}/v1/flights/orders/${session.orderId}/retry-issue`, { method: 'POST' });
+    assert.equal(unauthRetry.status, 401);
+
+    // Admin retry succeeds
+    const okRetry = await fetch(`${baseUrl}/v1/flights/orders/${session.orderId}/retry-issue`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin_test_token_value' },
+    });
+    assert.equal(okRetry.status, 200);
+    const issued = await okRetry.json();
+    assert.equal(issued.status, 'TICKETED');
+    assert.equal(issued.pnrCode, 'TRY123');
+  });
+});
+
+test('checkout return HTML page escapes/rejects XSS payloads and sets strict CSP', async () => {
+  await withServer({ config: makeBaseConfig() }, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/v1/flights/checkout/return?order_id=%3Cscript%3Ealert(1)%3C/script%3E`);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.equal(html.includes('<script>'), false);
+    assert.equal(html.includes('alert(1)'), false);
+    assert.ok(res.headers.get('content-security-policy')?.includes("default-src 'none'"));
+    assert.ok(html.includes('neonai://flights/return'));
+  });
+});
+
+test('optional client bearer token protects flight API routes while leaving /health open', async () => {
+  const config = makeBaseConfig({ BACKEND_CLIENT_TOKEN: 'client_secret_xyz' });
+  await withServer({ config }, async (baseUrl) => {
+    const health = await fetch(`${baseUrl}/health`);
+    assert.equal(health.status, 200);
+    const unauth = await fetch(`${baseUrl}/v1/flights/orders/ord_12345`);
+    assert.equal(unauth.status, 401);
+    const authNotFound = await fetch(`${baseUrl}/v1/flights/orders/ord_12345`, {
+      headers: { Authorization: 'Bearer client_secret_xyz' },
+    });
+    assert.equal(authNotFound.status, 404);
+  });
+});
+
+test('file-backed order store persists orders and processed events atomically across restarts', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-backend-store-'));
+  try {
+    const store1 = createOrderStore({ persistDir: tmpDir, now: () => TEST_NOW_MS });
+    store1.saveOrder({
+      orderId: 'ord_persist_01',
+      offerId: 'off_1',
+      idempotencyKey: 'idem_1',
+      stripeSessionId: 'cs_1',
+      status: 'TICKETED',
+      amountCents: 50000,
+      currency: 'USD',
+    });
+    store1.markEventProcessed('evt_persist_01');
+
+    const store2 = createOrderStore({ persistDir: tmpDir, now: () => TEST_NOW_MS });
+    assert.equal(store2.getOrder('ord_persist_01')?.status, 'TICKETED');
+    assert.equal(store2.getOrderByStripeSessionId('cs_1')?.orderId, 'ord_persist_01');
+    assert.equal(store2.hasProcessedEvent('evt_persist_01'), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AI council endpoint queries configured providers in parallel and reports unconfigured honestly', async () => {
+  const config = makeBaseConfig({
+    XAI_API_KEY: 'xai_test',
+    ANTHROPIC_API_KEY: 'ant_test',
+    OPENAI_API_KEY: 'oai_test',
+    GEMINI_API_KEY: 'gem_test',
+  });
+  const stubFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('api.x.ai')) {
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'Grok live view' } }], model: 'grok-3-mini' }), { status: 200 });
+    }
+    if (u.includes('api.anthropic.com')) {
+      return new Response(JSON.stringify({ content: [{ type: 'text', text: 'Claude analysis' }], model: 'claude-sonnet-4' }), { status: 200 });
+    }
+    if (u.includes('api.openai.com')) {
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ChatGPT idea' } }], model: 'gpt-4o-mini' }), { status: 200 });
+    }
+    if (u.includes('generativelanguage.googleapis.com')) {
+      assert.equal(init.headers['x-goog-api-key'], 'gem_test');
+      assert.equal(u.includes('gem_test'), false);
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Gemini research' }] } }] }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  await withServer({ config, fetchImpl: stubFetch }, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/v1/ai/council`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Compare SFO to HND nonstop flights.' }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.totalRequested, 5);
+    assert.equal(body.completedCount, 4);
+    const byPlatform = Object.fromEntries(body.responses.map((r) => [r.platform, r]));
+    assert.equal(byPlatform.grok.reply, 'Grok live view');
+    assert.equal(byPlatform.claude.reply, 'Claude analysis');
+    assert.equal(byPlatform.chatgpt.reply, 'ChatGPT idea');
+    assert.equal(byPlatform.gemini.reply, 'Gemini research');
+    assert.equal(byPlatform.meta_ai.status, 'not_configured');
+  });
+});
+
+test('non-variable encrypted vault: claim locks route, encrypts keys on disk, hot-reloads /health, wipes on lock, and restores after restart', async () => {
+  const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-vault-'));
+  try {
+    const store1 = createSecretStore({ vaultDir: tmpVaultDir, baseEnv: {}, now: () => TEST_NOW_MS });
+    await withServer({ secretStore: store1 }, async (baseUrl) => {
+      // Initially unclaimed and unconfigured with ZERO env vars
+      const health0 = await (await fetch(`${baseUrl}/health`)).json();
+      assert.equal(health0.vaultState, 'unclaimed');
+      assert.equal(health0.flights.duffelConfigured, false);
+      assert.equal(health0.flights.stripeConfigured, false);
+
+      // Reject too-short passphrase
+      const shortClaim = await fetch(`${baseUrl}/api/setup/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passphrase: 'short' }),
+      });
+      assert.equal(shortClaim.status, 400);
+
+      // Claim admin passphrase
+      const claimRes = await fetch(`${baseUrl}/api/setup/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passphrase: 'CorrectHorseBatteryVault!' }),
+      });
+      assert.equal(claimRes.status, 201);
+      const { token } = await claimRes.json();
+      assert.ok(token.length >= 20);
+
+      // Second claim MUST fail closed (locked forever)
+      const secondClaim = await fetch(`${baseUrl}/api/setup/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passphrase: 'AnotherPassphrase1234' }),
+      });
+      assert.equal(secondClaim.status, 409);
+
+      // Save secrets without auth fails
+      const unauthSave = await fetch(`${baseUrl}/api/setup/secrets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ updates: { DUFFEL_ACCESS_TOKEN: 'duffel_secret_xyz' } }),
+      });
+      assert.equal(unauthSave.status, 401);
+
+      // Save real secrets encrypted in vault
+      const saveRes = await fetch(`${baseUrl}/api/setup/secrets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          updates: {
+            PUBLIC_BASE_URL: 'https://flights.neonai.example',
+            DUFFEL_ACCESS_TOKEN: 'duffel_vault_plain_should_not_leak',
+            STRIPE_SECRET_KEY: 'sk_vault_plain_should_not_leak',
+            STRIPE_WEBHOOK_SECRET: 'whsec_vault_plain_should_not_leak',
+            OPENAI_API_KEY: 'sk_openai_vault_secret',
+          },
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+
+      // Verify plaintext NEVER appears in encrypted vault file or status endpoint
+      const encFile = fs.readFileSync(path.join(tmpVaultDir, 'secrets.enc.json'), 'utf8');
+      assert.equal(encFile.includes('duffel_vault_plain_should_not_leak'), false);
+      assert.equal(encFile.includes('sk_vault_plain_should_not_leak'), false);
+      assert.equal(encFile.includes('whsec_vault_plain_should_not_leak'), false);
+      const statusJson = await (await fetch(`${baseUrl}/api/setup/status`)).text();
+      assert.equal(statusJson.includes('duffel_vault_plain_should_not_leak'), false);
+
+      // Hot-reload reflected immediately on /health
+      const health1 = await (await fetch(`${baseUrl}/health`)).json();
+      assert.equal(health1.vaultState, 'unlocked');
+      assert.equal(health1.flights.duffelConfigured, true);
+      assert.equal(health1.flights.stripeConfigured, true);
+      assert.equal(health1.flights.stripeWebhookConfigured, true);
+      assert.equal(health1.flights.publicBaseUrlConfigured, true);
+      assert.equal(health1.aiCouncil.chatgpt, true);
+
+      // Lock clears decrypted secrets from memory immediately
+      const lockRes = await fetch(`${baseUrl}/api/setup/lock`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(lockRes.status, 200);
+      const health2 = await (await fetch(`${baseUrl}/health`)).json();
+      assert.equal(health2.vaultState, 'locked');
+      assert.equal(health2.flights.duffelConfigured, false);
+    });
+
+    // Simulate full server restart with a brand new secretStore instance
+    const store2 = createSecretStore({ vaultDir: tmpVaultDir, baseEnv: {}, now: () => TEST_NOW_MS });
+    await withServer({ secretStore: store2 }, async (baseUrl) => {
+      assert.equal(store2.getVaultState(), 'locked');
+
+      const badUnlock = await fetch(`${baseUrl}/api/setup/unlock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passphrase: 'wrong-password-123' }),
+      });
+      assert.equal(badUnlock.status, 401);
+
+      const goodUnlock = await fetch(`${baseUrl}/api/setup/unlock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passphrase: 'CorrectHorseBatteryVault!' }),
+      });
+      assert.equal(goodUnlock.status, 200);
+      const healthAfter = await (await fetch(`${baseUrl}/health`)).json();
+      assert.equal(healthAfter.vaultState, 'unlocked');
+      assert.equal(healthAfter.flights.duffelConfigured, true);
+      assert.equal(healthAfter.flights.stripeConfigured, true);
+      assert.equal(healthAfter.aiCouncil.chatgpt, true);
+    });
+  } finally {
+    fs.rmSync(tmpVaultDir, { recursive: true, force: true });
+  }
+});
+
+test('mounted secret files work unattended with zero env vars and zero vault unlock', async () => {
+  const tmpSecretsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-secret-files-'));
+  try {
+    fs.writeFileSync(path.join(tmpSecretsDir, 'duffel_access_token'), 'duffel_file_token\n', 'utf8');
+    fs.writeFileSync(path.join(tmpSecretsDir, 'stripe_secret_key'), 'sk_file_key', 'utf8');
+    fs.writeFileSync(path.join(tmpSecretsDir, 'STRIPE_WEBHOOK_SECRET'), 'whsec_file_secret', 'utf8');
+    const secretStore = createSecretStore({ vaultDir: '', secretFileDirs: [tmpSecretsDir], baseEnv: {} });
+
+    await withServer({ secretStore }, async (baseUrl) => {
+      const health = await (await fetch(`${baseUrl}/health`)).json();
+      assert.equal(health.flights.duffelConfigured, true);
+      assert.equal(health.flights.stripeConfigured, true);
+      assert.equal(health.flights.stripeWebhookConfigured, true);
+
+      const status = await (await fetch(`${baseUrl}/api/setup/status`)).json();
+      const byKey = Object.fromEntries(status.items.map((i) => [i.key, i]));
+      assert.equal(byKey.DUFFEL_ACCESS_TOKEN.source, 'file');
+      assert.equal(byKey.STRIPE_SECRET_KEY.source, 'file');
+      assert.equal(JSON.stringify(status).includes('duffel_file_token'), false);
+    });
+  } finally {
+    fs.rmSync(tmpSecretsDir, { recursive: true, force: true });
+  }
+});
+
+test('ADMIN_API_TOKEN env var disables first-run claim and /setup emits fresh CSP nonce per request', async () => {
+  const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-vault-override-'));
+  try {
+    const secretStore = createSecretStore({
+      vaultDir: tmpVaultDir,
+      baseEnv: { ADMIN_API_TOKEN: 'override_admin_secret' },
+      now: () => TEST_NOW_MS,
+    });
+    await withServer({ secretStore }, async (baseUrl) => {
+      const claimRes = await fetch(`${baseUrl}/api/setup/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passphrase: 'AttemptedClaimPassphrase!' }),
+      });
+      assert.equal(claimRes.status, 409);
+
+      const page1 = await fetch(`${baseUrl}/setup`);
+      const page2 = await fetch(`${baseUrl}/setup`);
+      assert.equal(page1.status, 200);
+      const csp1 = page1.headers.get('content-security-policy') || '';
+      const csp2 = page2.headers.get('content-security-policy') || '';
+      const html1 = await page1.text();
+      assert.ok(csp1.includes("script-src 'nonce-"));
+      assert.notEqual(csp1, csp2);
+      assert.equal(html1.includes('innerHTML'), false);
+    });
+  } finally {
+    fs.rmSync(tmpVaultDir, { recursive: true, force: true });
+  }
+});

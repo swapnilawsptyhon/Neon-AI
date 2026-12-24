@@ -17,8 +17,11 @@ import com.example.ui.theme.ObsidianVoid
 object ExternalAiHandoff {
 
     const val MUSE_AI_WEB_URL = "https://muse.ai/"
+    const val GROK_WEB_URL = "https://grok.com/"
+    const val CLAUDE_WEB_URL = "https://claude.ai/"
     const val META_AI_WEB_URL = "https://www.meta.ai/"
     const val CHATGPT_WEB_URL = "https://chatgpt.com/"
+    const val GEMINI_WEB_URL = "https://gemini.google.com/"
     private const val MAX_PREFILL_QUERY_LENGTH = 900
 
     fun buildMetaResearchPrompt(promptOrAnswer: String): String {
@@ -81,6 +84,43 @@ object ExternalAiHandoff {
             copiedPrompt = prepared,
             isMetaAi = true
         )
+    }
+
+    fun preparePlatformTarget(
+        context: Context,
+        platform: ExternalAiPlatform,
+        promptText: String = ""
+    ): ExternalAiWebTarget {
+        val prepared = ExternalAiRouter.buildPlatformPrompt(platform, promptText)
+        if (prepared.isNotBlank()) {
+            copyPromptWithToast(context, label = "${platform.displayName} Helper Prompt", text = prepared)
+        }
+        val targetUrl = if (
+            platform.supportsQueryPrefill &&
+            prepared.isNotBlank() &&
+            prepared.length <= MAX_PREFILL_QUERY_LENGTH
+        ) {
+            "${platform.officialUrl}?q=${percentEncode(prepared)}"
+        } else {
+            platform.officialUrl
+        }
+        return ExternalAiWebTarget(
+            title = platform.displayName,
+            url = targetUrl,
+            copiedPrompt = prepared,
+            isMetaAi = platform == ExternalAiPlatform.META_AI,
+            platform = platform
+        )
+    }
+
+    fun openPlatformInApp(
+        context: Context,
+        platform: ExternalAiPlatform,
+        promptText: String = "",
+        webViewFallback: ((ExternalAiWebTarget) -> Unit)? = null
+    ) {
+        val target = preparePlatformTarget(context, platform, promptText)
+        openInCustomTabOrFallback(context, target, webViewFallback)
     }
 
     fun openMuseAiInApp(

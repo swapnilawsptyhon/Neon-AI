@@ -132,7 +132,7 @@ fun PromptLabScreen(
 
             item {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(labQuickTopics) { topic ->
+                    items(labQuickTopics, key = { it }) { topic ->
                         Surface(
                             shape = RoundedCornerShape(50),
                             color = CyberSurfaceElevated,

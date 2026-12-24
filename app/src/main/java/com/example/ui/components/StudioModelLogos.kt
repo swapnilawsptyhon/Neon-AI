@@ -19,10 +19,15 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -56,6 +61,8 @@ import coil.request.ImageRequest
 import coil.size.Size
 import com.example.R
 import com.example.ai.ExternalAiHandoff
+import com.example.ai.ExternalAiPlatform
+import com.example.ai.ExternalAiRouter
 import com.example.ai.PRIMARY_MODEL_NAME
 import com.example.ai.RESEARCH_PRIMARY_MODEL_ID
 import com.example.model.EngineUsed
@@ -64,11 +71,13 @@ import com.example.ui.screens.LocalOpenMuseHub
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
 import com.example.ui.theme.MistSlate
+import com.example.ui.theme.NeonAmber
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.NeonMagenta
 import com.example.ui.theme.NeonMint
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.StarlightWhite
+import com.example.ui.theme.SubtleOutline
 import com.example.ui.theme.Ultraviolet
 
 private const val TAG = "StudioModelLogos"
@@ -479,6 +488,90 @@ fun ModelLogoPairBadge(
     }
 }
 
+fun platformAccent(platform: ExternalAiPlatform): Color = when (platform) {
+    ExternalAiPlatform.GROK -> StarlightWhite
+    ExternalAiPlatform.CLAUDE -> NeonAmber
+    ExternalAiPlatform.CHATGPT -> NeonMint
+    ExternalAiPlatform.META_AI -> NeonCyan
+    ExternalAiPlatform.GEMINI -> NeonMagenta
+}
+
+@Composable
+fun PlatformCouncilBadge(
+    platform: ExternalAiPlatform,
+    size: Dp = 28.dp,
+    modifier: Modifier = Modifier
+) {
+    val accent = platformAccent(platform)
+    when (platform) {
+        ExternalAiPlatform.META_AI -> ModelLogoAvatar(
+            logoUrl = META_AI_LOGO_THUMB_URL,
+            contentDescription = stringResource(R.string.cd_model_logo_meta),
+            accent = accent,
+            width = size,
+            height = size,
+            shape = CircleShape,
+            borderWidth = 1.dp,
+            contentScale = ContentScale.Fit,
+            lightBackdrop = true,
+            innerPadding = 2.dp,
+            modifier = modifier
+        )
+        ExternalAiPlatform.CHATGPT -> ModelLogoAvatar(
+            logoUrl = GPT_ASTRA_LOGO_URL,
+            contentDescription = stringResource(R.string.cd_model_logo_gpt),
+            accent = accent,
+            width = size,
+            height = size,
+            shape = RoundedCornerShape(8.dp),
+            borderWidth = 1.dp,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
+        ExternalAiPlatform.GEMINI -> ModelLogoAvatar(
+            logoUrl = GEMINI_LOGO_URL,
+            contentDescription = stringResource(R.string.cd_model_logo_gemini),
+            accent = accent,
+            width = size,
+            height = size,
+            shape = CircleShape,
+            borderWidth = 1.dp,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
+        ExternalAiPlatform.GROK -> Box(
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(ObsidianVoid)
+                .border(1.dp, accent.copy(alpha = 0.75f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.TravelExplore,
+                contentDescription = stringResource(R.string.cd_model_logo_grok),
+                tint = accent,
+                modifier = Modifier.size((size * 0.56f).coerceAtLeast(10.dp))
+            )
+        }
+        ExternalAiPlatform.CLAUDE -> Box(
+            modifier = modifier
+                .size(size)
+                .clip(RoundedCornerShape(8.dp))
+                .background(accent.copy(alpha = 0.14f))
+                .border(1.dp, accent.copy(alpha = 0.75f), RoundedCornerShape(8.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Code,
+                contentDescription = stringResource(R.string.cd_model_logo_claude),
+                tint = accent,
+                modifier = Modifier.size((size * 0.56f).coerceAtLeast(10.dp))
+            )
+        }
+    }
+}
+
 @Composable
 fun StudioModelLineupCard(
     onModelClick: (() -> Unit)? = null,
@@ -522,78 +615,120 @@ fun StudioModelLineupCard(
                 )
             }
 
-            // Compact 2x2 grid so every logo renders clearly while staying small and sleek
             val context = LocalContext.current
             val openInAppWeb = LocalOpenInAppWeb.current
-            studioAiModels.chunked(2).forEach { rowModels ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    rowModels.forEach { spec ->
-                        val isMeta = isMetaAiLogoUrl(spec.logoUrl)
-                        val isGpt = spec.id == "gpt-6.3-astra"
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = CyberSurface.copy(alpha = 0.92f),
-                            border = BorderStroke(1.dp, spec.accent.copy(alpha = 0.4f)),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .clickable {
-                                    when {
-                                        isMeta -> ExternalAiHandoff.openMetaAiInApp(
-                                            context = context,
-                                            webViewFallback = openInAppWeb
-                                        )
-                                        isGpt -> ExternalAiHandoff.openChatGptInApp(
-                                            context = context,
-                                            webViewFallback = openInAppWeb
-                                        )
-                                        else -> onModelClick?.invoke()
-                                    }
-                                }
-                                .testTag("model_logo_card_${spec.id}")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                ModelLogoAvatar(
-                                    logoUrl = spec.logoUrl,
-                                    contentDescription = stringResource(spec.contentDescriptionRes),
-                                    accent = spec.accent,
-                                    width = if (spec.isWide) 42.dp else 28.dp,
-                                    height = 28.dp,
-                                    shape = RoundedCornerShape(7.dp),
-                                    borderWidth = 1.dp,
-                                    contentScale = if (isMeta) ContentScale.Fit else if (spec.isWide) ContentScale.Crop else ContentScale.Fit,
-                                    lightBackdrop = spec.lightBackdrop,
-                                    innerPadding = if (isMeta) 2.dp else 0.dp
+
+            // All 5 external AI platforms with developer, official host, and primary strengths
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                ExternalAiPlatform.allPlatforms.forEach { platform ->
+                    val accent = platformAccent(platform)
+                    Surface(
+                        shape = RoundedCornerShape(13.dp),
+                        color = CyberSurface.copy(alpha = 0.94f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.36f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable {
+                                ExternalAiHandoff.openPlatformInApp(
+                                    context = context,
+                                    platform = platform,
+                                    webViewFallback = openInAppWeb
                                 )
-                                Column(modifier = Modifier.weight(1f)) {
+                            }
+                            .testTag("model_logo_card_${platform.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            PlatformCouncilBadge(platform = platform, size = 32.dp)
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
                                     Text(
-                                        text = spec.displayName,
-                                        style = MaterialTheme.typography.labelMedium,
+                                        text = platform.displayName,
+                                        style = MaterialTheme.typography.labelLarge,
                                         color = StarlightWhite,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = spec.roleLabel,
+                                        text = "${platform.developer} • ${platform.displayHost}",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MistSlate,
+                                        color = accent.copy(alpha = 0.9f),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                Text(
+                                    text = platform.primaryStrengths,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MistSlate,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                                contentDescription = "Open ${platform.displayName}",
+                                tint = accent.copy(alpha = 0.8f),
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
                     }
+                }
+            }
+
+            // In-app keyless engine status link
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = CyberSurface.copy(alpha = 0.78f),
+                border = BorderStroke(1.dp, SubtleOutline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable(enabled = onModelClick != null) { onModelClick?.invoke() }
+                    .testTag("studio_live_pipeline_pill")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        ModelLogoTrioOverlap(
+                            modelUrls = listOf(GEMINI_LOGO_URL, GEMINI_HYDROGEN_LOGO_URL),
+                            avatarSize = 20.dp
+                        )
+                        Text(
+                            text = "In-app engine: Gemini 4 Neon + Hydrogen backup",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NeonMint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = "ENGINE",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NeonCyan
+                    )
                 }
             }
 
@@ -671,94 +806,68 @@ fun StudioModelLineupCard(
 @Composable
 fun ExternalAiHandoffRow(
     text: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    labelPrefix: String? = null
 ) {
     val context = LocalContext.current
     val openInAppWeb = LocalOpenInAppWeb.current
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Surface(
-            shape = RoundedCornerShape(50),
-            color = NeonCyan.copy(alpha = 0.08f),
-            border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.4f)),
-            modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(50))
-                .clickable {
-                    ExternalAiHandoff.openMetaAiInApp(
-                        context = context,
-                        promptText = text,
-                        webViewFallback = openInAppWeb
-                    )
-                }
-                .testTag("handoff_meta_ai_chip")
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                ModelLogoAvatar(
-                    logoUrl = META_AI_LOGO_THUMB_URL,
-                    contentDescription = stringResource(R.string.cd_model_logo_meta),
-                    accent = NeonCyan,
-                    width = 18.dp,
-                    height = 18.dp,
-                    shape = CircleShape,
-                    borderWidth = 1.dp,
-                    contentScale = ContentScale.Fit,
-                    lightBackdrop = true,
-                    innerPadding = 1.dp
-                )
-                Text(
-                    text = stringResource(R.string.handoff_meta_ai),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = NeonCyan,
-                    maxLines = 1
-                )
-            }
-        }
+    val ordered = remember(text) { ExternalAiRouter.orderedForHelp(text) }
+    val bestPlatform = ordered.firstOrNull()
 
-        Surface(
-            shape = RoundedCornerShape(50),
-            color = NeonMint.copy(alpha = 0.08f),
-            border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.4f)),
-            modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(50))
-                .clickable {
-                    ExternalAiHandoff.openChatGptInApp(
-                        context = context,
-                        answerText = text,
-                        webViewFallback = openInAppWeb
-                    )
-                }
-                .testTag("handoff_chatgpt_chip")
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        if (!labelPrefix.isNullOrBlank()) {
+            Text(
+                text = labelPrefix,
+                style = MaterialTheme.typography.labelSmall,
+                color = MistSlate
+            )
+        }
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                ModelLogoAvatar(
-                    logoUrl = GPT_ASTRA_LOGO_URL,
-                    contentDescription = stringResource(R.string.cd_model_logo_gpt),
-                    accent = NeonMint,
-                    width = 22.dp,
-                    height = 16.dp,
-                    shape = RoundedCornerShape(4.dp),
-                    borderWidth = 1.dp,
-                    contentScale = ContentScale.Crop
-                )
-                Text(
-                    text = stringResource(R.string.handoff_chatgpt),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = NeonMint,
-                    maxLines = 1
-                )
+            items(ordered, key = { it.id }) { platform ->
+                val accent = platformAccent(platform)
+                val isRecommended = text.isNotBlank() && platform == bestPlatform
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = accent.copy(alpha = if (isRecommended) 0.16f else 0.08f),
+                    border = BorderStroke(
+                        1.dp,
+                        accent.copy(alpha = if (isRecommended) 0.78f else 0.38f)
+                    ),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(50))
+                        .clickable {
+                            ExternalAiHandoff.openPlatformInApp(
+                                context = context,
+                                platform = platform,
+                                promptText = text,
+                                webViewFallback = openInAppWeb
+                            )
+                        }
+                        .testTag(platform.testTag)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        PlatformCouncilBadge(platform = platform, size = 18.dp)
+                        Text(
+                            text = if (isRecommended) "★ ${platform.displayName}" else platform.displayName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent,
+                            fontWeight = if (isRecommended) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
     }

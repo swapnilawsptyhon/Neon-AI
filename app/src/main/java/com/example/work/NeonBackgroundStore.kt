@@ -99,6 +99,7 @@ object NeonBackgroundStore {
 
     @Volatile
     private var hydrated = false
+    private var cachedTasks: List<BackgroundTaskRecord> = emptyList()
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -111,74 +112,112 @@ object NeonBackgroundStore {
         prefs(context).edit().putBoolean(KEY_BG_ENABLED, enabled).apply()
     }
 
-    fun loadTasks(context: Context): List<BackgroundTaskRecord> = synchronized(lock) {
-        val raw = prefs(context).getString(KEY_TASKS_JSON, null)
-        val parsed = if (raw.isNullOrBlank()) emptyList() else decodeTasks(raw)
+    fun loadTasks(context: Context): List<BackgroundTaskRecord> {
+        val parsed = synchronized(lock) {
+            val raw = prefs(context).getString(KEY_TASKS_JSON, null)
+            val decoded = if (raw.isNullOrBlank()) emptyList() else decodeTasks(raw)
+            cachedTasks = decoded
+            hydrated = true
+            decoded
+        }
         _tasksFlow.value = parsed
-        hydrated = true
-        parsed
+        return parsed
     }
 
-    private fun ensureHydrated(context: Context): List<BackgroundTaskRecord> {
+    private fun ensureHydratedLocked(context: Context): List<BackgroundTaskRecord> {
         return if (!hydrated) {
-            loadTasks(context)
+            val raw = prefs(context).getString(KEY_TASKS_JSON, null)
+            val decoded = if (raw.isNullOrBlank()) emptyList() else decodeTasks(raw)
+            cachedTasks = decoded
+            hydrated = true
+            decoded
         } else {
-            _tasksFlow.value
+            cachedTasks
         }
     }
 
     fun getTask(context: Context, taskId: String): BackgroundTaskRecord? = synchronized(lock) {
-        loadTasks(context).firstOrNull { it.id == taskId }
+        ensureHydratedLocked(context).firstOrNull { it.id == taskId }
     }
 
-    fun upsertTask(context: Context, record: BackgroundTaskRecord) = synchronized(lock) {
-        val current = ensureHydrated(context).toMutableList()
-        val idx = current.indexOfFirst { it.id == record.id }
-        val updated = record.copy(updatedAtMs = System.currentTimeMillis())
-        if (idx >= 0) {
-            current[idx] = updated
-        } else {
-            current.add(0, updated)
+    fun upsertTask(context: Context, record: BackgroundTaskRecord) {
+        val toEmit = synchronized(lock) {
+            val current = ensureHydratedLocked(context).toMutableList()
+            val idx = current.indexOfFirst { it.id == record.id }
+            val updated = record.copy(updatedAtMs = System.currentTimeMillis())
+            if (idx >= 0) {
+                current[idx] = updated
+            } else {
+                current.add(0, updated)
+            }
+            val trimmed = current
+                .sortedByDescending { it.createdAtMs }
+                .take(MAX_STORED_TASKS)
+            persistTasksLocked(context, trimmed)
         }
-        val trimmed = current
-            .sortedByDescending { it.createdAtMs }
-            .take(MAX_STORED_TASKS)
-        saveTasksLocked(context, trimmed)
+        _tasksFlow.value = toEmit
     }
 
     fun updateTask(
         context: Context,
         taskId: String,
         transform: (BackgroundTaskRecord) -> BackgroundTaskRecord
-    ): BackgroundTaskRecord? = synchronized(lock) {
-        val current = loadTasks(context).toMutableList()
-        val idx = current.indexOfFirst { it.id == taskId }
-        if (idx < 0) return null
-        val updated = transform(current[idx]).copy(updatedAtMs = System.currentTimeMillis())
-        current[idx] = updated
-        saveTasksLocked(context, current)
-        updated
+    ): BackgroundTaskRecord? {
+        var result: BackgroundTaskRecord? = null
+        val toEmit = synchronized(lock) {
+            val current = ensureHydratedLocked(context).toMutableList()
+            val idx = current.indexOfFirst { it.id == taskId }
+            if (idx < 0) return@synchronized null
+            val previous = current[idx]
+            val transformed = transform(previous)
+            if (transformed == previous) {
+                result = previous
+                return@synchronized null
+            }
+            val updated = transformed.copy(updatedAtMs = System.currentTimeMillis())
+            current[idx] = updated
+            result = updated
+            persistTasksLocked(context, current)
+        }
+        if (toEmit != null) {
+            _tasksFlow.value = toEmit
+        }
+        return result
     }
 
     fun markAppliedToUi(context: Context, taskId: String) {
-        updateTask(context, taskId) { it.copy(appliedToUi = true) }
+        updateTask(context, taskId) { if (it.appliedToUi) it else it.copy(appliedToUi = true) }
     }
 
-    fun clearCompleted(context: Context) = synchronized(lock) {
-        val activeOnly = loadTasks(context).filter {
-            it.status == BackgroundTaskStatus.QUEUED || it.status == BackgroundTaskStatus.RUNNING
+    fun clearCompleted(context: Context) {
+        val toEmit = synchronized(lock) {
+            val existing = ensureHydratedLocked(context)
+            val activeOnly = existing.filter {
+                it.status == BackgroundTaskStatus.QUEUED || it.status == BackgroundTaskStatus.RUNNING
+            }
+            if (activeOnly.size == existing.size) return@synchronized null
+            persistTasksLocked(context, activeOnly)
         }
-        saveTasksLocked(context, activeOnly)
+        if (toEmit != null) {
+            _tasksFlow.value = toEmit
+        }
     }
 
-    fun clearAll(context: Context) = synchronized(lock) {
-        saveTasksLocked(context, emptyList())
+    fun clearAll(context: Context) {
+        val toEmit = synchronized(lock) {
+            persistTasksLocked(context, emptyList())
+        }
+        _tasksFlow.value = toEmit
     }
 
-    private fun saveTasksLocked(context: Context, tasks: List<BackgroundTaskRecord>) {
+    private fun persistTasksLocked(
+        context: Context,
+        tasks: List<BackgroundTaskRecord>
+    ): List<BackgroundTaskRecord> {
         prefs(context).edit().putString(KEY_TASKS_JSON, encodeTasks(tasks)).apply()
-        _tasksFlow.value = tasks
+        cachedTasks = tasks
         hydrated = true
+        return tasks
     }
 
     private fun encodeTasks(tasks: List<BackgroundTaskRecord>): String {

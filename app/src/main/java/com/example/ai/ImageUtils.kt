@@ -12,7 +12,7 @@ import kotlin.math.roundToInt
 suspend fun decodeScaledBitmap(
     context: Context,
     uri: Uri,
-    maxDimension: Int = 1280
+    maxDimension: Int = 1024
 ): Bitmap? = withContext(Dispatchers.IO) {
     val resolver = context.contentResolver
     val boundsOptions = BitmapFactory.Options().apply {
@@ -33,6 +33,7 @@ suspend fun decodeScaledBitmap(
 
     val decodeOptions = BitmapFactory.Options().apply {
         inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
     }
     val decoded = resolver.openInputStream(uri)?.use { stream ->
         BitmapFactory.decodeStream(stream, null, decodeOptions)
@@ -46,5 +47,9 @@ suspend fun decodeScaledBitmap(
     val scale = maxDimension.toFloat() / longestSide.toFloat()
     val targetWidth = (decoded.width * scale).roundToInt().coerceAtLeast(1)
     val targetHeight = (decoded.height * scale).roundToInt().coerceAtLeast(1)
-    Bitmap.createScaledBitmap(decoded, targetWidth, targetHeight, true)
+    val scaled = Bitmap.createScaledBitmap(decoded, targetWidth, targetHeight, true)
+    if (scaled !== decoded) {
+        decoded.recycle()
+    }
+    scaled
 }

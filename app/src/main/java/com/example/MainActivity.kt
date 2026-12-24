@@ -197,6 +197,9 @@ fun NeonAiApp(
     val orderReceipts by viewModel.orderReceipts.collectAsStateWithLifecycle()
     val shopQuery by viewModel.shopQuery.collectAsStateWithLifecycle()
     val shopperState by viewModel.shopperState.collectAsStateWithLifecycle()
+    val liveFlightSearchState by viewModel.liveFlightSearchState.collectAsStateWithLifecycle()
+    val selectedLiveOffer by viewModel.selectedLiveOffer.collectAsStateWithLifecycle()
+    val liveFlightCheckoutState by viewModel.liveFlightCheckoutState.collectAsStateWithLifecycle()
     val backgroundExecutionEnabled by viewModel.backgroundExecutionEnabled.collectAsStateWithLifecycle()
     val backgroundTasks by viewModel.backgroundTasks.collectAsStateWithLifecycle()
 
@@ -235,6 +238,7 @@ fun NeonAiApp(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.syncBackgroundTasks()
+                viewModel.refreshPendingFlightOrderIfNeeded()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -266,7 +270,7 @@ fun NeonAiApp(
                 bottomBar = {
                     if (!useRail) {
                         NavigationBar(
-                            containerColor = CyberSurface.copy(alpha = 0.94f),
+                            containerColor = CyberSurface.copy(alpha = 0.96f),
                             tonalElevation = 0.dp,
                             modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
                         ) {
@@ -291,9 +295,9 @@ fun NeonAiApp(
                                         )
                                     },
                                     colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = ObsidianVoid,
-                                        selectedTextColor = NeonCyan,
-                                        indicatorColor = NeonCyan,
+                                        selectedIconColor = NeonCyan,
+                                        selectedTextColor = StarlightWhite,
+                                        indicatorColor = NeonCyan.copy(alpha = 0.16f),
                                         unselectedIconColor = MistSlate,
                                         unselectedTextColor = MistSlate
                                     ),
@@ -311,7 +315,7 @@ fun NeonAiApp(
                 ) {
                     if (useRail) {
                         NavigationRail(
-                            containerColor = CyberSurface.copy(alpha = 0.92f),
+                            containerColor = CyberSurface.copy(alpha = 0.96f),
                             contentColor = StarlightWhite,
                             modifier = Modifier
                                 .fillMaxHeight()
@@ -337,9 +341,9 @@ fun NeonAiApp(
                                         )
                                     },
                                     colors = NavigationRailItemDefaults.colors(
-                                        selectedIconColor = ObsidianVoid,
-                                        selectedTextColor = NeonCyan,
-                                        indicatorColor = NeonCyan,
+                                        selectedIconColor = NeonCyan,
+                                        selectedTextColor = StarlightWhite,
+                                        indicatorColor = NeonCyan.copy(alpha = 0.16f),
                                         unselectedIconColor = MistSlate,
                                         unselectedTextColor = MistSlate
                                     ),
@@ -441,6 +445,15 @@ fun NeonAiApp(
                                         snackbarHostState.showSnackbar(msg)
                                     }
                                 },
+                                isLiveFlightBackendConfigured = viewModel.isLiveFlightBackendConfigured,
+                                liveFlightSearchState = liveFlightSearchState,
+                                selectedLiveOffer = selectedLiveOffer,
+                                liveFlightCheckoutState = liveFlightCheckoutState,
+                                onSearchLiveFlights = viewModel::searchLiveFlights,
+                                onSelectLiveOffer = viewModel::selectLiveFlightOffer,
+                                onStartLiveCheckout = viewModel::startLiveFlightCheckout,
+                                onVerifyLiveOrder = { viewModel.verifyPendingFlightOrder() },
+                                onDismissLiveCheckoutState = viewModel::dismissLiveFlightCheckoutState,
                                 modifier = Modifier.weight(1f)
                             )
 

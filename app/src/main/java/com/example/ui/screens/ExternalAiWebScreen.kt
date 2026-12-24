@@ -61,10 +61,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.R
 import com.example.ai.ExternalAiHandoff
+import com.example.ai.ExternalAiPlatform
+import com.example.ui.components.GEMINI_LOGO_URL
 import com.example.ui.components.GPT_ASTRA_LOGO_URL
 import com.example.ui.components.META_AI_LOGO_THUMB_URL
 import com.example.ui.components.ModelLogoAvatar
 import com.example.ui.components.MuseAiLogoBadge
+import com.example.ui.components.platformAccent
+import com.example.ui.components.PlatformCouncilBadge
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
 import com.example.ui.theme.MistSlate
@@ -77,13 +81,20 @@ data class ExternalAiWebTarget(
     val title: String,
     val url: String,
     val copiedPrompt: String = "",
-    val isMetaAi: Boolean = true
+    val isMetaAi: Boolean = true,
+    val platform: ExternalAiPlatform? = null
 )
 
 val LocalOpenInAppWeb = compositionLocalOf<((ExternalAiWebTarget) -> Unit)?> { null }
 
-private val ALLOWED_WEB_HOST_SUFFIXES = listOf(
+internal val ALLOWED_WEB_HOST_SUFFIXES = listOf(
     "muse.ai",
+    "grok.com",
+    "x.ai",
+    "x.com",
+    "twitter.com",
+    "claude.ai",
+    "anthropic.com",
     "meta.ai",
     "meta.com",
     "facebook.com",
@@ -93,12 +104,13 @@ private val ALLOWED_WEB_HOST_SUFFIXES = listOf(
     "openai.com",
     "oaistatic.com",
     "oaiusercontent.com",
+    "gemini.google.com",
     "google.com",
     "gstatic.com",
     "apple.com"
 )
 
-private fun isAllowedInAppUrl(uri: Uri): Boolean {
+internal fun isAllowedInAppUrl(uri: Uri): Boolean {
     if (!uri.scheme.equals("https", ignoreCase = true)) return false
     val host = uri.host?.lowercase() ?: return false
     return ALLOWED_WEB_HOST_SUFFIXES.any { suffix ->
@@ -120,10 +132,18 @@ fun ExternalAiWebScreen(
     var isLoading by remember { mutableStateOf(true) }
     var loadErrorMessage by remember(target.url) { mutableStateOf<String?>(null) }
 
-    val accent = if (target.isMetaAi) NeonCyan else NeonMint
-    val logoUrl = if (target.isMetaAi) META_AI_LOGO_THUMB_URL else GPT_ASTRA_LOGO_URL
-    val displayHost = remember(currentUrl) {
-        Uri.parse(currentUrl).host?.removePrefix("www.") ?: if (target.isMetaAi) "meta.ai" else "chatgpt.com"
+    val accent = target.platform?.let { platformAccent(it) }
+        ?: if (target.isMetaAi) NeonCyan else NeonMint
+    val logoUrl = when (target.platform) {
+        ExternalAiPlatform.META_AI -> META_AI_LOGO_THUMB_URL
+        ExternalAiPlatform.CHATGPT -> GPT_ASTRA_LOGO_URL
+        ExternalAiPlatform.GEMINI -> GEMINI_LOGO_URL
+        else -> if (target.isMetaAi) META_AI_LOGO_THUMB_URL else GPT_ASTRA_LOGO_URL
+    }
+    val displayHost = remember(currentUrl, target.platform) {
+        Uri.parse(currentUrl).host?.removePrefix("www.")
+            ?: target.platform?.displayHost
+            ?: if (target.isMetaAi) "meta.ai" else "chatgpt.com"
     }
 
     val handleBack: () -> Unit = {
@@ -184,6 +204,8 @@ fun ExternalAiWebScreen(
 
                 if (target.title.contains("muse", ignoreCase = true)) {
                     MuseAiLogoBadge(size = 28.dp)
+                } else if (target.platform != null) {
+                    PlatformCouncilBadge(platform = target.platform, size = 28.dp)
                 } else {
                     ModelLogoAvatar(
                         logoUrl = logoUrl,
@@ -212,7 +234,11 @@ fun ExternalAiWebScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "$displayHost • Free web ($0)",
+                        text = if (target.platform != null) {
+                            "$displayHost • ${target.platform.developer}"
+                        } else {
+                            "$displayHost • Official web"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = accent,
                         maxLines = 1,

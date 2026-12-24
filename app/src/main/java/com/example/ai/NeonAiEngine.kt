@@ -445,15 +445,28 @@ class NeonAiEngine(
             val isFallbackAttempt = routingMode == RoutingMode.AUTO_FAILOVER &&
                 engine == EngineUsed.GEMINI_4_HYDROGEN
             val activeReason = if (isFallbackAttempt) "Switched automatically to Gemini 4 Hydrogen" else null
+            var lastEmitMs = 0L
+            var hasEmittedFinal = false
 
             chat.sendMessageStream(promptContent).collect { chunk ->
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
                     accumulated.append(delta)
-                    onChunkText(accumulated.toString(), engine, isFallbackAttempt, activeReason)
+                    val now = System.currentTimeMillis()
+                    if (lastEmitMs == 0L || now - lastEmitMs >= 60L) {
+                        lastEmitMs = now
+                        hasEmittedFinal = true
+                        onChunkText(accumulated.toString(), engine, isFallbackAttempt, activeReason)
+                    } else {
+                        hasEmittedFinal = false
+                    }
                 }
             }
-            accumulated.toString()
+            val finalText = accumulated.toString()
+            if (finalText.isNotEmpty() && !hasEmittedFinal) {
+                onChunkText(finalText, engine, isFallbackAttempt, activeReason)
+            }
+            finalText
         }
     }
 

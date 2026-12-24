@@ -57,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.example.R
+import com.example.ai.ExternalAiHandoff
 import com.example.model.CartItem
 import com.example.model.DemoFlightTicket
 import com.example.model.NeonOrderReceipt
@@ -403,7 +404,7 @@ fun NeonReceiptCard(receipt: NeonOrderReceipt) {
                             color = NeonMint
                         )
                         Text(
-                            text = formatNeonPrice(receipt.totalCents),
+                            text = formatCurrencyAmount(receipt.totalCents, receipt.currency),
                             style = MaterialTheme.typography.titleSmall.copy(
                                 fontFamily = JetBrainsMonoFontFamily
                             ),
@@ -416,9 +417,13 @@ fun NeonReceiptCard(receipt: NeonOrderReceipt) {
                         color = StarlightWhite
                     )
                     Text(
-                        text = "DEMO RECEIPT • ${receipt.cardNetwork} ${receipt.maskedLast4} (BIN ${receipt.binPrefix}) • ${receipt.timestamp}",
+                        text = when {
+                            receipt.isLiveVerified -> "LIVE VERIFIED RECEIPT • ${receipt.cardNetwork} • ${receipt.maskedLast4} • ${receipt.timestamp}"
+                            receipt.orderId.startsWith("AIR-") -> "SAVED AIRLINE RECORD • ${receipt.cardNetwork} • ${receipt.maskedLast4} • ${receipt.timestamp}"
+                            else -> "DEMO RECEIPT • ${receipt.cardNetwork} ${receipt.maskedLast4} (BIN ${receipt.binPrefix}) • ${receipt.timestamp}"
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = MistSlate
+                        color = if (receipt.isLiveVerified) NeonMint else MistSlate
                     )
                 }
             }
@@ -481,8 +486,16 @@ fun DemoBoardingPassCard(
     onOpenFullPass: () -> Unit
 ) {
     val context = LocalContext.current
-    val badgeColor = if (ticket.isBookedConfirmation) NeonMint else NeonAmber
-    val badgeText = if (ticket.isBookedConfirmation) "BOOKED PNR PASS" else "DEMO E-TICKET"
+    val badgeColor = when {
+        ticket.isLiveVerified -> NeonMint
+        ticket.isBookedConfirmation -> NeonCyan
+        else -> NeonAmber
+    }
+    val badgeText = when {
+        ticket.isLiveVerified -> "LIVE VERIFIED TICKET"
+        ticket.isBookedConfirmation -> "BOOKED PNR PASS"
+        else -> "DEMO E-TICKET"
+    }
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -627,10 +640,10 @@ fun DemoBoardingPassCard(
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = if (ticket.isBookedConfirmation) {
-                        "${ticket.ticketNumber} • Saved airline booking (verify gate with carrier)"
-                    } else {
-                        "${ticket.ticketNumber} • Sample pass (book on airline website for real ticket)"
+                    text = when {
+                        ticket.isLiveVerified -> "${ticket.ticketNumber} • Live verified airline ticket"
+                        ticket.isBookedConfirmation -> "${ticket.ticketNumber} • Saved airline booking (verify gate with carrier)"
+                        else -> "${ticket.ticketNumber} • Sample pass (book on airline website for real ticket)"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MistSlate
@@ -641,7 +654,7 @@ fun DemoBoardingPassCard(
                 ) {
                     if (ticket.officialCheckInUrl != null) {
                         OutlinedButton(
-                            onClick = { AirlineDirectory.openHttpsUrl(context, ticket.officialCheckInUrl) },
+                            onClick = { ExternalAiHandoff.launchCustomTabOrBrowser(context, ticket.officialCheckInUrl) },
                             border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.65f)),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonMint),
                             modifier = Modifier
@@ -731,4 +744,15 @@ private fun BoardingPassBarcode(seed: String) {
 }
 
 fun formatNeonPrice(cents: Int): String =
-    String.format(Locale.US, "$%.2f", cents / 100.0)
+    formatCurrencyAmount(cents, "USD")
+
+fun formatCurrencyAmount(cents: Int, currencyCode: String): String {
+    val cleanCode = currencyCode.trim().uppercase(Locale.US).ifEmpty { "USD" }
+    val amount = cents / 100.0
+    val formatted = runCatching {
+        val fmt = java.text.NumberFormat.getCurrencyInstance(Locale.US)
+        fmt.currency = java.util.Currency.getInstance(cleanCode)
+        fmt.format(amount)
+    }.getOrNull()
+    return formatted ?: String.format(Locale.US, "%s %.2f", cleanCode, amount)
+}

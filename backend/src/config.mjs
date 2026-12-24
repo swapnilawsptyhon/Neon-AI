@@ -1,0 +1,104 @@
+export function loadConfig(env = process.env) {
+  const port = parsePositiveInt(env.PORT, 8080, 1, 65535);
+  const publicBaseUrl = normalizeOptionalHttpsOrLocalBase(env.PUBLIC_BASE_URL || '');
+  const allowedOrigins = String(env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  return Object.freeze({
+    port,
+    host: env.HOST || '0.0.0.0',
+    nodeEnv: env.NODE_ENV || 'development',
+    publicBaseUrl,
+    allowedOrigins,
+    appReturnScheme: sanitizeAppScheme(env.APP_RETURN_SCHEME || ''),
+    orderStoreDir: String(env.ORDER_STORE_DIR || '').trim(),
+    backendClientToken: String(env.BACKEND_CLIENT_TOKEN || '').trim(),
+    adminApiToken: String(env.ADMIN_API_TOKEN || '').trim(),
+    rateLimitPerMinute: parsePositiveInt(env.RATE_LIMIT_PER_MINUTE, 60, 1, 10000),
+    offerCacheTtlMs: parsePositiveInt(env.OFFER_CACHE_TTL_MS, 15 * 60 * 1000, 30_000, 60 * 60 * 1000),
+    upstreamTimeoutMs: parsePositiveInt(env.UPSTREAM_TIMEOUT_MS, 15_000, 1_000, 60_000),
+    duffel: Object.freeze({
+      accessToken: String(env.DUFFEL_ACCESS_TOKEN || '').trim(),
+      baseUrl: normalizeUpstreamBase(env.DUFFEL_API_BASE_URL, 'https://api.duffel.com'),
+      version: String(env.DUFFEL_API_VERSION || 'v2').trim() || 'v2',
+      webhookSecret: String(env.DUFFEL_WEBHOOK_SECRET || '').trim(),
+    }),
+    stripe: Object.freeze({
+      secretKey: String(env.STRIPE_SECRET_KEY || '').trim(),
+      webhookSecret: String(env.STRIPE_WEBHOOK_SECRET || '').trim(),
+      baseUrl: normalizeUpstreamBase(env.STRIPE_API_BASE_URL, 'https://api.stripe.com'),
+      paymentMethodTypes: String(env.STRIPE_PAYMENT_METHOD_TYPES || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    }),
+    ai: Object.freeze({
+      grokApiKey: String(env.XAI_API_KEY || '').trim(),
+      grokModel: String(env.XAI_MODEL || 'grok-3-mini').trim(),
+      grokBaseUrl: normalizeUpstreamBase(env.XAI_API_BASE_URL, 'https://api.x.ai'),
+      claudeApiKey: String(env.ANTHROPIC_API_KEY || '').trim(),
+      claudeModel: String(env.ANTHROPIC_MODEL || 'claude-sonnet-4-20250514').trim(),
+      claudeBaseUrl: normalizeUpstreamBase(env.ANTHROPIC_API_BASE_URL, 'https://api.anthropic.com'),
+      openaiApiKey: String(env.OPENAI_API_KEY || '').trim(),
+      openaiModel: String(env.OPENAI_MODEL || 'gpt-4o-mini').trim(),
+      openaiBaseUrl: normalizeUpstreamBase(env.OPENAI_API_BASE_URL, 'https://api.openai.com'),
+      metaApiKey: String(env.META_AI_API_KEY || '').trim(),
+      metaModel: String(env.META_AI_MODEL || 'Llama-4-Maverick-17B-128E-Instruct-FP8').trim(),
+      metaBaseUrl: normalizeUpstreamBase(env.META_AI_BASE_URL, 'https://api.llama.com'),
+      geminiApiKey: String(env.GEMINI_API_KEY || '').trim(),
+      geminiModel: String(env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+      geminiBaseUrl: normalizeUpstreamBase(
+        env.GEMINI_API_BASE_URL,
+        'https://generativelanguage.googleapis.com'
+      ),
+    }),
+  });
+}
+
+function parsePositiveInt(raw, fallback, min, max) {
+  const parsed = Number.parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(parsed) || parsed < min || parsed > max) return fallback;
+  return parsed;
+}
+
+function normalizeUpstreamBase(raw, fallback) {
+  const value = String(raw || '').trim().replace(/\/+$/, '');
+  if (!value) return fallback;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'https:') return fallback;
+    if (parsed.username || parsed.password) return fallback;
+    return value;
+  } catch {
+    return fallback;
+  }
+}
+
+function normalizeOptionalHttpsOrLocalBase(raw) {
+  const value = String(raw || '').trim().replace(/\/+$/, '');
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    if (parsed.username || parsed.password) return '';
+    if (parsed.protocol === 'https:') return value;
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return value;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeAppScheme(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  return /^[a-z][a-z0-9+.-]{1,30}:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=-]*$/.test(value)
+    ? value
+    : '';
+}

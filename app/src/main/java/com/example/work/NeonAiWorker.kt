@@ -347,7 +347,7 @@ class NeonAiWorker(
             attachedImage = attachedImage,
             onStage = { stage ->
                 NeonBackgroundStore.updateTask(applicationContext, taskId) { current ->
-                    current.copy(pipelineStage = stage)
+                    if (current.pipelineStage == stage) current else current.copy(pipelineStage = stage)
                 }
             },
             onStatus = { engineUsed, isFallback, reason ->
@@ -355,16 +355,25 @@ class NeonAiWorker(
                     latestReason = reason
                 }
                 NeonBackgroundStore.updateTask(applicationContext, taskId) { current ->
-                    current.copy(
-                        activeEngine = engineUsed,
-                        fallbackTriggered = current.fallbackTriggered || isFallback,
-                        fallbackReason = reason ?: current.fallbackReason
-                    )
+                    val nextFallback = current.fallbackTriggered || isFallback
+                    val nextReason = reason ?: current.fallbackReason
+                    if (current.activeEngine == engineUsed &&
+                        current.fallbackTriggered == nextFallback &&
+                        current.fallbackReason == nextReason
+                    ) {
+                        current
+                    } else {
+                        current.copy(
+                            activeEngine = engineUsed,
+                            fallbackTriggered = nextFallback,
+                            fallbackReason = nextReason
+                        )
+                    }
                 }
             },
             onPartial = { partial, engineUsed, isFallback, reason ->
                 val now = System.currentTimeMillis()
-                if (now - lastPartialPersistMs >= 250L) {
+                if (lastPartialPersistMs == 0L || now - lastPartialPersistMs >= 180L) {
                     lastPartialPersistMs = now
                     NeonBackgroundStore.updateTask(applicationContext, taskId) { current ->
                         current.copy(

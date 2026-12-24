@@ -35,6 +35,13 @@ class NeonAiWorkerTest {
     private lateinit var context: Context
     private val originalFactory = NeonAiWorker.runnerFactory
     private val originalCatalogProvider = NeonAiWorker.catalogProvider
+    private val createdViewModels = mutableListOf<NeonViewModel>()
+
+    private fun newTestViewModel(): NeonViewModel {
+        return NeonViewModel(engine = NeonAiEngine(logWarn = { _, _ -> })).also {
+            createdViewModels.add(it)
+        }
+    }
 
     @Before
     fun setUp() {
@@ -45,6 +52,8 @@ class NeonAiWorkerTest {
 
     @After
     fun tearDown() {
+        createdViewModels.forEach { it.detachBackgroundObserver() }
+        createdViewModels.clear()
         NeonAiWorker.runnerFactory = originalFactory
         NeonAiWorker.catalogProvider = originalCatalogProvider
         NeonBackgroundStore.clearAll(context)
@@ -154,7 +163,7 @@ class NeonAiWorkerTest {
         assertEquals("Completed via WorkManager with Gemini 4 Hydrogen backup ready.", saved.resultText)
 
         // Simulate user returning from another app/website into a fresh ViewModel
-        val vm = NeonViewModel(engine = NeonAiEngine(logWarn = { _, _ -> }))
+        val vm = newTestViewModel()
         vm.attachApplicationContext(context)
 
         assertEquals(ChatStreamState.Idle, vm.chatStreamState.value)
@@ -255,7 +264,7 @@ class NeonAiWorkerTest {
             .build()
         assertEquals(ListenableWorker.Result.success(), shopWorker.doWork())
 
-        val vm = NeonViewModel(engine = NeonAiEngine(logWarn = { _, _ -> }))
+        val vm = newTestViewModel()
         vm.attachApplicationContext(context)
 
         val labSuccess = vm.labUiState.value as LabUiState.Success
@@ -312,7 +321,7 @@ class NeonAiWorkerTest {
         val result = worker.doWork()
         assertEquals(ListenableWorker.Result.failure(), result)
 
-        val vm = NeonViewModel(engine = NeonAiEngine(logWarn = { _, _ -> }))
+        val vm = newTestViewModel()
         vm.attachApplicationContext(context)
 
         val error = vm.chatStreamState.value as ChatStreamState.Error

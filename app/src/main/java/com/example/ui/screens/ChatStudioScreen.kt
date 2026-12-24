@@ -32,16 +32,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
@@ -49,10 +54,14 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +75,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
@@ -74,7 +84,8 @@ import com.example.model.ChatStreamState
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.StarterPrompt
-import com.example.ui.components.ModelLogoTrioOverlap
+import com.example.ui.components.ExternalAiHandoffRow
+import com.example.ui.components.MetaAiOrb
 import com.example.ui.components.NeonAccessQuotaBanner
 import com.example.ui.components.NeonConnectingCard
 import com.example.ui.components.NeonErrorBanner
@@ -84,6 +95,9 @@ import com.example.ui.components.StudioModelLineupCard
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
 import com.example.ui.theme.CyberSurfaceHigh
+import com.example.ui.theme.MetaBlueBright
+import com.example.ui.theme.MetaBlueDeep
+import com.example.ui.theme.MetaVioletGlow
 import com.example.ui.theme.MistSlate
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.NeonMagenta
@@ -127,10 +141,26 @@ fun ChatStudioScreen(
     }
 
     val isBusy = streamState is ChatStreamState.Connecting || streamState is ChatStreamState.Streaming
+    val scope = rememberCoroutineScope()
+    val hasStreamCard = streamState !is ChatStreamState.Idle
+    val targetBottomIndex = (messages.size + if (hasStreamCard) 1 else 0).coerceAtLeast(0)
+    val isNearBottom by remember {
+        derivedStateOf {
+            val layoutInfo = listState.layoutInfo
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            layoutInfo.totalItemsCount == 0 || lastVisible >= layoutInfo.totalItemsCount - 2
+        }
+    }
+    val streamStageKey = when (streamState) {
+        is ChatStreamState.Connecting -> "connecting_${streamState.pipelineStage.name}"
+        is ChatStreamState.Streaming -> "streaming_${streamState.partialText.length / 120}"
+        is ChatStreamState.Error -> "error_${streamState.message}"
+        ChatStreamState.Idle -> "idle"
+    }
 
-    LaunchedEffect(messages.size, streamState) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(messages.size, streamStageKey) {
+        if ((messages.isNotEmpty() || hasStreamCard) && isNearBottom) {
+            listState.scrollToItem(targetBottomIndex)
         }
     }
 
@@ -147,14 +177,15 @@ fun ChatStudioScreen(
         ) {
             // Persona quick bar
             LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(NeonPersona.entries) { persona ->
+                items(NeonPersona.entries, key = { it.id }) { persona ->
                     val isSelected = persona == selectedPersona
                     FilterChip(
                         selected = isSelected,
                         onClick = { onSelectPersona(persona) },
+                        shape = RoundedCornerShape(50),
                         label = {
                             Text(
                                 text = persona.title,
@@ -162,16 +193,16 @@ fun ChatStudioScreen(
                             )
                         },
                         colors = FilterChipDefaults.filterChipColors(
-                            containerColor = CyberSurfaceElevated.copy(alpha = 0.8f),
+                            containerColor = CyberSurfaceElevated,
                             labelColor = MistSlate,
-                            selectedContainerColor = NeonCyan.copy(alpha = 0.16f),
-                            selectedLabelColor = NeonCyan
+                            selectedContainerColor = NeonCyan.copy(alpha = 0.18f),
+                            selectedLabelColor = StarlightWhite
                         ),
                         border = FilterChipDefaults.filterChipBorder(
                             enabled = true,
                             selected = isSelected,
                             borderColor = SubtleOutline,
-                            selectedBorderColor = NeonCyan.copy(alpha = 0.7f)
+                            selectedBorderColor = NeonCyan.copy(alpha = 0.65f)
                         ),
                         modifier = Modifier.testTag("persona_chip_${persona.id}")
                     )
@@ -183,9 +214,12 @@ fun ChatStudioScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    item {
+                        NeonHeroBannerCard()
+                    }
                     if (membershipTier == NeonMembershipTier.FREE) {
                         item {
                             NeonAccessQuotaBanner(
@@ -196,79 +230,113 @@ fun ChatStudioScreen(
                         }
                     }
                     item {
-                        NeonHeroBannerCard()
-                    }
-                    item {
-                        StudioModelLineupCard(onModelClick = onOpenEngine)
-                    }
-                    item {
                         Text(
-                            text = "INSTANT LAUNCH PROMPTS",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = NeonCyan,
-                            modifier = Modifier.padding(top = 4.dp)
+                            text = "Try asking",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MistSlate,
+                            modifier = Modifier.padding(top = 6.dp, start = 4.dp)
                         )
                     }
-                    itemsIndexed(starterPrompts) { index, starter ->
+                    itemsIndexed(
+                        items = starterPrompts,
+                        key = { _, starter -> "starter_${starter.title}" },
+                        contentType = { _, _ -> "starter" }
+                    ) { index, starter ->
                         StarterPromptCard(
                             starter = starter,
                             onClick = { onLaunchStarter(starter) },
                             modifier = Modifier.testTag("starter_card_$index")
                         )
                     }
+                    item {
+                        StudioModelLineupCard(onModelClick = onOpenEngine)
+                    }
                     item { Spacer(modifier = Modifier.height(8.dp)) }
                 }
             } else {
-                LazyColumn(
-                    state = listState,
+                Box(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .fillMaxWidth()
                 ) {
-                    items(messages, key = { it.id }) { msg ->
-                        NeonMessageBubble(
-                            message = msg,
-                            onCopied = onCopied
-                        )
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(
+                            items = messages,
+                            key = { it.id },
+                            contentType = { if (it.isUser) "user_msg" else "assistant_msg" }
+                        ) { msg ->
+                            NeonMessageBubble(
+                                message = msg,
+                                onCopied = onCopied
+                            )
+                        }
+
+                        when (streamState) {
+                            is ChatStreamState.Connecting -> {
+                                item(key = "connecting_card", contentType = "connecting") {
+                                    NeonConnectingCard(
+                                        targetEngine = streamState.targetEngine,
+                                        pipelineStage = streamState.pipelineStage
+                                    )
+                                }
+                            }
+
+                            is ChatStreamState.Streaming -> {
+                                item(key = "streaming_card", contentType = "streaming") {
+                                    NeonStreamingBubble(
+                                        partialText = streamState.partialText,
+                                        activeEngine = streamState.activeEngine,
+                                        fallbackTriggered = streamState.fallbackTriggered,
+                                        fallbackReason = streamState.fallbackReason
+                                    )
+                                }
+                            }
+
+                            is ChatStreamState.Error -> {
+                                item(key = "error_banner", contentType = "error") {
+                                    NeonErrorBanner(
+                                        message = streamState.message,
+                                        canRetry = streamState.canRetry,
+                                        onRetry = onRetry
+                                    )
+                                }
+                            }
+
+                            ChatStreamState.Idle -> Unit
+                        }
+
+                        item(key = "bottom_spacer") { Spacer(modifier = Modifier.height(6.dp)) }
                     }
 
-                    when (streamState) {
-                        is ChatStreamState.Connecting -> {
-                            item(key = "connecting_card") {
-                                NeonConnectingCard(
-                                    targetEngine = streamState.targetEngine,
-                                    pipelineStage = streamState.pipelineStage
-                                )
-                            }
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !isNearBottom && messages.isNotEmpty(),
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 16.dp, bottom = 12.dp)
+                    ) {
+                        SmallFloatingActionButton(
+                            onClick = {
+                                scope.launch {
+                                    listState.animateScrollToItem(targetBottomIndex)
+                                }
+                            },
+                            containerColor = CyberSurfaceElevated.copy(alpha = 0.95f),
+                            contentColor = NeonCyan,
+                            modifier = Modifier.testTag("jump_to_latest_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ArrowDownward,
+                                contentDescription = "Jump to latest message"
+                            )
                         }
-
-                        is ChatStreamState.Streaming -> {
-                            item(key = "streaming_card") {
-                                NeonStreamingBubble(
-                                    partialText = streamState.partialText,
-                                    activeEngine = streamState.activeEngine,
-                                    fallbackTriggered = streamState.fallbackTriggered,
-                                    fallbackReason = streamState.fallbackReason
-                                )
-                            }
-                        }
-
-                        is ChatStreamState.Error -> {
-                            item(key = "error_banner") {
-                                NeonErrorBanner(
-                                    message = streamState.message,
-                                    canRetry = streamState.canRetry,
-                                    onRetry = onRetry
-                                )
-                            }
-                        }
-
-                        ChatStreamState.Idle -> Unit
                     }
-
-                    item { Spacer(modifier = Modifier.height(6.dp)) }
                 }
             }
 
@@ -300,25 +368,26 @@ fun ChatStudioScreen(
                 }
             }
 
-            // Bottom Composer Dock
+            // Floating Meta AI-style pill composer
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                shape = RoundedCornerShape(24.dp),
-                color = CyberSurfaceElevated.copy(alpha = 0.94f),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(30.dp),
+                color = CyberSurfaceElevated,
                 border = BorderStroke(
                     width = 1.dp,
-                    brush = Brush.horizontalGradient(
-                        listOf(
-                            NeonCyan.copy(alpha = 0.5f),
-                            Ultraviolet.copy(alpha = 0.4f),
-                            NeonMagenta.copy(alpha = 0.5f)
-                        )
-                    )
+                    color = if (draftPrompt.isNotBlank()) NeonCyan.copy(alpha = 0.65f) else SubtleOutline
                 )
             ) {
-                Column(modifier = Modifier.padding(8.dp)) {
+                Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+                    AnimatedVisibility(visible = draftPrompt.trim().length >= 4) {
+                        ExternalAiHandoffRow(
+                            text = draftPrompt,
+                            labelPrefix = "Ask AI Council for help with your draft:",
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                    }
                     if (attachedImageUri != null || attachedBitmap != null) {
                         Box(
                             modifier = Modifier
@@ -348,17 +417,23 @@ fun ChatStudioScreen(
                                 onClick = onClearImage,
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .size(28.dp)
-                                    .clip(CircleShape)
-                                    .background(ObsidianVoid.copy(alpha = 0.8f))
+                                    .minimumInteractiveComponentSize()
                                     .testTag("remove_image_button")
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = stringResource(R.string.cd_remove_image),
-                                    tint = StarlightWhite,
-                                    modifier = Modifier.size(16.dp)
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .background(ObsidianVoid.copy(alpha = 0.85f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = stringResource(R.string.cd_remove_image),
+                                        tint = StarlightWhite,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -421,32 +496,41 @@ fun ChatStudioScreen(
                         )
 
                         val canSend = !isBusy && (draftPrompt.isNotBlank() || attachedBitmap != null)
-                        Box(
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    brush = if (canSend) {
-                                        Brush.linearGradient(listOf(NeonCyan, NeonMagenta))
-                                    } else {
-                                        Brush.linearGradient(listOf(CyberSurfaceHigh, CyberSurfaceHigh))
-                                    }
-                                )
-                                .clickable(enabled = canSend) {
+                        IconButton(
+                            onClick = {
+                                if (canSend) {
                                     val toSend = draftPrompt
                                     draftPrompt = ""
                                     onSendPrompt(toSend)
                                 }
-                                .testTag("send_message_button"),
-                            contentAlignment = Alignment.Center
+                            },
+                            enabled = canSend,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("send_message_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Send,
-                                contentDescription = stringResource(R.string.send_message),
-                                tint = if (canSend) ObsidianVoid else MistSlate.copy(alpha = 0.4f),
-                                modifier = Modifier.size(20.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        brush = if (canSend) {
+                                            Brush.linearGradient(
+                                                listOf(MetaBlueDeep, MetaBlueBright, MetaVioletGlow)
+                                            )
+                                        } else {
+                                            Brush.linearGradient(listOf(CyberSurfaceHigh, CyberSurfaceHigh))
+                                        }
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = stringResource(R.string.send_message),
+                                    tint = if (canSend) StarlightWhite else MistSlate.copy(alpha = 0.45f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -457,95 +541,31 @@ fun ChatStudioScreen(
 
 @Composable
 private fun NeonHeroBannerCard() {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        color = CyberSurface,
-        border = BorderStroke(
-            width = 1.dp,
-            brush = Brush.linearGradient(
-                listOf(
-                    NeonCyan.copy(alpha = 0.65f),
-                    Ultraviolet.copy(alpha = 0.5f),
-                    NeonMagenta.copy(alpha = 0.65f)
-                )
-            )
-        )
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 24.dp, bottom = 14.dp, start = 12.dp, end = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(196.dp)
+        MetaAiOrb(size = 80.dp, showGlow = true)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.img_neon_hero_1797298814272),
-                contentDescription = stringResource(R.string.cd_hero_banner),
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
+            Text(
+                text = stringResource(R.string.hero_headline),
+                style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
+                color = StarlightWhite,
+                textAlign = TextAlign.Center
             )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                ObsidianVoid.copy(alpha = 0.35f),
-                                ObsidianVoid.copy(alpha = 0.88f)
-                            )
-                        )
-                    )
+            Text(
+                text = stringResource(R.string.hero_description),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MistSlate,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.widthIn(max = 320.dp)
             )
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = ObsidianVoid.copy(alpha = 0.72f),
-                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.6f))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.AutoAwesome,
-                                contentDescription = null,
-                                tint = NeonCyan,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = stringResource(R.string.hero_badge),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = NeonCyan
-                            )
-                        }
-                    }
-
-                    ModelLogoTrioOverlap(avatarSize = 22.dp, borderWidth = 1.dp)
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = stringResource(R.string.hero_headline),
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = StarlightWhite
-                    )
-                    Text(
-                        text = stringResource(R.string.hero_description),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MistSlate
-                    )
-                }
-            }
         }
     }
 }
@@ -560,34 +580,27 @@ private fun StarterPromptCard(
         modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(18.dp),
-        color = CyberSurfaceElevated.copy(alpha = 0.86f),
-        border = BorderStroke(1.dp, SubtleOutline)
+        shape = RoundedCornerShape(20.dp),
+        color = CyberSurfaceElevated,
+        border = BorderStroke(0.75.dp, SubtleOutline)
     ) {
         Row(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(
-                        Brush.linearGradient(
-                            listOf(
-                                NeonCyan.copy(alpha = 0.18f),
-                                NeonMagenta.copy(alpha = 0.18f)
-                            )
-                        )
-                    ),
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(NeonCyan.copy(alpha = 0.14f)),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Outlined.AutoAwesome,
                     contentDescription = null,
                     tint = NeonCyan,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
@@ -606,7 +619,7 @@ private fun StarterPromptCard(
             Text(
                 text = starter.persona.title,
                 style = MaterialTheme.typography.labelSmall,
-                color = NeonMagenta
+                color = NeonCyan
             )
         }
     }

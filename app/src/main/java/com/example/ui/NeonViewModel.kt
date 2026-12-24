@@ -32,6 +32,15 @@ import com.example.model.StarterPrompt
 import com.example.model.StudioTab
 import com.example.model.TelemetryEvent
 import com.example.travel.AirlineDirectory
+import com.example.travel.FlightBookingClient
+import com.example.travel.FlightSearchRequest
+import com.example.travel.HostedCheckoutSession
+import com.example.travel.LiveFlightCheckoutUiState
+import com.example.travel.LiveFlightOffer
+import com.example.travel.LiveFlightOrderStatus
+import com.example.travel.LiveFlightResult
+import com.example.travel.LiveFlightSearchUiState
+import com.example.travel.TravelerDetails
 import com.example.work.BackgroundHistoryTurn
 import com.example.work.BackgroundTaskRecord
 import com.example.work.BackgroundTaskStatus
@@ -56,7 +65,8 @@ private const val TAG = "NeonViewModel"
 
 class NeonViewModel(
     private val engine: NeonAiEngine = NeonAiEngine(),
-    private val pipeline: TriModelPipeline = TriModelPipeline()
+    private val pipeline: TriModelPipeline = TriModelPipeline(),
+    private val flightBookingClient: FlightBookingClient = FlightBookingClient()
 ) : ViewModel() {
 
     private var appContext: Context? = null
@@ -237,6 +247,20 @@ class NeonViewModel(
     private val _shopperState = MutableStateFlow<NeonShopperState>(NeonShopperState.Idle)
     val shopperState: StateFlow<NeonShopperState> = _shopperState.asStateFlow()
 
+    val isLiveFlightBackendConfigured: Boolean
+        get() = flightBookingClient.isConfigured
+
+    private val _liveFlightSearchState = MutableStateFlow<LiveFlightSearchUiState>(LiveFlightSearchUiState.Idle)
+    val liveFlightSearchState: StateFlow<LiveFlightSearchUiState> = _liveFlightSearchState.asStateFlow()
+
+    private val _selectedLiveOffer = MutableStateFlow<LiveFlightOffer?>(null)
+    val selectedLiveOffer: StateFlow<LiveFlightOffer?> = _selectedLiveOffer.asStateFlow()
+
+    private val _liveFlightCheckoutState = MutableStateFlow<LiveFlightCheckoutUiState>(LiveFlightCheckoutUiState.Idle)
+    val liveFlightCheckoutState: StateFlow<LiveFlightCheckoutUiState> = _liveFlightCheckoutState.asStateFlow()
+
+    private var pendingFlightOrderId: String? = null
+
     private val _lastFailedPrompt = MutableStateFlow<Pair<String, Bitmap?>?>(null)
 
     private val modelHistory = mutableListOf<Content>()
@@ -286,6 +310,11 @@ class NeonViewModel(
             }
         }
         syncBackgroundTasks()
+    }
+
+    internal fun detachBackgroundObserver() {
+        backgroundObserverJob?.cancel()
+        backgroundObserverJob = null
     }
 
     fun setBackgroundExecutionEnabled(enabled: Boolean) {
@@ -1077,6 +1106,180 @@ class NeonViewModel(
             binPrefix = carrier.code,
             timestamp = currentTimestamp(),
             flightTickets = listOf(ticket)
+        )
+        _orderReceipts.value = listOf(receipt) + _orderReceipts.value.take(19)
+    }
+
+    fun searchLiveFlights(request: FlightSearchRequest) {
+        if (!flightBookingClient.isConfigured) {
+            _liveFlightSearchState.value = LiveFlightSearchUiState.Error(FlightBookingClient.NOT_CONFIGURED_MESSAGE)
+            return
+        }
+        _selectedLiveOffer.value = null
+        _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Idle
+        _liveFlightSearchState.value = LiveFlightSearchUiState.Searching
+        viewModelScope.launch {
+            when (val result = flightBookingClient.searchOffers(request)) {
+                is LiveFlightResult.Success -> {
+                    _liveFlightSearchState.value = if (result.data.isEmpty()) {
+                        LiveFlightSearchUiState.Empty("No live bookable fares matched that route and date.")
+                    } else {
+                        LiveFlightSearchUiState.OffersLoaded(result.data)
+                    }
+                }
+                is LiveFlightResult.NotConfigured -> {
+                    _liveFlightSearchState.value = LiveFlightSearchUiState.Error(result.message)
+                }
+                is LiveFlightResult.Failure -> {
+                    _liveFlightSearchState.value = LiveFlightSearchUiState.Error(result.message)
+                }
+            }
+        }
+    }
+
+    fun selectLiveFlightOffer(offer: LiveFlightOffer?) {
+        _selectedLiveOffer.value = offer
+        if (offer != null && _liveFlightCheckoutState.value !is LiveFlightCheckoutUiState.ReadyToVerify) {
+            _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Idle
+        }
+    }
+
+    fun startLiveFlightCheckout(
+        offer: LiveFlightOffer,
+        traveler: TravelerDetails,
+        onLaunchCheckoutUrl: (HostedCheckoutSession) -> Unit
+    ) {
+        if (!offer.checkoutSupported) {
+            _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(
+                "This offer does not support hosted in-app checkout. Book directly on the airline site."
+            )
+            return
+        }
+        _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.CreatingSession
+        viewModelScope.launch {
+            when (val result = flightBookingClient.createCheckoutSession(offer.offerId, traveler)) {
+                is LiveFlightResult.Success -> {
+                    val session = result.data
+                    pendingFlightOrderId = session.orderId
+                    _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.ReadyToVerify(
+                        session = session,
+                        message = "Complete payment securely in the checkout tab, then return to verify your airline PNR."
+                    )
+                    onLaunchCheckoutUrl(session)
+                }
+                is LiveFlightResult.NotConfigured -> {
+                    _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(result.message)
+                }
+                is LiveFlightResult.Failure -> {
+                    _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(result.message)
+                }
+            }
+        }
+    }
+
+    fun verifyPendingFlightOrder(explicitOrderId: String? = null) {
+        val targetOrderId = explicitOrderId ?: pendingFlightOrderId ?: return
+        _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.VerifyingOrder
+        viewModelScope.launch {
+            when (val result = flightBookingClient.getOrderStatus(targetOrderId)) {
+                is LiveFlightResult.Success -> {
+                    val order = result.data
+                    when (order.status) {
+                        LiveFlightOrderStatus.TICKETED -> {
+                            pendingFlightOrderId = null
+                            _selectedLiveOffer.value = null
+                            _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Confirmed(order)
+                            saveVerifiedLiveFlightOrder(order)
+                        }
+                        LiveFlightOrderStatus.PENDING_PAYMENT,
+                        LiveFlightOrderStatus.PAID_ISSUING -> {
+                            pendingFlightOrderId = order.orderId
+                            val currentSession = HostedCheckoutSession(
+                                orderId = order.orderId,
+                                offerId = "",
+                                checkoutUrl = "",
+                                amountCents = order.amountPaidCents,
+                                currency = order.currency,
+                                status = order.status
+                            )
+                            _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.ReadyToVerify(
+                                session = currentSession,
+                                message = order.statusMessage.ifBlank { "${order.status.label}. Check again in a moment." }
+                            )
+                        }
+                        LiveFlightOrderStatus.FAILED,
+                        LiveFlightOrderStatus.EXPIRED,
+                        LiveFlightOrderStatus.CANCELLED -> {
+                            pendingFlightOrderId = null
+                            _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(
+                                order.statusMessage.ifBlank { "Order ${order.orderId}: ${order.status.label}." }
+                            )
+                        }
+                    }
+                }
+                is LiveFlightResult.NotConfigured -> {
+                    _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(result.message)
+                }
+                is LiveFlightResult.Failure -> {
+                    _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Error(result.message)
+                }
+            }
+        }
+    }
+
+    fun refreshPendingFlightOrderIfNeeded() {
+        val orderId = pendingFlightOrderId ?: return
+        val current = _liveFlightCheckoutState.value
+        if (current is LiveFlightCheckoutUiState.ReadyToVerify) {
+            verifyPendingFlightOrder(orderId)
+        }
+    }
+
+    fun dismissLiveFlightCheckoutState() {
+        if (_liveFlightCheckoutState.value !is LiveFlightCheckoutUiState.VerifyingOrder &&
+            _liveFlightCheckoutState.value !is LiveFlightCheckoutUiState.CreatingSession
+        ) {
+            _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.Idle
+        }
+    }
+
+    private fun saveVerifiedLiveFlightOrder(order: com.example.travel.LiveFlightOrder) {
+        val receiptId = "LIVE-${order.pnrCode.ifBlank { order.orderId }}"
+        if (_orderReceipts.value.any { it.orderId == receiptId }) return
+        val carrier = AirlineDirectory.findByCode(order.carrierCode)
+        val ticket = DemoFlightTicket(
+            ticketNumber = order.eTicketNumber.ifBlank { "${order.carrierCode}-ORD-${order.orderId}" },
+            pnrCode = order.pnrCode.ifBlank { order.orderId },
+            passengerName = order.passengerName.ifBlank { "Passenger" },
+            airlineName = order.carrierName.ifBlank { carrier.name },
+            flightNumber = order.flightNumber.ifBlank { "${order.carrierCode} Flight" },
+            originCode = order.originCode,
+            originCity = order.originCode,
+            destCode = order.destCode,
+            destCity = order.destCode,
+            departureDate = order.departureDate,
+            departureTime = order.departureTime.ifBlank { "Scheduled" },
+            arrivalTime = order.arrivalTime.ifBlank { "Confirmed" },
+            boardingTime = "See Airline",
+            terminal = "Check",
+            gate = "Airline",
+            seat = "Assigned",
+            cabinClass = order.cabinClass,
+            isBookedConfirmation = true,
+            isLiveVerified = true,
+            officialCheckInUrl = order.checkInUrl ?: carrier.checkInUrl
+        )
+        val receipt = NeonOrderReceipt(
+            orderId = receiptId,
+            itemsSummary = "${ticket.airlineName} ${ticket.flightNumber} (${order.originCode} → ${order.destCode})",
+            totalCents = order.amountPaidCents,
+            cardNetwork = order.paymentMethodSummary,
+            maskedLast4 = "PNR ${ticket.pnrCode}",
+            binPrefix = order.carrierCode,
+            timestamp = currentTimestamp(),
+            flightTickets = listOf(ticket),
+            isLiveVerified = true,
+            currency = order.currency
         )
         _orderReceipts.value = listOf(receipt) + _orderReceipts.value.take(19)
     }

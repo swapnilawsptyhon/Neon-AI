@@ -20,6 +20,16 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val flightBackendUrl = (
+      System.getenv("FLIGHT_BACKEND_BASE_URL")
+        ?: (project.findProperty("FLIGHT_BACKEND_BASE_URL") as? String)
+        ?: ""
+      ).trim()
+    val escapedFlightBackendUrl = flightBackendUrl
+      .replace("\\", "\\\\")
+      .replace("\"", "\\\"")
+    buildConfigField("String", "FLIGHT_BACKEND_BASE_URL", "\"$escapedFlightBackendUrl\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

@@ -97,6 +97,7 @@ data class DemoFlightTicket(
     val seat: String,
     val cabinClass: String,
     val isBookedConfirmation: Boolean = false,
+    val isLiveVerified: Boolean = false,
     val officialCheckInUrl: String? = null
 )
 
@@ -124,7 +125,9 @@ data class NeonOrderReceipt(
     val maskedLast4: String,
     val binPrefix: String,
     val timestamp: String,
-    val flightTickets: List<DemoFlightTicket> = emptyList()
+    val flightTickets: List<DemoFlightTicket> = emptyList(),
+    val isLiveVerified: Boolean = false,
+    val currency: String = "USD"
 )
 
 enum class PipelineStage(val stepNumber: Int, val label: String, val detail: String) {

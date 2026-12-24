@@ -41,6 +41,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.ai.ExternalAiHandoff
 import com.example.travel.AirlineDirectory
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
@@ -382,7 +383,7 @@ fun NeonFlightBuilderCard(
                         cabinClass = selectedCabin,
                         carrierCode = selectedCarrier.code
                     )
-                    if (!AirlineDirectory.openHttpsUrl(context, url)) {
+                    if (!ExternalAiHandoff.launchCustomTabOrBrowser(context, url)) {
                         errorMessage = "No web browser available to open Google Flights."
                     }
                 },
@@ -411,7 +412,7 @@ fun NeonFlightBuilderCard(
             ) {
                 OutlinedButton(
                     onClick = {
-                        if (!AirlineDirectory.openHttpsUrl(context, selectedCarrier.bookingUrl)) {
+                        if (!ExternalAiHandoff.launchCustomTabOrBrowser(context, selectedCarrier.bookingUrl)) {
                             errorMessage = "No browser available to open ${selectedCarrier.name}."
                         }
                     },
@@ -427,7 +428,7 @@ fun NeonFlightBuilderCard(
 
                 OutlinedButton(
                     onClick = {
-                        if (!AirlineDirectory.openHttpsUrl(context, selectedCarrier.checkInUrl)) {
+                        if (!ExternalAiHandoff.launchCustomTabOrBrowser(context, selectedCarrier.checkInUrl)) {
                             errorMessage = "No browser available to open ${selectedCarrier.name} check-in."
                         }
                     },

@@ -64,6 +64,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.ai.ExternalAiHandoff
 import com.example.model.CartItem
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonOrderReceipt
@@ -72,6 +73,13 @@ import com.example.model.NeonShopCategory
 import com.example.model.NeonShopperState
 import com.example.model.SavedCard
 import com.example.travel.AirlineDirectory
+import com.example.travel.FlightSearchRequest
+import com.example.travel.HostedCheckoutSession
+import com.example.travel.LiveFlightCheckoutUiState
+import com.example.travel.LiveFlightOffer
+import com.example.travel.LiveFlightSearchUiState
+import com.example.travel.TravelerDetails
+import com.example.ui.components.LiveFlightBookingCard
 import com.example.ui.components.NeonCheckoutPane
 import com.example.ui.components.NeonEngineBadge
 import com.example.ui.components.NeonErrorBanner
@@ -131,6 +139,15 @@ fun NeonShopScreen(
     onOpenCheckout: (Boolean) -> Unit,
     onCompleteCheckout: () -> Boolean,
     onPurchaseCompleted: (String) -> Unit,
+    isLiveFlightBackendConfigured: Boolean = false,
+    liveFlightSearchState: LiveFlightSearchUiState = LiveFlightSearchUiState.Idle,
+    selectedLiveOffer: LiveFlightOffer? = null,
+    liveFlightCheckoutState: LiveFlightCheckoutUiState = LiveFlightCheckoutUiState.Idle,
+    onSearchLiveFlights: (FlightSearchRequest) -> Unit = {},
+    onSelectLiveOffer: (LiveFlightOffer?) -> Unit = {},
+    onStartLiveCheckout: (LiveFlightOffer, TravelerDetails, (HostedCheckoutSession) -> Unit) -> Unit = { _, _, _ -> },
+    onVerifyLiveOrder: () -> Unit = {},
+    onDismissLiveCheckoutState: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(enabled = isCheckoutOpen) {
@@ -327,6 +344,20 @@ fun NeonShopScreen(
                     if (selectedCategory == NeonShopCategory.FLIGHTS ||
                         (selectedCategory == NeonShopCategory.ALL && quickComposer == QuickComposerMode.CUSTOM_FLIGHT)
                     ) {
+                        item(key = "live_flight_booking_card") {
+                            LiveFlightBookingCard(
+                                isBackendConfigured = isLiveFlightBackendConfigured,
+                                searchState = liveFlightSearchState,
+                                selectedOffer = selectedLiveOffer,
+                                checkoutState = liveFlightCheckoutState,
+                                onSearchOffers = onSearchLiveFlights,
+                                onSelectOffer = onSelectLiveOffer,
+                                onStartCheckout = onStartLiveCheckout,
+                                onVerifyOrder = onVerifyLiveOrder,
+                                onDismissCheckoutState = onDismissLiveCheckoutState,
+                                onFeedback = onPurchaseCompleted
+                            )
+                        }
                         item(key = "custom_flight_composer") {
                             NeonFlightBuilderCard(
                                 onAddCustomFlight = onAddCustomFlight,
@@ -350,7 +381,7 @@ fun NeonShopScreen(
                     if (orderReceipts.isNotEmpty()) {
                         item {
                             Text(
-                                text = "RECEIPTS & DEMO FLIGHT TICKETS",
+                                text = "RECEIPTS & FLIGHT TICKETS",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = NeonMint,
                                 modifier = Modifier.padding(top = 4.dp)
@@ -828,7 +859,7 @@ private fun NeonProductCard(
                                     cabinClass = flight.cabinClass,
                                     carrierCode = flight.airlineCode
                                 )
-                                AirlineDirectory.openHttpsUrl(context, url)
+                                ExternalAiHandoff.launchCustomTabOrBrowser(context, url)
                             },
                             border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.5f)),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonCyan),
@@ -837,7 +868,7 @@ private fun NeonProductCard(
                             Text("Live Search")
                         }
                         OutlinedButton(
-                            onClick = { AirlineDirectory.openHttpsUrl(context, carrier.bookingUrl) },
+                            onClick = { ExternalAiHandoff.launchCustomTabOrBrowser(context, carrier.bookingUrl) },
                             border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.5f)),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonMint),
                             modifier = Modifier.height(48.dp)

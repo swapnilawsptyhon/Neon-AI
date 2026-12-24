@@ -2,25 +2,32 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-val ObsidianVoid = Color(0xFF060812)
-val CyberSurface = Color(0xFF0B1020)
-val CyberSurfaceElevated = Color(0xFF121931)
-val CyberSurfaceHigh = Color(0xFF1A2342)
+// Clean Meta AI-inspired dark charcoal palette (existing token names preserved app-wide).
+val ObsidianVoid = Color(0xFF0A0C10)
+val CyberSurface = Color(0xFF11141B)
+val CyberSurfaceElevated = Color(0xFF181C25)
+val CyberSurfaceHigh = Color(0xFF222734)
 
-val NeonCyan = Color(0xFF00F5FF)
-val NeonCyanMuted = Color(0xFF00B8CC)
-val NeonCyanContainer = Color(0xFF063442)
+// Signature luminous electric blue -> cobalt -> violet-cyan spectrum
+val MetaBlueDeep = Color(0xFF0064E0)
+val MetaBlueBright = Color(0xFF2EA3FF)
+val MetaVioletGlow = Color(0xFF9D6BFF)
+val MetaCyanEdge = Color(0xFF22D3EE)
 
-val NeonMagenta = Color(0xFFFF2E93)
-val NeonMagentaContainer = Color(0xFF420D2D)
+val NeonCyan = Color(0xFF1A9BFF)
+val NeonCyanMuted = Color(0xFF0072E5)
+val NeonCyanContainer = Color(0xFF0E2947)
 
-val Ultraviolet = Color(0xFF8B5CF6)
-val UltravioletContainer = Color(0xFF281852)
+val NeonMagenta = Color(0xFF9E6BFF)
+val NeonMagentaContainer = Color(0xFF281D45)
 
-val NeonMint = Color(0xFF10F5A0)
-val NeonAmber = Color(0xFFFFB800)
-val NeonCoral = Color(0xFFFF4D6D)
+val Ultraviolet = Color(0xFF5D7CFF)
+val UltravioletContainer = Color(0xFF1E2647)
 
-val StarlightWhite = Color(0xFFF4F7FF)
-val MistSlate = Color(0xFFA7B3D1)
-val SubtleOutline = Color(0xFF263357)
+val NeonMint = Color(0xFF22D39A)
+val NeonAmber = Color(0xFFF5B544)
+val NeonCoral = Color(0xFFFF6174)
+
+val StarlightWhite = Color(0xFFF4F6FA)
+val MistSlate = Color(0xFF9AA3B5)
+val SubtleOutline = Color(0xFF293040)

@@ -114,15 +114,15 @@ class FirebasePipelineAgentClient : PipelineAgentClient {
         2. Paraphrase Agent rewrites those notes clearly for the user (or as structured JSON).
         3. Error-Check Agent audits the final output for accuracy, bugs, and formatting flaws.
 
-        Provide concise, fact-dense research notes, key points, technical facts, and potential pitfalls.
-        Do not address the user directly; write structured notes for the Paraphrase Agent.
+        Provide concise, fact-dense bullet research notes (aim for under 180 words unless deep code/math is requested): key facts, architecture points, and critical pitfalls.
+        Do not address the user directly; write compact high-signal notes for the Paraphrase Agent.
     """.trimIndent()
 
     private fun createResearchModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
             modelName = modelName,
             generationConfig = generationConfig {
-                maxOutputTokens = 4096
+                maxOutputTokens = 2048
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
                 }
@@ -227,7 +227,7 @@ class FirebasePipelineAgentClient : PipelineAgentClient {
     }
 
     private suspend fun streamToText(model: GenerativeModel, prompt: String): String {
-        val buffer = StringBuilder()
+        val buffer = StringBuilder(512)
         model.generateContentStream(prompt).collect { chunk ->
             val delta = chunk.text
             if (!delta.isNullOrEmpty()) {
