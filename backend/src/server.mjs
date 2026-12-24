@@ -1,6 +1,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createAgentIntentService, validateAgentIntentRequest } from './agentIntent.mjs';
 import { createAiCouncilService, validateAiCouncilRequest } from './aiCouncil.mjs';
 import { loadConfig } from './config.mjs';
 import {
@@ -333,6 +334,11 @@ export function createApp({
         timeoutMs: activeConfig.upstreamTimeoutMs,
       }),
       aiCouncil: createAiCouncilService({
+        aiConfig: activeConfig.ai,
+        fetchImpl,
+        timeoutMs: activeConfig.upstreamTimeoutMs,
+      }),
+      agentIntent: createAgentIntentService({
         aiConfig: activeConfig.ai,
         fetchImpl,
         timeoutMs: activeConfig.upstreamTimeoutMs,
@@ -789,6 +795,10 @@ export function createApp({
             clientAuthEnabled: Boolean(activeConfig.backendClientToken),
           },
           aiCouncil: services.aiCouncil.getStatus(),
+          aiIntent: {
+            configured: services.agentIntent.isConfigured,
+            model: activeConfig.ai.geminiModel,
+          },
         });
       }
 
@@ -1028,6 +1038,16 @@ export function createApp({
         const { value, error } = validateAiCouncilRequest(body);
         if (error) return sendJson(res, 400, { error });
         const result = await services.aiCouncil.runCouncil(value);
+        return sendJson(res, 200, result);
+      }
+
+      // 6) Backend Gemini structured JSON intent classification endpoint
+      if (req.method === 'POST' && pathname === '/v1/ai/intent') {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const { value, error } = validateAgentIntentRequest(body, { todayIso: getUtcTodayIso(now()) });
+        if (error) return sendJson(res, 400, { error });
+        const result = await services.agentIntent.classifyIntent(value);
         return sendJson(res, 200, result);
       }
 

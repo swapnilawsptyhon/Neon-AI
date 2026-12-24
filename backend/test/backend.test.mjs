@@ -844,3 +844,144 @@ test('trusted checkout URL allowlist and past/future date validation block unsaf
   );
   assert.ok(futureDob.error);
 });
+
+test('POST /v1/ai/intent returns 503 when GEMINI_API_KEY is unset and enforces client auth & validation', async () => {
+  const unconfigured = makeBaseConfig({ GEMINI_API_KEY: '', BACKEND_CLIENT_TOKEN: 'intent_token_123' });
+  await withServer({ config: unconfigured }, async (baseUrl) => {
+    const health = await (await fetch(`${baseUrl}/health`)).json();
+    assert.equal(health.aiIntent.configured, false);
+
+    const unauth = await fetch(`${baseUrl}/v1/ai/intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ goal: 'Find me a flight' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    const badGoal = await fetch(`${baseUrl}/v1/ai/intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer intent_token_123' },
+      body: JSON.stringify({ goal: '   ' }),
+    });
+    assert.equal(badGoal.status, 400);
+
+    const badDate = await fetch(`${baseUrl}/v1/ai/intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer intent_token_123' },
+      body: JSON.stringify({ goal: 'Find me a flight', todayIso: '2026-02-30' }),
+    });
+    assert.equal(badDate.status, 400);
+
+    const missingKey = await fetch(`${baseUrl}/v1/ai/intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer intent_token_123' },
+      body: JSON.stringify({ goal: 'Find me a flight', todayIso: '2026-12-23' }),
+    });
+    assert.equal(missingKey.status, 503);
+  });
+});
+
+test('POST /v1/ai/intent uses Gemini structured JSON schema and never defaults missing or invalid airports to SFO/HND', async () => {
+  let capturedRequest = null;
+  let mockGeminiPayload = {
+    summary: 'User wants a flight but did not specify airports.',
+    wantsFlight: true,
+    flightOriginCode: 'INVALID',
+    flightDestCode: null,
+    flightDateIso: '2027-01-12',
+    flightCabin: 'Business',
+    wantsCheckout: true,
+    wantsPlannerTask: true,
+    plannerTitle: 'Check passport expiry',
+    plannerDateIso: '2027-01-02',
+    plannerCategory: 'Travel',
+    wantsFootballKingdom: false,
+    footballTab: 'HOME',
+    wantsSaveMemory: true,
+    memoryText: 'Prefer window seats',
+    wantsResearch: false,
+    researchTopic: null,
+    missingInfoPrompt: null,
+  };
+
+  const stubFetch = async (url, init = {}) => {
+    const u = String(url);
+    assert.ok(u.includes('generativelanguage.googleapis.com'));
+    assert.equal(u.includes('gem_intent_secret'), false);
+    assert.equal(init.headers['x-goog-api-key'], 'gem_intent_secret');
+    capturedRequest = JSON.parse(String(init.body));
+    return new Response(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(mockGeminiPayload) }] } }],
+      }),
+      { status: 200 }
+    );
+  };
+
+  const config = makeBaseConfig({ GEMINI_API_KEY: 'gem_intent_secret', GEMINI_MODEL: 'gemini-2.5-flash' });
+  await withServer({ config, fetchImpl: stubFetch }, async (baseUrl) => {
+    const health = await (await fetch(`${baseUrl}/health`)).json();
+    assert.equal(health.aiIntent.configured, true);
+
+    const res = await fetch(`${baseUrl}/v1/ai/intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        goal: 'Book a business flight next month and remind me to check my passport',
+        enabledMemories: ['Prefer window seats'],
+        todayIso: '2026-12-23',
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(capturedRequest.generationConfig.responseMimeType, 'application/json');
+    assert.equal(capturedRequest.generationConfig.responseSchema.type, 'OBJECT');
+
+    const body = await res.json();
+    assert.equal(body.source, 'backend_gemini');
+    assert.equal(body.model, 'gemini-2.5-flash');
+    assert.equal(body.intent.wantsFlight, true);
+    assert.equal(body.intent.flightOriginCode, null);
+    assert.equal(body.intent.flightDestCode, null);
+    assert.equal(body.intent.flightCabin, 'Business');
+    assert.equal(body.intent.wantsCheckout, true);
+    assert.ok(body.intent.missingInfoPrompt);
+    assert.equal(JSON.stringify(body).includes('SFO'), false);
+    assert.equal(JSON.stringify(body).includes('HND'), false);
+
+    // Identical origin and destination must also be cleared to null
+    mockGeminiPayload = {
+      ...mockGeminiPayload,
+      flightOriginCode: 'aus',
+      flightDestCode: 'AUS',
+      missingInfoPrompt: null,
+    };
+    const sameRes = await (
+      await fetch(`${baseUrl}/v1/ai/intent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ goal: 'Fly from Austin to Austin', todayIso: '2026-12-23' }),
+      })
+    ).json();
+    assert.equal(sameRes.intent.flightOriginCode, null);
+    assert.equal(sameRes.intent.flightDestCode, null);
+    assert.ok(sameRes.intent.missingInfoPrompt);
+
+    // Explicit valid airports are uppercased and preserved
+    mockGeminiPayload = {
+      ...mockGeminiPayload,
+      flightOriginCode: 'aus',
+      flightDestCode: 'cdg',
+      missingInfoPrompt: null,
+    };
+    const validRes = await (
+      await fetch(`${baseUrl}/v1/ai/intent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ goal: 'Fly from Austin to Paris CDG', todayIso: '2026-12-23' }),
+      })
+    ).json();
+    assert.equal(validRes.intent.flightOriginCode, 'AUS');
+    assert.equal(validRes.intent.flightDestCode, 'CDG');
+  });
+});
+

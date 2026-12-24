@@ -784,73 +784,78 @@ class NeonAiEngine(
         )
     }
 
-    fun parseAgentIntentJson(rawJson: String): AgentIntentPlan {
-        val json = JSONObject(rawJson)
-        val summary = json.optString("summary", "").trim()
-        val missingInfoPrompt = json.optNullableString("missingInfoPrompt")
+    fun parseAgentIntentJson(rawJson: String): AgentIntentPlan =
+        Companion.parseAgentIntentJson(rawJson)
 
-        val flight = if (json.optBoolean("wantsFlight", false)) {
-            AgentFlightIntent(
-                originCode = json.optNullableString("flightOriginCode"),
-                destCode = json.optNullableString("flightDestCode"),
-                departureDateIso = json.optNullableString("flightDateIso"),
-                cabinClass = json.optNullableString("flightCabin"),
-                wantsCheckout = json.optBoolean("wantsCheckout", false)
-            )
-        } else {
-            null
-        }
+    companion object {
+        fun parseAgentIntentJson(rawJson: String): AgentIntentPlan {
+            val json = JSONObject(rawJson)
+            val summary = json.optString("summary", "").trim()
+            val missingInfoPrompt = json.optNullableString("missingInfoPrompt")
 
-        val planner = if (json.optBoolean("wantsPlannerTask", false)) {
-            val title = json.optNullableString("plannerTitle").orEmpty()
-            if (title.isNotBlank()) {
-                AgentPlannerIntent(
-                    title = title,
-                    dateIso = json.optNullableString("plannerDateIso"),
-                    category = json.optString("plannerCategory", "Daily").trim().ifBlank { "Daily" }
+            val flight = if (json.optBoolean("wantsFlight", false)) {
+                AgentFlightIntent(
+                    originCode = json.optNullableString("flightOriginCode"),
+                    destCode = json.optNullableString("flightDestCode"),
+                    departureDateIso = json.optNullableString("flightDateIso"),
+                    cabinClass = json.optNullableString("flightCabin"),
+                    wantsCheckout = json.optBoolean("wantsCheckout", false)
                 )
             } else {
                 null
             }
-        } else {
-            null
-        }
 
-        val football = if (json.optBoolean("wantsFootballKingdom", false)) {
-            AgentFootballIntent(
-                targetTab = json.optString("footballTab", "HOME").trim().ifBlank { "HOME" }
+            val planner = if (json.optBoolean("wantsPlannerTask", false)) {
+                val title = json.optNullableString("plannerTitle").orEmpty()
+                if (title.isNotBlank()) {
+                    AgentPlannerIntent(
+                        title = title,
+                        dateIso = json.optNullableString("plannerDateIso"),
+                        category = json.optString("plannerCategory", "Daily").trim().ifBlank { "Daily" }
+                    )
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+
+            val football = if (json.optBoolean("wantsFootballKingdom", false)) {
+                AgentFootballIntent(
+                    targetTab = json.optString("footballTab", "HOME").trim().ifBlank { "HOME" }
+                )
+            } else {
+                null
+            }
+
+            val memory = if (json.optBoolean("wantsSaveMemory", false)) {
+                val text = json.optNullableString("memoryText").orEmpty()
+                if (text.isNotBlank()) AgentMemoryIntent(memoryText = text) else null
+            } else {
+                null
+            }
+
+            val research = if (json.optBoolean("wantsResearch", false)) {
+                val topic = json.optNullableString("researchTopic").orEmpty()
+                if (topic.isNotBlank()) AgentResearchIntent(topic = topic) else null
+            } else {
+                null
+            }
+
+            return AgentIntentPlan(
+                summary = summary.ifBlank { "Intent understood via Neon AI." },
+                flight = flight,
+                planner = planner,
+                football = football,
+                memory = memory,
+                research = research,
+                missingInfoPrompt = missingInfoPrompt
             )
-        } else {
-            null
         }
 
-        val memory = if (json.optBoolean("wantsSaveMemory", false)) {
-            val text = json.optNullableString("memoryText").orEmpty()
-            if (text.isNotBlank()) AgentMemoryIntent(memoryText = text) else null
-        } else {
-            null
+        private fun JSONObject.optNullableString(key: String): String? {
+            if (!has(key) || isNull(key)) return null
+            return optString(key).trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
         }
-
-        val research = if (json.optBoolean("wantsResearch", false)) {
-            val topic = json.optNullableString("researchTopic").orEmpty()
-            if (topic.isNotBlank()) AgentResearchIntent(topic = topic) else null
-        } else {
-            null
-        }
-
-        return AgentIntentPlan(
-            summary = summary.ifBlank { "Intent understood via Neon AI." },
-            flight = flight,
-            planner = planner,
-            football = football,
-            memory = memory,
-            research = research,
-            missingInfoPrompt = missingInfoPrompt
-        )
-    }
-
-    private fun JSONObject.optNullableString(key: String): String? {
-        if (!has(key) || isNull(key)) return null
-        return optString(key).trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
     }
 }

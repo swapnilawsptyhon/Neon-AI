@@ -76,10 +76,17 @@ object NeonAgentPlanner {
         requireActionConfirmation: Boolean,
         defaultDateIso: String,
         nowLabel: String = SimpleDateFormat("HH:mm", Locale.US).format(Date()),
-        existingRunId: String? = null
+        existingRunId: String? = null,
+        intentSourceLabel: String? = null
     ): AgentRun {
         val cleanGoal = goal.trim()
         val steps = mutableListOf<AgentStep>()
+        val baseSummary = intent.summary.ifBlank { "Intent understood via Neon AI." }
+        val fullSummary = if (!intentSourceLabel.isNullOrBlank()) {
+            "$baseSummary ($intentSourceLabel)"
+        } else {
+            baseSummary
+        }
 
         steps += AgentStep(
             id = newStepId("ctx"),
@@ -92,7 +99,7 @@ object NeonAgentPlanner {
             toolType = AgentToolType.ANALYZE_CONTEXT,
             requiresApproval = false,
             status = AgentStepStatus.SUCCEEDED,
-            resultSummary = intent.summary.ifBlank { "Intent understood via Neon AI." }
+            resultSummary = fullSummary
         )
 
         val memoryIntent = intent.memory

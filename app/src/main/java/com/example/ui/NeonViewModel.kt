@@ -6,11 +6,13 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.agent.AgentIntentClient
 import com.example.agent.AgentRun
 import com.example.agent.AgentRunStatus
 import com.example.agent.AgentStep
 import com.example.agent.AgentStepStatus
 import com.example.agent.AgentToolType
+import com.example.agent.BackendIntentResult
 import com.example.agent.NeonAgentPlanner
 import com.example.ai.AiCouncilClient
 import com.example.ai.AiCouncilUiState
@@ -79,7 +81,8 @@ class NeonViewModel(
     private val engine: NeonAiEngine = NeonAiEngine(),
     private val pipeline: TriModelPipeline = TriModelPipeline(),
     private val flightBookingClient: FlightBookingClient = FlightBookingClient(),
-    private val aiCouncilClient: AiCouncilClient = AiCouncilClient()
+    private val aiCouncilClient: AiCouncilClient = AiCouncilClient(),
+    private val agentIntentClient: AgentIntentClient = AgentIntentClient()
 ) : ViewModel() {
 
     private var appContext: Context? = null
@@ -1866,13 +1869,56 @@ class NeonViewModel(
         _activeAgentRun.value = analyzingRun
 
         agentRunnerJob = viewModelScope.launch {
+            val todayIso = com.example.travel.FlightBookingValidator.todayIsoDate()
+            var backendFailureNote: String? = null
+
+            if (agentIntentClient.isConfigured) {
+                when (
+                    val backendResult = agentIntentClient.classifyIntent(
+                        goal = clean,
+                        enabledMemories = enabledMemories,
+                        todayIso = todayIso
+                    )
+                ) {
+                    is BackendIntentResult.Success -> {
+                        val plannedRun = NeonAgentPlanner.buildPlanFromIntent(
+                            goal = clean,
+                            intent = backendResult.plan,
+                            enabledMemoryCount = enabledMemories.size,
+                            requireActionConfirmation = _requireActionConfirmation.value,
+                            defaultDateIso = com.example.travel.FlightBookingValidator.defaultDepartureDate(7),
+                            nowLabel = startedAt,
+                            existingRunId = analyzingRun.id,
+                            intentSourceLabel = "Backend Gemini • ${backendResult.model}"
+                        )
+                        _activeAgentRun.value = plannedRun
+                        runPendingAgentSteps()
+                        return@launch
+                    }
+
+                    is BackendIntentResult.NotConfigured -> {
+                        // Backend does not have GEMINI_API_KEY configured; fall through to keyless Firebase AI Logic.
+                    }
+
+                    is BackendIntentResult.Failure -> {
+                        backendFailureNote = backendResult.message
+                        Log.w(TAG, "Backend intent failed, attempting Firebase AI Logic: ${backendResult.message}")
+                    }
+                }
+            }
+
             try {
                 val intentResult = engine.classifyAgentIntent(
                     goal = clean,
                     enabledMemories = enabledMemories,
-                    todayIso = com.example.travel.FlightBookingValidator.todayIsoDate(),
+                    todayIso = todayIso,
                     routingMode = _routingMode.value
                 )
+                val sourceLabel = if (backendFailureNote != null) {
+                    "Firebase AI Logic • backend unavailable"
+                } else {
+                    "Firebase AI Logic • ${intentResult.engineUsed.displayName}"
+                }
                 val plannedRun = NeonAgentPlanner.buildPlanFromIntent(
                     goal = clean,
                     intent = intentResult.value,
@@ -1880,7 +1926,8 @@ class NeonViewModel(
                     requireActionConfirmation = _requireActionConfirmation.value,
                     defaultDateIso = com.example.travel.FlightBookingValidator.defaultDepartureDate(7),
                     nowLabel = startedAt,
-                    existingRunId = analyzingRun.id
+                    existingRunId = analyzingRun.id,
+                    intentSourceLabel = sourceLabel
                 )
                 _activeAgentRun.value = plannedRun
                 runPendingAgentSteps()
@@ -1888,9 +1935,16 @@ class NeonViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Agent intent classification failed", e)
+                val localError = e.localizedMessage
+                    ?: "Unable to understand goal with Neon AI. Check connection and retry."
+                val combinedError = if (backendFailureNote != null) {
+                    "Backend: $backendFailureNote | On-device: $localError"
+                } else {
+                    localError
+                }
                 _activeAgentRun.value = NeonAgentPlanner.buildFailedAnalysisRun(
                     goal = clean,
-                    errorMessage = e.localizedMessage ?: "Unable to understand goal with Neon AI. Check connection and retry.",
+                    errorMessage = combinedError,
                     enabledMemoryCount = enabledMemories.size,
                     nowLabel = startedAt
                 )

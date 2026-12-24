@@ -3,9 +3,19 @@ package com.example.agent
 import com.example.ai.NeonAiEngine
 import com.example.travel.AirlineDirectory
 import com.example.travel.FlightBookingValidator
+import com.example.travel.FlightHttpResponse
+import com.example.travel.FlightHttpTransport
 import com.example.travel.HostedCheckoutSession
 import com.example.travel.LiveFlightOrder
 import com.example.travel.LiveFlightOrderStatus
+import com.example.ui.NeonViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -222,5 +232,145 @@ class NeonAgentPlannerTest {
         assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(amountPaidCents = 50000), session))
         assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(currency = "EUR"), session))
         assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(pnrCode = ""), session))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun agentIntentClient_callsBackendStructuredIntentAndHandlesStates() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var capturedUrl = ""
+        var capturedBody = ""
+
+        val okClient = AgentIntentClient(
+            rawBaseUrl = "https://api.neonai.example",
+            transport = FlightHttpTransport { method, url, _, body ->
+                assertEquals("POST", method)
+                capturedUrl = url
+                capturedBody = body.orEmpty()
+                FlightHttpResponse(
+                    statusCode = 200,
+                    body = """
+                        {
+                          "source": "backend_gemini",
+                          "model": "gemini-2.5-flash",
+                          "intent": {
+                            "summary": "User wants a flight but did not give airports.",
+                            "wantsFlight": true,
+                            "flightOriginCode": null,
+                            "flightDestCode": null,
+                            "wantsCheckout": true,
+                            "wantsPlannerTask": false,
+                            "plannerCategory": "Travel",
+                            "wantsFootballKingdom": false,
+                            "footballTab": "HOME",
+                            "wantsSaveMemory": false,
+                            "wantsResearch": false,
+                            "missingInfoPrompt": "Enter departure and arrival airports."
+                          }
+                        }
+                    """.trimIndent()
+                )
+            },
+            ioDispatcher = dispatcher
+        )
+        val okResult = okClient.classifyIntent("Book a flight", listOf("Window seat"), "2026-12-24")
+        assertTrue(okResult is BackendIntentResult.Success)
+        okResult as BackendIntentResult.Success
+        assertEquals("https://api.neonai.example/v1/ai/intent", capturedUrl)
+        assertTrue(capturedBody.contains("Window seat"))
+        assertEquals("gemini-2.5-flash", okResult.model)
+        assertNotNull(okResult.plan.flight)
+        assertNull(okResult.plan.flight?.originCode)
+        assertNull(okResult.plan.flight?.destCode)
+
+        val unconfiguredClient = AgentIntentClient(
+            rawBaseUrl = "",
+            transport = FlightHttpTransport { _, _, _, _ -> error("Should not call network") },
+            ioDispatcher = dispatcher
+        )
+        assertTrue(
+            unconfiguredClient.classifyIntent("Book a flight", emptyList(), "2026-12-24")
+                is BackendIntentResult.NotConfigured
+        )
+
+        val server503Client = AgentIntentClient(
+            rawBaseUrl = "https://api.neonai.example",
+            transport = FlightHttpTransport { _, _, _, _ ->
+                FlightHttpResponse(503, """{"error":"GEMINI_API_KEY is not configured"}""")
+            },
+            ioDispatcher = dispatcher
+        )
+        assertTrue(
+            server503Client.classifyIntent("Book a flight", emptyList(), "2026-12-24")
+                is BackendIntentResult.NotConfigured
+        )
+
+        val errClient = AgentIntentClient(
+            rawBaseUrl = "https://api.neonai.example",
+            transport = FlightHttpTransport { _, _, _, _ ->
+                FlightHttpResponse(502, """{"error":"Upstream Gemini failed"}""")
+            },
+            ioDispatcher = dispatcher
+        )
+        val failResult = errClient.classifyIntent("Book a flight", emptyList(), "2026-12-24")
+        assertTrue(failResult is BackendIntentResult.Failure)
+        assertEquals("Upstream Gemini failed", (failResult as BackendIntentResult.Failure).message)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun neonViewModel_startAgentTask_usesBackendStructuredIntentAndPromptsForMissingAirports() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val client = AgentIntentClient(
+                rawBaseUrl = "https://api.neonai.example",
+                transport = FlightHttpTransport { _, _, _, _ ->
+                    FlightHttpResponse(
+                        statusCode = 200,
+                        body = """
+                            {
+                              "source": "backend_gemini",
+                              "model": "gemini-2.5-flash",
+                              "intent": {
+                                "summary": "Needs airports before searching.",
+                                "wantsFlight": true,
+                                "flightOriginCode": null,
+                                "flightDestCode": null,
+                                "wantsCheckout": true,
+                                "wantsPlannerTask": false,
+                                "plannerCategory": "Travel",
+                                "wantsFootballKingdom": false,
+                                "footballTab": "HOME",
+                                "wantsSaveMemory": false,
+                                "wantsResearch": false,
+                                "missingInfoPrompt": "Which airports are you flying between?"
+                              }
+                            }
+                        """.trimIndent()
+                    )
+                },
+                ioDispatcher = dispatcher
+            )
+            val vm = NeonViewModel(
+                engine = NeonAiEngine(logWarn = { _, _ -> }),
+                agentIntentClient = client
+            )
+            vm.startAgentTask("Book me a flight tomorrow")
+            advanceUntilIdle()
+
+            val run = vm.activeAgentRun.value
+            assertNotNull(run)
+            assertEquals(AgentRunStatus.NEEDS_INPUT, run!!.status)
+            val ctxStep = run.steps.first { it.toolType == AgentToolType.ANALYZE_CONTEXT }
+            assertTrue(ctxStep.resultSummary.orEmpty().contains("Backend Gemini"))
+            val flightStep = run.steps.first { it.toolType == AgentToolType.SEARCH_FLIGHTS }
+            assertEquals(AgentStepStatus.NEEDS_INPUT, flightStep.status)
+            assertNull(flightStep.payload["origin"])
+            assertNull(flightStep.payload["dest"])
+            assertTrue(run.steps.none { it.toolType == AgentToolType.OPEN_FLIGHT_CHECKOUT })
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 }
