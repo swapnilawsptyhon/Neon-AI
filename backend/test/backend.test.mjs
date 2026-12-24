@@ -508,6 +508,9 @@ test('AI council endpoint queries configured providers in parallel and reports u
     assert.equal(byPlatform.chatgpt.reply, 'ChatGPT idea');
     assert.equal(byPlatform.gemini.reply, 'Gemini research');
     assert.equal(byPlatform.meta_ai.status, 'not_configured');
+    assert.equal(body.synthesis?.status, 'ok');
+    assert.equal(body.synthesis?.providerName, 'Gemini');
+    assert.equal(body.synthesis?.sourcesCount, 4);
   });
 });
 

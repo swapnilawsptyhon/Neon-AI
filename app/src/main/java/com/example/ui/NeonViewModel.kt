@@ -6,6 +6,8 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.AiCouncilClient
+import com.example.ai.AiCouncilUiState
 import com.example.ai.NeonAiEngine
 import com.example.ai.TriModelPipeline
 import com.example.ai.decodeScaledBitmap
@@ -66,7 +68,8 @@ private const val TAG = "NeonViewModel"
 class NeonViewModel(
     private val engine: NeonAiEngine = NeonAiEngine(),
     private val pipeline: TriModelPipeline = TriModelPipeline(),
-    private val flightBookingClient: FlightBookingClient = FlightBookingClient()
+    private val flightBookingClient: FlightBookingClient = FlightBookingClient(),
+    private val aiCouncilClient: AiCouncilClient = AiCouncilClient()
 ) : ViewModel() {
 
     private var appContext: Context? = null
@@ -258,6 +261,9 @@ class NeonViewModel(
 
     private val _liveFlightCheckoutState = MutableStateFlow<LiveFlightCheckoutUiState>(LiveFlightCheckoutUiState.Idle)
     val liveFlightCheckoutState: StateFlow<LiveFlightCheckoutUiState> = _liveFlightCheckoutState.asStateFlow()
+
+    private val _aiCouncilState = MutableStateFlow<AiCouncilUiState>(AiCouncilUiState.Idle)
+    val aiCouncilState: StateFlow<AiCouncilUiState> = _aiCouncilState.asStateFlow()
 
     private var pendingFlightOrderId: String? = null
 
@@ -1474,6 +1480,19 @@ class NeonViewModel(
             pipelineTrace = pipelineTrace
         )
         _telemetryEvents.value = listOf(event) + _telemetryEvents.value.take(24)
+    }
+
+    fun askAllAiCouncil(rawPrompt: String) {
+        val clean = rawPrompt.trim()
+        if (clean.isEmpty()) return
+        _aiCouncilState.value = AiCouncilUiState.Researching(clean)
+        viewModelScope.launch {
+            _aiCouncilState.value = aiCouncilClient.askAllPlatforms(clean)
+        }
+    }
+
+    fun dismissAiCouncil() {
+        _aiCouncilState.value = AiCouncilUiState.Idle
     }
 
     private fun currentTimestamp(): String = timeFormat.format(Date())

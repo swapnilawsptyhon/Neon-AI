@@ -37,6 +37,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -399,7 +400,8 @@ fun NeonEngineBadge(
 fun NeonMessageBubble(
     message: ChatMessage,
     onCopied: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onResearchWithAll: ((String) -> Unit)? = null
 ) {
     val clipboardManager = LocalClipboardManager.current
 
@@ -510,6 +512,30 @@ fun NeonMessageBubble(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     FormattedNeonResponse(text = message.text, onCopied = onCopied)
+                    if (onResearchWithAll != null) {
+                        OutlinedButton(
+                            onClick = { onResearchWithAll(message.text) },
+                            border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("research_all_5_message_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.AutoAwesome,
+                                contentDescription = null,
+                                tint = NeonCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Research in 5 Dedicated AI Sections",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = NeonCyan
+                            )
+                        }
+                    }
                     ExternalAiHandoffRow(
                         text = message.text,
                         labelPrefix = "Get help from all 5 AI platforms (★ recommended):"

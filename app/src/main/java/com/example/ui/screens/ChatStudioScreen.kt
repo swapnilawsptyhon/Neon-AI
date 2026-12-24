@@ -79,11 +79,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.ai.AiCouncilUiState
 import com.example.model.ChatMessage
 import com.example.model.ChatStreamState
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.StarterPrompt
+import com.example.ui.components.AiCouncilPanel
 import com.example.ui.components.ExternalAiHandoffRow
 import com.example.ui.components.MetaAiOrb
 import com.example.ui.components.NeonAccessQuotaBanner
@@ -126,7 +128,10 @@ fun ChatStudioScreen(
     onUpgradeClick: () -> Unit,
     modifier: Modifier = Modifier,
     backgroundExecutionEnabled: Boolean = true,
-    onOpenEngine: () -> Unit = {}
+    onOpenEngine: () -> Unit = {},
+    aiCouncilState: AiCouncilUiState = AiCouncilUiState.Idle,
+    onAskAllCouncil: (String) -> Unit = {},
+    onDismissAiCouncil: () -> Unit = {}
 ) {
     var draftPrompt by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
@@ -143,7 +148,8 @@ fun ChatStudioScreen(
     val isBusy = streamState is ChatStreamState.Connecting || streamState is ChatStreamState.Streaming
     val scope = rememberCoroutineScope()
     val hasStreamCard = streamState !is ChatStreamState.Idle
-    val targetBottomIndex = (messages.size + if (hasStreamCard) 1 else 0).coerceAtLeast(0)
+    val hasCouncilCard = aiCouncilState !is AiCouncilUiState.Idle
+    val targetBottomIndex = (messages.size + (if (hasCouncilCard) 1 else 0) + (if (hasStreamCard) 1 else 0)).coerceAtLeast(0)
     val isNearBottom by remember {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
@@ -157,10 +163,23 @@ fun ChatStudioScreen(
         is ChatStreamState.Error -> "error_${streamState.message}"
         ChatStreamState.Idle -> "idle"
     }
+    val councilStageKey = when (aiCouncilState) {
+        AiCouncilUiState.Idle -> "idle"
+        is AiCouncilUiState.Researching -> "researching_${aiCouncilState.prompt}"
+        is AiCouncilUiState.Completed -> "completed_${aiCouncilState.result.completedCount}"
+        is AiCouncilUiState.NotConfigured -> "not_configured"
+        is AiCouncilUiState.Error -> "error"
+    }
 
     LaunchedEffect(messages.size, streamStageKey) {
         if ((messages.isNotEmpty() || hasStreamCard) && isNearBottom) {
             listState.scrollToItem(targetBottomIndex)
+        }
+    }
+
+    LaunchedEffect(councilStageKey) {
+        if (hasCouncilCard) {
+            listState.animateScrollToItem(messages.size.coerceAtLeast(0))
         }
     }
 
@@ -209,7 +228,7 @@ fun ChatStudioScreen(
                 }
             }
 
-            if (messages.isEmpty() && streamState is ChatStreamState.Idle) {
+            if (messages.isEmpty() && streamState is ChatStreamState.Idle && aiCouncilState is AiCouncilUiState.Idle) {
                 LazyColumn(
                     modifier = Modifier
                         .weight(1f)
@@ -272,8 +291,18 @@ fun ChatStudioScreen(
                         ) { msg ->
                             NeonMessageBubble(
                                 message = msg,
-                                onCopied = onCopied
+                                onCopied = onCopied,
+                                onResearchWithAll = { text -> onAskAllCouncil(text) }
                             )
+                        }
+
+                        if (aiCouncilState !is AiCouncilUiState.Idle) {
+                            item(key = "ai_council_panel_item", contentType = "ai_council") {
+                                AiCouncilPanel(
+                                    state = aiCouncilState,
+                                    onDismiss = onDismissAiCouncil
+                                )
+                            }
                         }
 
                         when (streamState) {
@@ -382,11 +411,47 @@ fun ChatStudioScreen(
             ) {
                 Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
                     AnimatedVisibility(visible = draftPrompt.trim().length >= 4) {
-                        ExternalAiHandoffRow(
-                            text = draftPrompt,
-                            labelPrefix = "Ask AI Council for help with your draft:",
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = NeonCyan.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .clickable {
+                                        val topic = draftPrompt.trim()
+                                        if (topic.isNotEmpty()) {
+                                            draftPrompt = ""
+                                            onAskAllCouncil(topic)
+                                        }
+                                    }
+                                    .testTag("ask_all_5_composer_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = NeonCyan,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "All 5 AIs research & report in separate sections",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = NeonCyan
+                                    )
+                                }
+                            }
+                            ExternalAiHandoffRow(
+                                text = draftPrompt,
+                                labelPrefix = "Ask AI Council for help with your draft:",
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                     }
                     if (attachedImageUri != null || attachedBitmap != null) {
                         Box(

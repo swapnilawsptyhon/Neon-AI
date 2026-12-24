@@ -200,6 +200,7 @@ fun NeonAiApp(
     val liveFlightSearchState by viewModel.liveFlightSearchState.collectAsStateWithLifecycle()
     val selectedLiveOffer by viewModel.selectedLiveOffer.collectAsStateWithLifecycle()
     val liveFlightCheckoutState by viewModel.liveFlightCheckoutState.collectAsStateWithLifecycle()
+    val aiCouncilState by viewModel.aiCouncilState.collectAsStateWithLifecycle()
     val backgroundExecutionEnabled by viewModel.backgroundExecutionEnabled.collectAsStateWithLifecycle()
     val backgroundTasks by viewModel.backgroundTasks.collectAsStateWithLifecycle()
 
@@ -393,6 +394,9 @@ fun NeonAiApp(
                                 onUpgradeClick = viewModel::openMembershipStore,
                                 backgroundExecutionEnabled = backgroundExecutionEnabled,
                                 onOpenEngine = { viewModel.selectTab(StudioTab.ENGINE) },
+                                aiCouncilState = aiCouncilState,
+                                onAskAllCouncil = viewModel::askAllAiCouncil,
+                                onDismissAiCouncil = viewModel::dismissAiCouncil,
                                 modifier = Modifier.weight(1f)
                             )
 
