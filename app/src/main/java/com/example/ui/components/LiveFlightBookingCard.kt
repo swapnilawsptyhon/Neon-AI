@@ -453,16 +453,66 @@ fun LiveFlightBookingCard(
                 }
                 is LiveFlightSearchUiState.OffersLoaded -> {
                     HorizontalDivider(color = SubtleOutline)
-                    Text(
-                        text = "LIVE OFFERS (${searchState.offers.size})",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = NeonMint
-                    )
-                    searchState.offers.forEach { offer ->
+                    var sortOption by rememberSaveable { mutableStateOf(com.example.model.FlightSortOption.BEST) }
+                    val sortedOffers = remember(searchState.offers, sortOption) {
+                        FlightBookingValidator.sortOffers(searchState.offers, sortOption)
+                    }
+                    val minPrice = remember(searchState.offers) {
+                        searchState.offers.minOfOrNull { it.totalAmountCents }
+                    }
+                    val minDuration = remember(searchState.offers) {
+                        searchState.offers.minOfOrNull { FlightBookingValidator.parseDurationMinutes(it.durationLabel) }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "COMPARE OFFERS (${sortedOffers.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = NeonMint
+                        )
+                        Text(
+                            text = sortOption.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MistSlate
+                        )
+                    }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(com.example.model.FlightSortOption.entries, key = { it.name }) { option ->
+                            val active = option == sortOption
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = if (active) NeonMint.copy(alpha = 0.16f) else CyberSurface,
+                                border = BorderStroke(1.dp, if (active) NeonMint else SubtleOutline),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clickable { sortOption = option }
+                                    .testTag("flight_sort_${option.name.lowercase()}")
+                            ) {
+                                Text(
+                                    text = option.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (active) NeonMint else MistSlate,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
+                    }
+                    sortedOffers.forEach { offer ->
                         val isSelected = selectedOffer?.offerId == offer.offerId
+                        val badges = buildList {
+                            if (minPrice != null && offer.totalAmountCents == minPrice) add("Cheapest")
+                            if (minDuration != null && minDuration < Int.MAX_VALUE &&
+                                FlightBookingValidator.parseDurationMinutes(offer.durationLabel) == minDuration
+                            ) add("Fastest")
+                            if (offer.stops == 0) add("Nonstop")
+                        }
                         LiveOfferRow(
                             offer = offer,
                             isSelected = isSelected,
+                            highlightTags = badges,
                             onClick = {
                                 onSelectOffer(if (isSelected) null else offer)
                                 localError = null
@@ -906,6 +956,7 @@ fun LiveFlightBookingCard(
 private fun LiveOfferRow(
     offer: LiveFlightOffer,
     isSelected: Boolean,
+    highlightTags: List<String> = emptyList(),
     onClick: () -> Unit
 ) {
     Surface(
@@ -931,6 +982,29 @@ private fun LiveOfferRow(
                     style = MaterialTheme.typography.labelLarge,
                     color = if (isSelected) NeonCyan else StarlightWhite
                 )
+                if (highlightTags.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        highlightTags.forEach { tag ->
+                            val tagColor = when (tag) {
+                                "Cheapest" -> NeonMint
+                                "Fastest" -> NeonCyan
+                                else -> NeonMagenta
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = tagColor.copy(alpha = 0.14f),
+                                border = BorderStroke(0.75.dp, tagColor.copy(alpha = 0.55f))
+                            ) {
+                                Text(
+                                    text = tag,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tagColor,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
                 Text(
                     text = "${offer.originCode} ${offer.departureTime} → ${offer.destCode} ${offer.arrivalTime}",
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),

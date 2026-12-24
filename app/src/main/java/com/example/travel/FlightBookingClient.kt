@@ -127,6 +127,28 @@ object FlightBookingValidator {
         "emirates.com"
     )
 
+    private val DURATION_HOURS_REGEX = Regex("(\\d+)\\s*h", RegexOption.IGNORE_CASE)
+    private val DURATION_MINUTES_REGEX = Regex("(\\d+)\\s*m", RegexOption.IGNORE_CASE)
+
+    fun parseDurationMinutes(label: String): Int {
+        val hours = DURATION_HOURS_REGEX.find(label)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val mins = DURATION_MINUTES_REGEX.find(label)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val total = hours * 60 + mins
+        return if (total > 0) total else Int.MAX_VALUE
+    }
+
+    fun sortOffers(
+        offers: List<LiveFlightOffer>,
+        sortOption: com.example.model.FlightSortOption
+    ): List<LiveFlightOffer> = when (sortOption) {
+        com.example.model.FlightSortOption.CHEAPEST ->
+            offers.sortedWith(compareBy({ it.totalAmountCents }, { it.stops }, { parseDurationMinutes(it.durationLabel) }))
+        com.example.model.FlightSortOption.FASTEST ->
+            offers.sortedWith(compareBy({ parseDurationMinutes(it.durationLabel) }, { it.stops }, { it.totalAmountCents }))
+        com.example.model.FlightSortOption.BEST ->
+            offers.sortedWith(compareBy({ it.stops }, { it.totalAmountCents }, { parseDurationMinutes(it.durationLabel) }))
+    }
+
     /**
      * Ensures a URL uses `https://`, has no embedded credentials, and does not target
      * loopback, private, link-local, or cloud-metadata hosts.

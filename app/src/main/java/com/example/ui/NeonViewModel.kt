@@ -30,9 +30,13 @@ import com.example.model.PipelineStage
 import com.example.model.PipelineTrace
 import com.example.model.RoutingMode
 import com.example.model.SavedCard
+import com.example.model.CustomPersona
+import com.example.model.NeonMemoryItem
+import com.example.model.PlannerTask
 import com.example.model.StarterPrompt
 import com.example.model.StudioTab
 import com.example.model.TelemetryEvent
+import com.example.preferences.NeonPreferencesStore
 import com.example.travel.AirlineDirectory
 import com.example.travel.FlightBookingClient
 import com.example.travel.FlightSearchRequest
@@ -73,7 +77,32 @@ class NeonViewModel(
 ) : ViewModel() {
 
     private var appContext: Context? = null
+    private var prefsStore: NeonPreferencesStore? = null
     private var backgroundObserverJob: Job? = null
+
+    private val _isDarkTheme = MutableStateFlow(true)
+    val isDarkTheme: StateFlow<Boolean> = _isDarkTheme.asStateFlow()
+
+    private val _autoSpeakEnabled = MutableStateFlow(false)
+    val autoSpeakEnabled: StateFlow<Boolean> = _autoSpeakEnabled.asStateFlow()
+
+    private val _memoryEnabled = MutableStateFlow(true)
+    val memoryEnabled: StateFlow<Boolean> = _memoryEnabled.asStateFlow()
+
+    private val _requireActionConfirmation = MutableStateFlow(true)
+    val requireActionConfirmation: StateFlow<Boolean> = _requireActionConfirmation.asStateFlow()
+
+    private val _memories = MutableStateFlow<List<NeonMemoryItem>>(emptyList())
+    val memories: StateFlow<List<NeonMemoryItem>> = _memories.asStateFlow()
+
+    private val _customPersonas = MutableStateFlow<List<CustomPersona>>(emptyList())
+    val customPersonas: StateFlow<List<CustomPersona>> = _customPersonas.asStateFlow()
+
+    private val _activeCustomPersonaId = MutableStateFlow<String?>(null)
+    val activeCustomPersonaId: StateFlow<String?> = _activeCustomPersonaId.asStateFlow()
+
+    private val _plannerTasks = MutableStateFlow<List<PlannerTask>>(emptyList())
+    val plannerTasks: StateFlow<List<PlannerTask>> = _plannerTasks.asStateFlow()
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -280,28 +309,28 @@ class NeonViewModel(
 
     val starterPrompts: List<StarterPrompt> = listOf(
         StarterPrompt(
+            title = "Study Mode Quiz",
+            subtitle = "Flashcards & step-by-step exam prep",
+            prompt = "Teach me photosynthesis step-by-step with 3 quick flashcards and a short 3-question quiz.",
+            persona = NeonPersona.STUDY
+        ),
+        StarterPrompt(
+            title = "Soccer Mode ⚽",
+            subtitle = "Drills, skills, rules & tactics",
+            prompt = "Build a 20-minute solo football training plan for first touch, ball mastery, and finishing.",
+            persona = NeonPersona.SOCCER
+        ),
+        StarterPrompt(
+            title = "Instant Translator",
+            subtitle = "Natural phrasing & pronunciation",
+            prompt = "Translate 'Where is the nearest train station?' into Spanish, French, and Japanese with pronunciation.",
+            persona = NeonPersona.TRANSLATOR
+        ),
+        StarterPrompt(
             title = "Neon Web Architecture",
             subtitle = "Design an ultra-fast edge AI web app",
             prompt = "Architect a futuristic neon AI web app with real-time streaming, edge caching, and resilient model fallback.",
             persona = NeonPersona.ARCHITECT
-        ),
-        StarterPrompt(
-            title = "Kotlin Compose Shader",
-            subtitle = "Generate a glowing cyberpunk card modifier",
-            prompt = "Write a clean Jetpack Compose Modifier using drawBehind for an animated neon cyan-to-magenta glowing border.",
-            persona = NeonPersona.SYNTHESIZER
-        ),
-        StarterPrompt(
-            title = "Launch Taglines",
-            subtitle = "Electric hero copy for Neon AI",
-            prompt = "Create 5 bold, minimalist hero headlines and micro-copy taglines for a cyberpunk AI studio named Neon AI.",
-            persona = NeonPersona.CREATIVE
-        ),
-        StarterPrompt(
-            title = "Explain Failover",
-            subtitle = "How Gemini 4 Neon + Hydrogen stay resilient",
-            prompt = "Explain how split-timeout failover between Gemini 4 Neon and Gemini 4 Hydrogen backup prevents dropped responses.",
-            persona = NeonPersona.EXPLAINER
         )
     )
 
@@ -312,6 +341,18 @@ class NeonViewModel(
             return
         }
         appContext = app
+        if (prefsStore == null) {
+            val store = NeonPreferencesStore(app)
+            prefsStore = store
+            _isDarkTheme.value = store.isDarkTheme()
+            _autoSpeakEnabled.value = store.isAutoSpeakEnabled()
+            _memoryEnabled.value = store.isMemoryEnabled()
+            _requireActionConfirmation.value = store.isActionConfirmationRequired()
+            _memories.value = store.loadMemories()
+            _customPersonas.value = store.loadCustomPersonas()
+            _activeCustomPersonaId.value = store.loadActiveCustomPersonaId()
+            _plannerTasks.value = store.loadPlannerTasks()
+        }
         NeonAiWorker.catalogProvider = { neonShopCatalog }
         _backgroundExecutionEnabled.value = NeonBackgroundStore.isBackgroundExecutionEnabled(app)
 
@@ -322,6 +363,132 @@ class NeonViewModel(
             }
         }
         syncBackgroundTasks()
+    }
+
+    fun setDarkTheme(dark: Boolean) {
+        _isDarkTheme.value = dark
+        prefsStore?.setDarkTheme(dark)
+    }
+
+    fun setAutoSpeakEnabled(enabled: Boolean) {
+        _autoSpeakEnabled.value = enabled
+        prefsStore?.setAutoSpeakEnabled(enabled)
+    }
+
+    fun setMemoryEnabled(enabled: Boolean) {
+        _memoryEnabled.value = enabled
+        prefsStore?.setMemoryEnabled(enabled)
+    }
+
+    fun setActionConfirmationRequired(required: Boolean) {
+        _requireActionConfirmation.value = required
+        prefsStore?.setActionConfirmationRequired(required)
+    }
+
+    fun addMemory(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val updated = listOf(NeonMemoryItem(id = "mem_${UUID.randomUUID().toString().take(8)}", text = clean)) + _memories.value
+        _memories.value = updated.take(25)
+        prefsStore?.saveMemories(_memories.value)
+    }
+
+    fun toggleMemoryItem(id: String) {
+        val updated = _memories.value.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
+        _memories.value = updated
+        prefsStore?.saveMemories(updated)
+    }
+
+    fun deleteMemory(id: String) {
+        val updated = _memories.value.filterNot { it.id == id }
+        _memories.value = updated
+        prefsStore?.saveMemories(updated)
+    }
+
+    fun addCustomPersona(name: String, instruction: String) {
+        val cleanName = name.trim()
+        val cleanInstr = instruction.trim()
+        if (cleanName.isEmpty() || cleanInstr.isEmpty()) return
+        val item = CustomPersona(
+            id = "cp_${UUID.randomUUID().toString().take(8)}",
+            name = cleanName,
+            instruction = cleanInstr
+        )
+        val updated = listOf(item) + _customPersonas.value
+        _customPersonas.value = updated.take(12)
+        _activeCustomPersonaId.value = item.id
+        prefsStore?.saveCustomPersonas(_customPersonas.value)
+        prefsStore?.setActiveCustomPersonaId(item.id)
+    }
+
+    fun selectCustomPersona(id: String?) {
+        _activeCustomPersonaId.value = id
+        prefsStore?.setActiveCustomPersonaId(id)
+    }
+
+    fun deleteCustomPersona(id: String) {
+        val updated = _customPersonas.value.filterNot { it.id == id }
+        _customPersonas.value = updated
+        prefsStore?.saveCustomPersonas(updated)
+        if (_activeCustomPersonaId.value == id) {
+            _activeCustomPersonaId.value = null
+            prefsStore?.setActiveCustomPersonaId(null)
+        }
+    }
+
+    fun addPlannerTask(title: String, dateIso: String, timeLabel: String, category: String, reminderEnabled: Boolean) {
+        val clean = title.trim()
+        if (clean.isEmpty()) return
+        val task = PlannerTask(
+            id = "task_${UUID.randomUUID().toString().take(8)}",
+            title = clean,
+            dateIso = dateIso,
+            timeLabel = timeLabel,
+            category = category,
+            reminderEnabled = reminderEnabled,
+            completed = false
+        )
+        val updated = listOf(task) + _plannerTasks.value
+        _plannerTasks.value = updated.take(50)
+        prefsStore?.savePlannerTasks(_plannerTasks.value)
+    }
+
+    fun togglePlannerTask(id: String) {
+        val updated = _plannerTasks.value.map { if (it.id == id) it.copy(completed = !it.completed) else it }
+        _plannerTasks.value = updated
+        prefsStore?.savePlannerTasks(updated)
+    }
+
+    fun deletePlannerTask(id: String) {
+        val updated = _plannerTasks.value.filterNot { it.id == id }
+        _plannerTasks.value = updated
+        prefsStore?.savePlannerTasks(updated)
+    }
+
+    fun clearAllLocalPreferencesData() {
+        _memories.value = emptyList()
+        _customPersonas.value = emptyList()
+        _activeCustomPersonaId.value = null
+        _plannerTasks.value = emptyList()
+        prefsStore?.clearAllLocalData()
+        prefsStore?.setDarkTheme(_isDarkTheme.value)
+        prefsStore?.setActionConfirmationRequired(_requireActionConfirmation.value)
+    }
+
+    private fun composePromptWithContext(basePrompt: String): String {
+        val extra = buildList {
+            val activeCustom = _customPersonas.value.firstOrNull { it.id == _activeCustomPersonaId.value }
+            if (activeCustom != null) {
+                add("Active custom personality '${activeCustom.name}': ${activeCustom.instruction}")
+            }
+            if (_memoryEnabled.value) {
+                val enabledMemories = _memories.value.filter { it.enabled }.map { it.text }
+                if (enabledMemories.isNotEmpty()) {
+                    add("User preferences/memory:\n" + enabledMemories.joinToString("\n") { "- $it" })
+                }
+            }
+        }
+        return if (extra.isEmpty()) basePrompt else "${extra.joinToString("\n\n")}\n\nUSER MESSAGE:\n$basePrompt"
     }
 
     internal fun detachBackgroundObserver() {
@@ -629,6 +796,7 @@ class NeonViewModel(
             return
         }
 
+        val contextualPrompt = composePromptWithContext(effectivePrompt)
         val ctx = appContext
         if (ctx != null && _backgroundExecutionEnabled.value) {
             val taskId = NeonAiWorker.newTaskId()
@@ -651,7 +819,7 @@ class NeonViewModel(
                 record = BackgroundTaskRecord(
                     id = taskId,
                     type = BackgroundTaskType.CHAT,
-                    prompt = effectivePrompt,
+                    prompt = contextualPrompt,
                     personaId = activePersona.id,
                     routingMode = activeRouting,
                     membershipTier = activeTier,
@@ -673,7 +841,7 @@ class NeonViewModel(
             try {
                 var latestFailoverReason: String? = null
                 val triResult = pipeline.executeFullPipeline(
-                    userRequest = effectivePrompt,
+                    userRequest = contextualPrompt,
                     taskContext = "Studio Chat (${activePersona.title})",
                     hasAttachedImage = imageBitmap != null,
                     expectJson = false,
@@ -686,7 +854,7 @@ class NeonViewModel(
                     runGeminiParaphrase = { researchNotes ->
                         engine.streamChatTurn(
                             history = modelHistory.toList(),
-                            userText = effectivePrompt,
+                            userText = contextualPrompt,
                             attachedImage = imageBitmap,
                             persona = activePersona,
                             routingMode = activeRouting,

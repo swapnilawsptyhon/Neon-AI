@@ -68,11 +68,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.firebase.configureAppCheck
 import com.example.model.StudioTab
+import com.example.football.ui.FootballKingdomScreen
 import com.example.ui.NeonViewModel
+import com.example.ui.NeonVoiceController
 import com.example.ui.components.NeonAuroraBackground
 import com.example.ui.components.NeonTopHeader
 import com.example.ui.screens.CardsWalletScreen
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
 import com.example.ui.screens.ChatStudioScreen
 import com.example.ui.screens.EngineMonitorScreen
 import com.example.ui.screens.ExternalAiWebScreen
@@ -80,9 +86,11 @@ import com.example.ui.screens.ExternalAiWebTarget
 import com.example.ui.screens.LocalOpenInAppWeb
 import com.example.ui.screens.LocalOpenMuseHub
 import com.example.ui.screens.MuseHubScreen
+import com.example.ui.screens.NeonControlsHubScreen
 import com.example.ui.screens.NeonShopScreen
 import com.example.ui.screens.PromptLabScreen
 import com.example.ui.theme.CyberSurface
+import com.example.ui.theme.LocalNeonPalette
 import com.example.ui.theme.MistSlate
 import com.example.ui.theme.NeonAiTheme
 import com.example.ui.theme.NeonCyan
@@ -104,8 +112,11 @@ class MainActivity : ComponentActivity() {
         // STEP 2: Enable edge-to-edge display and launch Neon AI Studio
         enableEdgeToEdge()
         setContent {
-            NeonAiTheme {
+            val sharedVm: NeonViewModel = viewModel()
+            val isDark by sharedVm.isDarkTheme.collectAsStateWithLifecycle()
+            NeonAiTheme(darkTheme = isDark) {
                 NeonAiApp(
+                    viewModel = sharedVm,
                     requestedTabFromIntent = requestedTabState,
                     onConsumedIntentTab = { requestedTabState = null }
                 )
@@ -203,12 +214,38 @@ fun NeonAiApp(
     val aiCouncilState by viewModel.aiCouncilState.collectAsStateWithLifecycle()
     val backgroundExecutionEnabled by viewModel.backgroundExecutionEnabled.collectAsStateWithLifecycle()
     val backgroundTasks by viewModel.backgroundTasks.collectAsStateWithLifecycle()
+    val isDarkTheme by viewModel.isDarkTheme.collectAsStateWithLifecycle()
+    val autoSpeakEnabled by viewModel.autoSpeakEnabled.collectAsStateWithLifecycle()
+    val memoryEnabled by viewModel.memoryEnabled.collectAsStateWithLifecycle()
+    val requireActionConfirmation by viewModel.requireActionConfirmation.collectAsStateWithLifecycle()
+    val memories by viewModel.memories.collectAsStateWithLifecycle()
+    val customPersonas by viewModel.customPersonas.collectAsStateWithLifecycle()
+    val activeCustomPersonaId by viewModel.activeCustomPersonaId.collectAsStateWithLifecycle()
+    val plannerTasks by viewModel.plannerTasks.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val copiedMessage = stringResource(R.string.copied_toast)
+
+    val voiceController = remember(context) { NeonVoiceController(context) }
+    val speakingMessageId by voiceController.speakingMessageId.collectAsStateWithLifecycle()
+    var lastAutoSpokenId by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(voiceController) {
+        onDispose { voiceController.release() }
+    }
+
+    LaunchedEffect(messages.size, autoSpeakEnabled) {
+        if (autoSpeakEnabled) {
+            val latest = messages.lastOrNull()
+            if (latest != null && !latest.isUser && latest.id != lastAutoSpokenId) {
+                lastAutoSpokenId = latest.id
+                voiceController.speak(latest.id, latest.text)
+            }
+        }
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -250,9 +287,19 @@ fun NeonAiApp(
 
     var activeWebTarget by remember { mutableStateOf<ExternalAiWebTarget?>(null) }
     var isMuseOpen by remember { mutableStateOf(false) }
+    var isFootballKingdomOpen by rememberSaveable { mutableStateOf(false) }
+    var isControlsHubOpen by rememberSaveable { mutableStateOf(false) }
+    var pendingCouncilTopic by remember { mutableStateOf<String?>(null) }
+    val palette = LocalNeonPalette.current
 
     // Handle system back on secondary tabs when overlays are closed
-    BackHandler(enabled = !isMuseOpen && activeWebTarget == null && selectedTab != StudioTab.STUDIO) {
+    BackHandler(
+        enabled = !isMuseOpen &&
+            !isFootballKingdomOpen &&
+            !isControlsHubOpen &&
+            activeWebTarget == null &&
+            selectedTab != StudioTab.STUDIO
+    ) {
         viewModel.selectTab(StudioTab.STUDIO)
     }
 
@@ -271,7 +318,7 @@ fun NeonAiApp(
                 bottomBar = {
                     if (!useRail) {
                         NavigationBar(
-                            containerColor = CyberSurface.copy(alpha = 0.96f),
+                            containerColor = palette.surface.copy(alpha = 0.96f),
                             tonalElevation = 0.dp,
                             modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
                         ) {
@@ -296,11 +343,11 @@ fun NeonAiApp(
                                         )
                                     },
                                     colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = NeonCyan,
-                                        selectedTextColor = StarlightWhite,
-                                        indicatorColor = NeonCyan.copy(alpha = 0.16f),
-                                        unselectedIconColor = MistSlate,
-                                        unselectedTextColor = MistSlate
+                                        selectedIconColor = palette.accentBlue,
+                                        selectedTextColor = palette.textPrimary,
+                                        indicatorColor = palette.accentBlue.copy(alpha = 0.16f),
+                                        unselectedIconColor = palette.textSecondary,
+                                        unselectedTextColor = palette.textSecondary
                                     ),
                                     modifier = Modifier.testTag(dest.testTag)
                                 )
@@ -367,7 +414,11 @@ fun NeonAiApp(
                             showNewChatAction = selectedTab == StudioTab.STUDIO && messages.isNotEmpty(),
                             onNewChat = { viewModel.clearChat() },
                             onOpenEngine = { viewModel.selectTab(StudioTab.ENGINE) },
-                            onOpenMembership = viewModel::openMembershipStore
+                            onOpenMembership = viewModel::openMembershipStore,
+                            isDarkTheme = isDarkTheme,
+                            onToggleTheme = { viewModel.setDarkTheme(!isDarkTheme) },
+                            onOpenControlsHub = { isControlsHubOpen = true },
+                            onOpenFootballKingdom = { isFootballKingdomOpen = true }
                         )
 
                         when (selectedTab) {
@@ -395,8 +446,21 @@ fun NeonAiApp(
                                 backgroundExecutionEnabled = backgroundExecutionEnabled,
                                 onOpenEngine = { viewModel.selectTab(StudioTab.ENGINE) },
                                 aiCouncilState = aiCouncilState,
-                                onAskAllCouncil = viewModel::askAllAiCouncil,
+                                onAskAllCouncil = { topic ->
+                                    if (requireActionConfirmation) {
+                                        pendingCouncilTopic = topic
+                                    } else {
+                                        viewModel.askAllAiCouncil(topic)
+                                    }
+                                },
                                 onDismissAiCouncil = viewModel::dismissAiCouncil,
+                                speakingMessageId = speakingMessageId,
+                                onToggleSpeakMessage = { id, text -> voiceController.toggleSpeak(id, text) },
+                                onVoiceError = { err ->
+                                    scope.launch { snackbarHostState.showSnackbar(err) }
+                                },
+                                onOpenFootballKingdom = { isFootballKingdomOpen = true },
+                                onOpenControlsHub = { isControlsHubOpen = true },
                                 modifier = Modifier.weight(1f)
                             )
 
@@ -510,6 +574,67 @@ fun NeonAiApp(
                 }
             }
         }
+    }
+
+    if (isFootballKingdomOpen) {
+        FootballKingdomScreen(
+            onClose = { isFootballKingdomOpen = false },
+            membershipTier = membershipTier,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    if (isControlsHubOpen) {
+        NeonControlsHubScreen(
+            isDarkTheme = isDarkTheme,
+            autoSpeakEnabled = autoSpeakEnabled,
+            memoryEnabled = memoryEnabled,
+            requireActionConfirmation = requireActionConfirmation,
+            memories = memories,
+            customPersonas = customPersonas,
+            activeCustomPersonaId = activeCustomPersonaId,
+            plannerTasks = plannerTasks,
+            onClose = { isControlsHubOpen = false },
+            onToggleDarkTheme = viewModel::setDarkTheme,
+            onToggleAutoSpeak = viewModel::setAutoSpeakEnabled,
+            onToggleMemory = viewModel::setMemoryEnabled,
+            onToggleActionConfirmation = viewModel::setActionConfirmationRequired,
+            onAddMemory = viewModel::addMemory,
+            onToggleMemoryItem = viewModel::toggleMemoryItem,
+            onDeleteMemory = viewModel::deleteMemory,
+            onAddCustomPersona = viewModel::addCustomPersona,
+            onSelectCustomPersona = viewModel::selectCustomPersona,
+            onDeleteCustomPersona = viewModel::deleteCustomPersona,
+            onAddPlannerTask = viewModel::addPlannerTask,
+            onTogglePlannerTask = viewModel::togglePlannerTask,
+            onDeletePlannerTask = viewModel::deletePlannerTask,
+            onClearAllLocalData = viewModel::clearAllLocalPreferencesData,
+            onFeedback = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    pendingCouncilTopic?.let { topic ->
+        AlertDialog(
+            onDismissRequest = { pendingCouncilTopic = null },
+            title = { Text("Run 5-AI Research?") },
+            text = { Text("Neon AI will send this prompt to the 5-AI research council backend:\n\n\"${topic.take(180)}\"") },
+            confirmButton = {
+                Button(onClick = {
+                    pendingCouncilTopic = null
+                    viewModel.askAllAiCouncil(topic)
+                }) {
+                    Text("Approve & Research")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCouncilTopic = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     if (isMuseOpen) {

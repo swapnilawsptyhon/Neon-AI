@@ -26,12 +26,18 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.StopCircle
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -78,6 +84,7 @@ import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
 import com.example.ui.theme.CyberSurfaceHigh
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.LocalNeonPalette
 import com.example.ui.theme.MistSlate
 import com.example.ui.theme.NeonAmber
 import com.example.ui.theme.NeonCoral
@@ -105,12 +112,13 @@ fun NeonAuroraBackground(
         label = "aurora_pulse"
     )
 
+    val palette = LocalNeonPalette.current
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(ObsidianVoid)
+            .background(palette.background)
     ) {
-        // Serene Meta AI-inspired ambient halo (no grid lines or heavy neon tint)
+        // Serene neon blue & purple ambient halo adapting cleanly to dark/light mode
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -120,8 +128,8 @@ fun NeonAuroraBackground(
                     val topRadius = size.maxDimension * 0.58f
                     val topBrush = Brush.radialGradient(
                         colors = listOf(
-                            Ultraviolet.copy(alpha = 0.14f),
-                            NeonCyan.copy(alpha = 0.08f),
+                            palette.accentPurple.copy(alpha = if (palette.isDark) 0.16f else 0.08f),
+                            palette.accentBlue.copy(alpha = if (palette.isDark) 0.10f else 0.06f),
                             Color.Transparent
                         ),
                         center = topCenter,
@@ -130,7 +138,10 @@ fun NeonAuroraBackground(
                     val sideCenter = Offset(size.width * 0.85f, size.height * 0.82f)
                     val sideRadius = size.maxDimension * 0.42f
                     val sideBrush = Brush.radialGradient(
-                        colors = listOf(NeonMagenta.copy(alpha = 0.06f), Color.Transparent),
+                        colors = listOf(
+                            palette.accentPurple.copy(alpha = if (palette.isDark) 0.08f else 0.04f),
+                            Color.Transparent
+                        ),
                         center = sideCenter,
                         radius = sideRadius
                     )
@@ -153,12 +164,17 @@ fun NeonTopHeader(
     onNewChat: () -> Unit,
     onOpenEngine: () -> Unit,
     onOpenMembership: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isDarkTheme: Boolean = true,
+    onToggleTheme: () -> Unit = {},
+    onOpenControlsHub: () -> Unit = {},
+    onOpenFootballKingdom: () -> Unit = {}
 ) {
+    val palette = LocalNeonPalette.current
     val tierColor = when (membershipTier) {
         NeonMembershipTier.FREE -> NeonAmber
         NeonMembershipTier.PRO -> NeonMint
-        NeonMembershipTier.ULTRA -> NeonMagenta
+        NeonMembershipTier.ULTRA -> palette.accentPurple
     }
     val tierPillText = when (val limit = membershipTier.freeRequestLimit) {
         null -> membershipTier.badge
@@ -167,33 +183,33 @@ fun NeonTopHeader(
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = ObsidianVoid.copy(alpha = 0.86f)
+        color = palette.background.copy(alpha = 0.9f)
     ) {
         Column {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    MetaAiOrb(size = 30.dp, showGlow = false)
+                    MetaAiOrb(size = 28.dp, showGlow = false)
                     Text(
                         text = stringResource(R.string.brand_title),
-                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                        color = StarlightWhite,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = palette.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = CyberSurfaceElevated,
-                        border = BorderStroke(1.dp, SubtleOutline),
+                        color = palette.surfaceElevated,
+                        border = BorderStroke(1.dp, palette.outline),
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .clickable(onClick = onOpenEngine)
@@ -202,16 +218,55 @@ fun NeonTopHeader(
                         Text(
                             text = if (routingMode == RoutingMode.AUTO_FAILOVER) "G4" else "G4H",
                             style = MaterialTheme.typography.labelSmall,
-                            color = NeonCyan,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            color = palette.accentBlue,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
                 }
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
+                    IconButton(
+                        onClick = onOpenFootballKingdom,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("header_football_kingdom_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WorkspacePremium,
+                            contentDescription = "Open Neon Football Kingdom",
+                            tint = Color(0xFFF2C14E),
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onOpenControlsHub,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("header_controls_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Tune,
+                            contentDescription = "Controls, planner, memory and privacy",
+                            tint = palette.accentBlue,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onToggleTheme,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("header_theme_toggle")
+                    ) {
+                        Icon(
+                            imageVector = if (isDarkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
+                            contentDescription = if (isDarkTheme) "Switch to light mode" else "Switch to dark mode",
+                            tint = palette.accentPurple,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = tierColor.copy(alpha = 0.14f),
@@ -225,7 +280,7 @@ fun NeonTopHeader(
                             text = tierPillText,
                             style = MaterialTheme.typography.labelSmall,
                             color = tierColor,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
                         )
                     }
 
@@ -239,7 +294,7 @@ fun NeonTopHeader(
                             Icon(
                                 imageVector = Icons.Rounded.AddComment,
                                 contentDescription = stringResource(R.string.new_session),
-                                tint = StarlightWhite,
+                                tint = palette.textPrimary,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -250,7 +305,7 @@ fun NeonTopHeader(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(0.5.dp)
-                    .background(SubtleOutline.copy(alpha = 0.7f))
+                    .background(palette.outline.copy(alpha = 0.7f))
             )
         }
     }
@@ -401,8 +456,11 @@ fun NeonMessageBubble(
     message: ChatMessage,
     onCopied: () -> Unit,
     modifier: Modifier = Modifier,
-    onResearchWithAll: ((String) -> Unit)? = null
+    onResearchWithAll: ((String) -> Unit)? = null,
+    isSpeaking: Boolean = false,
+    onToggleSpeak: (() -> Unit)? = null
 ) {
+    val palette = LocalNeonPalette.current
     val clipboardManager = LocalClipboardManager.current
 
     if (message.isUser) {
@@ -483,21 +541,38 @@ fun NeonMessageBubble(
                     }
                 }
 
-                IconButton(
-                    onClick = {
-                        clipboardManager.setText(AnnotatedString(message.text))
-                        onCopied()
-                    },
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("copy_response_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.ContentCopy,
-                        contentDescription = stringResource(R.string.copy_response),
-                        tint = MistSlate,
-                        modifier = Modifier.size(18.dp)
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onToggleSpeak != null) {
+                        IconButton(
+                            onClick = onToggleSpeak,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("speak_response_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isSpeaking) Icons.Outlined.StopCircle else Icons.AutoMirrored.Outlined.VolumeUp,
+                                contentDescription = if (isSpeaking) "Stop speaking" else "Read response aloud",
+                                tint = if (isSpeaking) palette.accentBlue else palette.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            clipboardManager.setText(AnnotatedString(message.text))
+                            onCopied()
+                        },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("copy_response_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentCopy,
+                            contentDescription = stringResource(R.string.copy_response),
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
 

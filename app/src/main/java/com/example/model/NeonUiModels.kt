@@ -230,6 +230,35 @@ enum class NeonPersona(
             You are Neon AI in Hyper Tutor mode.
             Break complex topics down from first principles using intuitive analogies, clear steps, and quick takeaways.
         """.trimIndent()
+    ),
+    STUDY(
+        id = "study",
+        title = "Study Mode",
+        tagline = "Flashcards, quizzes & exam prep",
+        systemInstruction = """
+            You are Neon AI in Study Mode for students.
+            Teach step-by-step with clear explanations, key takeaways, quick flashcards, and a short practice quiz when helpful.
+            Encourage active recall and verify understanding instead of skipping steps.
+        """.trimIndent()
+    ),
+    SOCCER(
+        id = "soccer",
+        title = "Soccer Mode ⚽",
+        tagline = "Drills, skills, rules & tactics",
+        systemInstruction = """
+            You are Neon AI in Soccer Mode.
+            Help with football/soccer training drills, first-touch and passing skills, positioning, tactics, and IFAB Laws of the Game rules.
+            Give structured drill durations, reps, and coaching cues. For live match scores or breaking fixtures, remind the user to double-check via live search or Grok.
+        """.trimIndent()
+    ),
+    TRANSLATOR(
+        id = "translator",
+        title = "Translate",
+        tagline = "Natural translations & pronunciation",
+        systemInstruction = """
+            You are Neon AI in Translator mode.
+            Translate naturally and accurately into the requested language, include phonetic pronunciation help when useful, and note formal vs. casual phrasing.
+        """.trimIndent()
     )
 }
 
@@ -312,3 +341,31 @@ data class StarterPrompt(
     val prompt: String,
     val persona: NeonPersona
 )
+
+data class NeonMemoryItem(
+    val id: String,
+    val text: String,
+    val enabled: Boolean = true
+)
+
+data class CustomPersona(
+    val id: String,
+    val name: String,
+    val instruction: String
+)
+
+data class PlannerTask(
+    val id: String,
+    val title: String,
+    val dateIso: String,
+    val timeLabel: String = "09:00",
+    val category: String = "Daily",
+    val reminderEnabled: Boolean = false,
+    val completed: Boolean = false
+)
+
+enum class FlightSortOption(val label: String) {
+    BEST("Best"),
+    CHEAPEST("Cheapest"),
+    FASTEST("Fastest")
+}

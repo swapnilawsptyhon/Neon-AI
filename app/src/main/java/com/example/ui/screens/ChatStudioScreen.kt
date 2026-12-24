@@ -35,12 +35,19 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -94,6 +101,8 @@ import com.example.ui.components.NeonErrorBanner
 import com.example.ui.components.NeonMessageBubble
 import com.example.ui.components.NeonStreamingBubble
 import com.example.ui.components.StudioModelLineupCard
+import com.example.ui.NeonVoiceController
+import com.example.ui.theme.LocalNeonPalette
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
 import com.example.ui.theme.CyberSurfaceHigh
@@ -131,8 +140,14 @@ fun ChatStudioScreen(
     onOpenEngine: () -> Unit = {},
     aiCouncilState: AiCouncilUiState = AiCouncilUiState.Idle,
     onAskAllCouncil: (String) -> Unit = {},
-    onDismissAiCouncil: () -> Unit = {}
+    onDismissAiCouncil: () -> Unit = {},
+    speakingMessageId: String? = null,
+    onToggleSpeakMessage: (String, String) -> Unit = { _, _ -> },
+    onVoiceError: (String) -> Unit = {},
+    onOpenFootballKingdom: () -> Unit = {},
+    onOpenControlsHub: () -> Unit = {}
 ) {
+    val palette = LocalNeonPalette.current
     var draftPrompt by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
     val context = LocalContext.current
@@ -142,6 +157,32 @@ fun ChatStudioScreen(
     ) { uri ->
         if (uri != null) {
             onAttachImage(uri)
+        }
+    }
+
+    val speechLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)
+            val spoken = matches?.firstOrNull()?.trim().orEmpty()
+            if (spoken.isNotEmpty()) {
+                draftPrompt = if (draftPrompt.isBlank()) spoken else "$draftPrompt $spoken"
+            }
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            runCatching {
+                speechLauncher.launch(NeonVoiceController.buildSpeechInputIntent())
+            }.onFailure {
+                onVoiceError("Voice input is unavailable on this device.")
+            }
+        } else {
+            onVoiceError("Microphone permission is needed for voice input.")
         }
     }
 
@@ -239,6 +280,83 @@ fun ChatStudioScreen(
                     item {
                         NeonHeroBannerCard()
                     }
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = Color(0xFF1A1522),
+                                border = BorderStroke(
+                                    1.dp,
+                                    Brush.linearGradient(listOf(Color(0xFFF2C14E), Color(0xFF9B5CFF)))
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable(onClick = onOpenFootballKingdom)
+                                    .testTag("home_football_kingdom_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.WorkspacePremium,
+                                        contentDescription = null,
+                                        tint = Color(0xFFF2C14E),
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Text(
+                                        text = "Football Kingdom",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = Color(0xFFFFDE7D),
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "XP, drills, quiz & AI coach",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFFA8A0BC)
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = palette.surfaceElevated,
+                                border = BorderStroke(
+                                    1.dp,
+                                    Brush.linearGradient(listOf(palette.accentBlue, palette.accentPurple))
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable(onClick = onOpenControlsHub)
+                                    .testTag("home_controls_planner_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.CalendarMonth,
+                                        contentDescription = null,
+                                        tint = palette.accentBlue,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Text(
+                                        text = "Planner & Privacy",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = palette.textPrimary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "Reminders, memory & personas",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
                     if (membershipTier == NeonMembershipTier.FREE) {
                         item {
                             NeonAccessQuotaBanner(
@@ -252,7 +370,7 @@ fun ChatStudioScreen(
                         Text(
                             text = "Try asking",
                             style = MaterialTheme.typography.labelLarge,
-                            color = MistSlate,
+                            color = palette.textSecondary,
                             modifier = Modifier.padding(top = 6.dp, start = 4.dp)
                         )
                     }
@@ -292,7 +410,11 @@ fun ChatStudioScreen(
                             NeonMessageBubble(
                                 message = msg,
                                 onCopied = onCopied,
-                                onResearchWithAll = { text -> onAskAllCouncil(text) }
+                                onResearchWithAll = { text -> onAskAllCouncil(text) },
+                                isSpeaking = speakingMessageId == msg.id,
+                                onToggleSpeak = if (!msg.isUser) {
+                                    { onToggleSpeakMessage(msg.id, msg.text) }
+                                } else null
                             )
                         }
 
@@ -397,16 +519,22 @@ fun ChatStudioScreen(
                 }
             }
 
-            // Floating Meta AI-style pill composer
+            // Floating Meta AI-style glowing pill composer
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 shape = RoundedCornerShape(30.dp),
-                color = CyberSurfaceElevated,
+                color = palette.surfaceElevated,
                 border = BorderStroke(
-                    width = 1.dp,
-                    color = if (draftPrompt.isNotBlank()) NeonCyan.copy(alpha = 0.65f) else SubtleOutline
+                    width = if (draftPrompt.isNotBlank()) 1.5.dp else 1.dp,
+                    brush = Brush.linearGradient(
+                        if (draftPrompt.isNotBlank()) {
+                            listOf(palette.accentBlue, palette.accentPurple)
+                        } else {
+                            listOf(palette.outline, palette.accentPurple.copy(alpha = 0.45f))
+                        }
+                    )
                 )
             ) {
                 Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
@@ -540,9 +668,9 @@ fun ChatStudioScreen(
                                 unfocusedContainerColor = Color.Transparent,
                                 focusedIndicatorColor = Color.Transparent,
                                 unfocusedIndicatorColor = Color.Transparent,
-                                focusedTextColor = StarlightWhite,
-                                unfocusedTextColor = StarlightWhite,
-                                cursorColor = NeonCyan
+                                focusedTextColor = palette.textPrimary,
+                                unfocusedTextColor = palette.textPrimary,
+                                cursorColor = palette.accentBlue
                             ),
                             maxLines = 4,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
@@ -559,6 +687,34 @@ fun ChatStudioScreen(
                                 .weight(1f)
                                 .testTag("chat_prompt_input")
                         )
+
+                        IconButton(
+                            onClick = {
+                                val hasMic = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (hasMic) {
+                                    runCatching {
+                                        speechLauncher.launch(NeonVoiceController.buildSpeechInputIntent())
+                                    }.onFailure {
+                                        onVoiceError("Voice input is unavailable on this device.")
+                                    }
+                                } else {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            },
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("voice_input_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Mic,
+                                contentDescription = "Speak to Neon AI",
+                                tint = if (isBusy) palette.textSecondary.copy(alpha = 0.4f) else palette.accentPurple
+                            )
+                        }
 
                         val canSend = !isBusy && (draftPrompt.isNotBlank() || attachedBitmap != null)
                         IconButton(
@@ -606,12 +762,13 @@ fun ChatStudioScreen(
 
 @Composable
 private fun NeonHeroBannerCard() {
+    val palette = LocalNeonPalette.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 24.dp, bottom = 14.dp, start = 12.dp, end = 12.dp),
+            .padding(top = 20.dp, bottom = 10.dp, start = 12.dp, end = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         MetaAiOrb(size = 80.dp, showGlow = true)
         Column(
@@ -621,13 +778,13 @@ private fun NeonHeroBannerCard() {
             Text(
                 text = stringResource(R.string.hero_headline),
                 style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
-                color = StarlightWhite,
+                color = palette.textPrimary,
                 textAlign = TextAlign.Center
             )
             Text(
                 text = stringResource(R.string.hero_description),
                 style = MaterialTheme.typography.bodyMedium,
-                color = MistSlate,
+                color = palette.textSecondary,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.widthIn(max = 320.dp)
             )
