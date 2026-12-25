@@ -55,10 +55,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.football.CoachChatMessage
 import com.example.football.CoachUiState
+import com.example.football.FootballDataClient
 import com.example.football.FootballKingdomCatalog
 import com.example.football.FootballKingdomEngine
 import com.example.football.FootballKingdomUiState
 import com.example.football.FootballKingdomViewModel
+import com.example.football.FootballMatchesUiState
 import com.example.football.FootballPlayerProgress
 import com.example.football.KingdomTab
 import com.example.football.QuizDifficulty
@@ -73,10 +75,13 @@ fun FootballKingdomScreen(
     viewModel: FootballKingdomViewModel = viewModel(),
     initialTab: KingdomTab? = null,
     coachDraft: String? = null,
-    relevantMemories: (String) -> List<String> = { emptyList() }
+    relevantMemories: (String) -> List<String> = { emptyList() },
+    footballDataClient: FootballDataClient? = null,
+    onOpenBackendSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    LaunchedEffect(context, initialTab) {
+    LaunchedEffect(context, initialTab, footballDataClient) {
+        footballDataClient?.let { viewModel.attachFootballDataClient(it) }
         viewModel.attachStorage(context)
         initialTab?.let { viewModel.selectTab(it) }
     }
@@ -84,6 +89,9 @@ fun FootballKingdomScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val coachMessages by viewModel.coachMessages.collectAsStateWithLifecycle()
     val coachState by viewModel.coachState.collectAsStateWithLifecycle()
+    val selectedCompetition by viewModel.selectedCompetition.collectAsStateWithLifecycle()
+    val feedMode by viewModel.feedMode.collectAsStateWithLifecycle()
+    val matchesUiState by viewModel.matchesUiState.collectAsStateWithLifecycle()
 
     BackHandler(onBack = onClose)
 
@@ -105,8 +113,16 @@ fun FootballKingdomScreen(
         onResetProgress = viewModel::resetAllProgress,
         onAskCoach = { question -> viewModel.askCoach(question, membershipTier, relevantMemories(question)) },
         onDismissCoachError = viewModel::clearCoachError,
+        onClearCoachHistory = viewModel::clearCoachHistory,
         onDismissStatus = viewModel::clearStatusMessage,
         coachDraft = coachDraft,
+        selectedCompetition = selectedCompetition,
+        feedMode = feedMode,
+        matchesUiState = matchesUiState,
+        onSelectCompetition = viewModel::selectCompetition,
+        onSelectFeedMode = viewModel::selectFeedMode,
+        onRefreshMatches = viewModel::refreshMatchesFeed,
+        onOpenBackendSettings = onOpenBackendSettings,
         modifier = modifier
     )
 }
@@ -132,7 +148,15 @@ fun FootballKingdomContent(
     onDismissCoachError: () -> Unit,
     onDismissStatus: () -> Unit,
     modifier: Modifier = Modifier,
-    coachDraft: String? = null
+    coachDraft: String? = null,
+    onClearCoachHistory: () -> Unit = {},
+    selectedCompetition: String = "PL",
+    feedMode: FootballFeedMode = FootballFeedMode.FIXTURES,
+    matchesUiState: FootballMatchesUiState = FootballMatchesUiState.Idle,
+    onSelectCompetition: (String) -> Unit = {},
+    onSelectFeedMode: (FootballFeedMode) -> Unit = {},
+    onRefreshMatches: () -> Unit = {},
+    onOpenBackendSettings: () -> Unit = {}
 ) {
     var showProfileDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
@@ -285,6 +309,16 @@ fun FootballKingdomContent(
                                 onEditProfile = { showProfileDialog = true },
                                 modifier = Modifier.fillMaxSize()
                             )
+                            KingdomTab.MATCHES -> KingdomMatchesSection(
+                                selectedCompetition = selectedCompetition,
+                                feedMode = feedMode,
+                                uiState = matchesUiState,
+                                onSelectCompetition = onSelectCompetition,
+                                onSelectFeedMode = onSelectFeedMode,
+                                onRefresh = onRefreshMatches,
+                                onOpenBackendSettings = onOpenBackendSettings,
+                                modifier = Modifier.fillMaxSize()
+                            )
                             KingdomTab.PATHS -> KingdomPathsSection(
                                 state = uiState,
                                 onOpenPathSkills = { path ->
@@ -316,6 +350,7 @@ fun FootballKingdomContent(
                                 coachState = coachState,
                                 onAskCoach = onAskCoach,
                                 onDismissError = onDismissCoachError,
+                                onClearHistory = onClearCoachHistory,
                                 initialDraft = coachDraft,
                                 modifier = Modifier.fillMaxSize()
                             )

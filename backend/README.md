@@ -16,6 +16,10 @@ Zero-dependency **Node.js 22+** HTTPS backend matching the Android `FlightBookin
 | `GET /v1/flights/checkout/return` | Public | Dark-themed checkout confirmation page |
 | `GET /v1/flights/checkout/cancel` | Public | Dark-themed checkout cancellation page |
 | `POST /v1/ai/council` | Optional Bearer | Calls configured Grok, Claude, ChatGPT, Meta AI, and Gemini APIs in parallel |
+| `POST /v1/ai/intent` | Optional Bearer | Server-side Gemini structured JSON intent classifier and router |
+| `GET /v1/football/competitions` | Optional Bearer | Lists supported football-data.org competitions and live config flag |
+| `GET /v1/football/competitions/:code/standings` | Optional Bearer | Live league standings proxy (60s cache, zero fabricated tables) |
+| `GET /v1/football/competitions/:code/matches` | Optional Bearer | Live fixtures/results proxy (`?status=SCHEDULED|TIMED|LIVE|FINISHED`) |
 
 | `GET /setup` | First-run claim / Passphrase | Web UI to configure keys in an AES-256-GCM encrypted vault (no env vars required) |
 | `GET /api/setup/status` | Public | Vault state and per-key configured flags/sources (never exposes secrets) |

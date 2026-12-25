@@ -4,10 +4,12 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.NeonAiEngine
+import com.example.football.ui.FootballFeedMode
 import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.RoutingMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +27,17 @@ class FootballKingdomViewModel(
 
     private var repository: FootballKingdomRepository = initialRepository
     private var storageAttached = false
+    private var footballDataClient: FootballDataClient = FootballDataClient(rawBaseUrl = "")
+    private var matchesJob: Job? = null
+
+    private val _selectedCompetition = MutableStateFlow("PL")
+    val selectedCompetition: StateFlow<String> = _selectedCompetition.asStateFlow()
+
+    private val _feedMode = MutableStateFlow(FootballFeedMode.FIXTURES)
+    val feedMode: StateFlow<FootballFeedMode> = _feedMode.asStateFlow()
+
+    private val _matchesUiState = MutableStateFlow<FootballMatchesUiState>(FootballMatchesUiState.Idle)
+    val matchesUiState: StateFlow<FootballMatchesUiState> = _matchesUiState.asStateFlow()
 
     private val _uiState = MutableStateFlow<FootballKingdomUiState>(FootballKingdomUiState.Loading)
     val uiState: StateFlow<FootballKingdomUiState> = _uiState.asStateFlow()
@@ -52,6 +65,50 @@ class FootballKingdomViewModel(
         repository = SharedPreferencesFootballKingdomStorage(context.applicationContext)
         storageAttached = true
         loadFromRepository()
+    }
+
+    fun attachFootballDataClient(client: FootballDataClient) {
+        footballDataClient = client
+    }
+
+    fun selectCompetition(code: String) {
+        if (_selectedCompetition.value == code && _matchesUiState.value !is FootballMatchesUiState.Idle) return
+        _selectedCompetition.value = code
+        refreshMatchesFeed()
+    }
+
+    fun selectFeedMode(mode: FootballFeedMode) {
+        if (_feedMode.value == mode && _matchesUiState.value !is FootballMatchesUiState.Idle) return
+        _feedMode.value = mode
+        refreshMatchesFeed()
+    }
+
+    fun refreshMatchesFeed() {
+        matchesJob?.cancel()
+        val comp = _selectedCompetition.value
+        val mode = _feedMode.value
+        _matchesUiState.value = FootballMatchesUiState.Loading
+        matchesJob = viewModelScope.launch {
+            if (mode == FootballFeedMode.STANDINGS) {
+                when (val result = footballDataClient.getStandings(comp)) {
+                    is FootballDataResult.Success ->
+                        _matchesUiState.value = FootballMatchesUiState.LoadedStandings(result.data)
+                    is FootballDataResult.NotConfigured ->
+                        _matchesUiState.value = FootballMatchesUiState.NotConfigured(result.message)
+                    is FootballDataResult.Failure ->
+                        _matchesUiState.value = FootballMatchesUiState.Error(result.message)
+                }
+            } else {
+                when (val result = footballDataClient.getMatches(comp, status = mode.wireStatus)) {
+                    is FootballDataResult.Success ->
+                        _matchesUiState.value = FootballMatchesUiState.LoadedMatches(result.data)
+                    is FootballDataResult.NotConfigured ->
+                        _matchesUiState.value = FootballMatchesUiState.NotConfigured(result.message)
+                    is FootballDataResult.Failure ->
+                        _matchesUiState.value = FootballMatchesUiState.Error(result.message)
+                }
+            }
+        }
     }
 
     fun reload() {
@@ -117,6 +174,9 @@ class FootballKingdomViewModel(
     fun selectTab(tab: KingdomTab) {
         val current = _uiState.value as? FootballKingdomUiState.Ready ?: return
         _uiState.value = current.copy(selectedTab = tab, statusMessage = null)
+        if (tab == KingdomTab.MATCHES && _matchesUiState.value is FootballMatchesUiState.Idle) {
+            refreshMatchesFeed()
+        }
     }
 
     fun selectSkillFilter(path: ProgressionPath?) {

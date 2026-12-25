@@ -11,6 +11,7 @@ import {
   verifyStripeWebhookSignature,
 } from './crypto.mjs';
 import { createDuffelClient, getCarrierCheckInUrl, toPublicOffer } from './duffel.mjs';
+import { createFootballDataClient, FOOTBALL_COMPETITIONS } from './footballData.mjs';
 import { createSecretStore } from './secretStore.mjs';
 import { renderSetupPage } from './setupPage.mjs';
 import { createOrderStore } from './store.mjs';
@@ -355,6 +356,28 @@ export function createApp({
   const searchCache = createShortTtlSearchCache({ ttlMs: 30_000, maxEntries: 100, now });
   const inFlightIssuance = new Set();
   const inFlightCheckoutKeys = new Set();
+  const startedAtMs = now();
+  let cachedFootballApiKey = '';
+  let cachedFootballBaseUrl = '';
+  let cachedFootballClient = null;
+
+  function getFootballClient(activeConfig) {
+    if (
+      !cachedFootballClient ||
+      cachedFootballApiKey !== activeConfig.football.apiKey ||
+      cachedFootballBaseUrl !== activeConfig.football.baseUrl
+    ) {
+      cachedFootballApiKey = activeConfig.football.apiKey;
+      cachedFootballBaseUrl = activeConfig.football.baseUrl;
+      cachedFootballClient = createFootballDataClient({
+        config: activeConfig.football,
+        fetchImpl,
+        timeoutMs: activeConfig.upstreamTimeoutMs,
+        now,
+      });
+    }
+    return cachedFootballClient;
+  }
 
   function buildServices(activeConfig) {
     return {
@@ -378,6 +401,7 @@ export function createApp({
         fetchImpl,
         timeoutMs: activeConfig.upstreamTimeoutMs,
       }),
+      football: getFootballClient(activeConfig),
     };
   }
 
@@ -831,23 +855,41 @@ export function createApp({
 
       // Health & configuration status (booleans only, never leaks secrets)
       if (req.method === 'GET' && (pathname === '/health' || pathname === '/v1/status')) {
+        const aiCouncilStatus = services.aiCouncil.getStatus();
+        const aiCouncilReadyCount = Object.values(aiCouncilStatus).filter(Boolean).length;
+        const publicUrlOk = Boolean(validatePublicHttpsUrl(activeConfig.publicBaseUrl));
         return sendJson(res, 200, {
           ok: true,
           service: 'neon-ai-backend',
+          version: '1.0.0',
+          uptimeSeconds: Math.max(0, Math.floor((now() - startedAtMs) / 1000)),
+          serverTimeIso: new Date(now()).toISOString(),
           vaultState: secretStore ? secretStore.getVaultState() : 'disabled',
           flights: {
             duffelConfigured: services.duffel.isConfigured,
             stripeConfigured: services.stripe.isConfigured,
             stripeWebhookConfigured: Boolean(activeConfig.stripe.webhookSecret),
             duffelWebhookConfigured: Boolean(activeConfig.duffel.webhookSecret),
-            publicBaseUrlConfigured: Boolean(validatePublicHttpsUrl(activeConfig.publicBaseUrl)),
+            publicBaseUrlConfigured: publicUrlOk,
             persistentStoreEnabled: Boolean(activeStore.storeFilePath),
             clientAuthEnabled: Boolean(activeConfig.backendClientToken),
           },
-          aiCouncil: services.aiCouncil.getStatus(),
+          aiCouncil: aiCouncilStatus,
           aiIntent: {
             configured: services.agentIntent.isConfigured,
             model: activeConfig.ai.geminiModel,
+          },
+          footballData: {
+            configured: services.football.isConfigured,
+            provider: 'football-data.org',
+            competitions: FOOTBALL_COMPETITIONS.map((c) => c.code),
+          },
+          readiness: {
+            flightBookingReady:
+              services.duffel.isConfigured && services.stripe.isConfigured && publicUrlOk,
+            aiCouncilReadyCount,
+            aiIntentReady: services.agentIntent.isConfigured,
+            footballDataReady: services.football.isConfigured,
           },
         });
       }
@@ -1150,6 +1192,35 @@ export function createApp({
         const { value, error } = validateAgentIntentRequest(body, { todayIso: getUtcTodayIso(now()) });
         if (error) return sendJson(res, 400, { error });
         const result = await services.agentIntent.classifyIntent(value);
+        return sendJson(res, 200, result);
+      }
+
+      // 7) Live football data endpoints (football-data.org v4 proxy; never fabricates scores)
+      if (req.method === 'GET' && pathname === '/v1/football/competitions') {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        return sendJson(res, 200, {
+          configured: services.football.isConfigured,
+          provider: 'football-data.org',
+          competitions: FOOTBALL_COMPETITIONS,
+        });
+      }
+
+      const standingsMatch = pathname.match(/^\/v1\/football\/competitions\/([^/]+)\/standings$/);
+      if (req.method === 'GET' && standingsMatch) {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const code = safeDecodeSegment(standingsMatch[1]);
+        if (!code) return sendJson(res, 400, { error: 'Invalid competition code.' });
+        const result = await services.football.getStandings(code);
+        return sendJson(res, 200, result);
+      }
+
+      const matchesMatch = pathname.match(/^\/v1\/football\/competitions\/([^/]+)\/matches$/);
+      if (req.method === 'GET' && matchesMatch) {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const code = safeDecodeSegment(matchesMatch[1]);
+        if (!code) return sendJson(res, 400, { error: 'Invalid competition code.' });
+        const status = url.searchParams.get('status') || '';
+        const result = await services.football.getMatches(code, { status });
         return sendJson(res, 200, result);
       }
 

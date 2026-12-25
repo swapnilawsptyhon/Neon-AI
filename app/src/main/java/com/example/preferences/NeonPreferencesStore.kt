@@ -143,6 +143,14 @@ class NeonPreferencesStore(context: Context) {
         prefs.edit().putString(KEY_PLANNER_TASKS, arr.toString()).apply()
     }
 
+    fun loadBackendBaseUrl(): String? =
+        prefs.getString(KEY_BACKEND_BASE_URL, null)?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun saveBackendBaseUrl(url: String?) {
+        val clean = url?.trim().orEmpty()
+        prefs.edit().putString(KEY_BACKEND_BASE_URL, clean).apply()
+    }
+
     fun clearAllLocalData() {
         prefs.edit().clear().apply()
     }
@@ -157,6 +165,7 @@ class NeonPreferencesStore(context: Context) {
         private const val KEY_CUSTOM_PERSONAS = "custom_personas_json"
         private const val KEY_ACTIVE_CUSTOM_PERSONA_ID = "active_custom_persona_id"
         private const val KEY_PLANNER_TASKS = "planner_tasks_json"
+        private const val KEY_BACKEND_BASE_URL = "backend_base_url"
         private const val MAX_MEMORIES = 25
         private const val MAX_CUSTOM_PERSONAS = 12
         private const val MAX_PLANNER_TASKS = 50

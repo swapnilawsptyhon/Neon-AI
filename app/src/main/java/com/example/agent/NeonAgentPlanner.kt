@@ -471,6 +471,31 @@ object NeonAgentPlanner {
         }
     }
 
+    private val PARALLEL_SAFE_TOOLS = setOf(
+        AgentToolType.ADD_PLANNER_TASK,
+        AgentToolType.SEARCH_FLIGHTS,
+        AgentToolType.RESEARCH_COUNCIL,
+        AgentToolType.CODE_ARCHITECT,
+        AgentToolType.DOCUMENT_SYNTHESIS,
+        AgentToolType.OPEN_FOOTBALL_KINGDOM
+    )
+
+    /**
+     * Selects the next batch of runnable pending steps that can safely execute concurrently.
+     * Approval gates, missing-input steps, and the final AI_BRIEF synthesis act as strict barriers.
+     */
+    fun parallelBatch(steps: List<AgentStep>): List<AgentStep> {
+        if (steps.any { it.status == AgentStepStatus.NEEDS_INPUT }) return emptyList()
+        val pending = steps.filter { it.status == AgentStepStatus.PENDING }
+        if (pending.isEmpty()) return emptyList()
+        val parallelReady = pending.filter { !it.requiresApproval && it.toolType in PARALLEL_SAFE_TOOLS }
+        return if (parallelReady.isNotEmpty()) {
+            parallelReady
+        } else {
+            listOf(pending.first())
+        }
+    }
+
     private fun newStepId(prefix: String): String =
         "${prefix}_${UUID.randomUUID().toString().take(6)}"
 }

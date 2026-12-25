@@ -173,7 +173,7 @@ fun AiCouncilPanel(
                             platform = platform,
                             statusLabel = "Official Site",
                             statusColor = NeonAmber,
-                            note = "Connect your HTTPS backend at FLIGHT_BACKEND_BASE_URL for inline answers, or tap below to research this topic directly on ${platform.displayHost} (tailored prompt auto-copied).",
+                            note = "Connect your HTTPS backend in Controls → Backend for inline answers, or tap below to research this topic directly on ${platform.displayHost} (tailored prompt auto-copied).",
                             onOpenPlatform = {
                                 ExternalAiHandoff.openPlatformInApp(
                                     context = context,

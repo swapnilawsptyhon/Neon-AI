@@ -54,6 +54,13 @@ export function loadConfig(env = process.env) {
         'https://generativelanguage.googleapis.com'
       ),
     }),
+    football: Object.freeze({
+      apiKey: String(env.FOOTBALL_DATA_API_KEY || '').trim(),
+      baseUrl: normalizeUpstreamBase(
+        env.FOOTBALL_DATA_API_BASE_URL,
+        'https://api.football-data.org/v4'
+      ),
+    }),
   });
 }
 

@@ -423,12 +423,27 @@ object FlightBookingValidator {
  *     amountPaidCents, currency, paymentMethodSummary, checkInUrl?, statusMessage? }
  */
 class FlightBookingClient(
-    rawBaseUrl: String = com.example.BuildConfig.FLIGHT_BACKEND_BASE_URL,
+    private val baseUrlProvider: () -> String?,
+    private val authTokenProvider: () -> String? = { null },
     private val transport: FlightHttpTransport = HttpsFlightTransport,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
-    val baseUrl: String? = FlightBookingValidator.normalizeBaseUrl(rawBaseUrl)
+    constructor(
+        rawBaseUrl: String = com.example.BuildConfig.FLIGHT_BACKEND_BASE_URL,
+        transport: FlightHttpTransport = HttpsFlightTransport,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ) : this(
+        baseUrlProvider = { FlightBookingValidator.normalizeBaseUrl(rawBaseUrl) },
+        authTokenProvider = { null },
+        transport = transport,
+        ioDispatcher = ioDispatcher
+    )
+
+    val baseUrl: String? get() = baseUrlProvider()?.let { FlightBookingValidator.normalizeBaseUrl(it) }
     val isConfigured: Boolean get() = baseUrl != null
+
+    private fun authHeaders(): Map<String, String> =
+        com.example.net.BackendConnectionManager.authHeadersFor(authTokenProvider())
 
     suspend fun searchOffers(request: FlightSearchRequest): LiveFlightResult<List<LiveFlightOffer>> {
         val activeBase = baseUrl ?: return LiveFlightResult.NotConfigured(NOT_CONFIGURED_MESSAGE)
@@ -453,7 +468,7 @@ class FlightBookingClient(
                 val response = transport.execute(
                     method = "POST",
                     url = "$activeBase/v1/flights/offers/search",
-                    headers = emptyMap(),
+                    headers = authHeaders(),
                     jsonBody = payload
                 )
                 if (response.statusCode !in 200..299) {
@@ -506,7 +521,7 @@ class FlightBookingClient(
                 val response = transport.execute(
                     method = "POST",
                     url = "$activeBase/v1/flights/checkout",
-                    headers = mapOf("Idempotency-Key" to idempotencyKey),
+                    headers = authHeaders() + ("Idempotency-Key" to idempotencyKey),
                     jsonBody = payload
                 )
                 if (response.statusCode !in 200..299) {
@@ -543,7 +558,7 @@ class FlightBookingClient(
                 val response = transport.execute(
                     method = "GET",
                     url = "$activeBase/v1/flights/orders/$cleanOrderId",
-                    headers = emptyMap(),
+                    headers = authHeaders(),
                     jsonBody = null
                 )
                 if (response.statusCode !in 200..299) {

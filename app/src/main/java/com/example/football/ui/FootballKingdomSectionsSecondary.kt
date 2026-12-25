@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Verified
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,6 +39,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -289,7 +291,8 @@ fun KingdomCoachSection(
     onAskCoach: (String) -> Unit,
     onDismissError: () -> Unit,
     modifier: Modifier = Modifier,
-    initialDraft: String? = null
+    initialDraft: String? = null,
+    onClearHistory: () -> Unit = {}
 ) {
     var draft by rememberSaveable(initialDraft) { mutableStateOf(initialDraft.orEmpty()) }
     val quickPrompts = listOf(
@@ -308,12 +311,38 @@ fun KingdomCoachSection(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
-            Text(
-                text = "Keyless AI Football Coach (Neon AI) • Text coaching only — no video clip analysis.",
-                style = MaterialTheme.typography.labelSmall,
-                color = KingdomColors.TextSecondary,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "AI Football Coach (multi-turn memory) • Text only, no video clip analysis.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = KingdomColors.TextSecondary,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = onClearHistory,
+                    enabled = messages.size > 1 && coachState !is CoachUiState.Thinking,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("kingdom_coach_reset_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Reset coach conversation",
+                        tint = if (messages.size > 1 && coachState !is CoachUiState.Thinking) {
+                            KingdomColors.GoldBright
+                        } else {
+                            KingdomColors.TextSecondary.copy(alpha = 0.4f)
+                        },
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
         }
 
         LazyRow(

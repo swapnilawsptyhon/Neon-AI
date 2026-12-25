@@ -1,0 +1,249 @@
+package com.example.net
+
+import com.example.BuildConfig
+import com.example.travel.FlightBookingValidator
+import com.example.travel.FlightHttpTransport
+import com.example.travel.HttpsFlightTransport
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+data class BackendFlightsStatus(
+    val duffelConfigured: Boolean = false,
+    val stripeConfigured: Boolean = false,
+    val stripeWebhookConfigured: Boolean = false,
+    val duffelWebhookConfigured: Boolean = false,
+    val publicBaseUrlConfigured: Boolean = false,
+    val persistentStoreEnabled: Boolean = false,
+    val clientAuthEnabled: Boolean = false
+)
+
+data class BackendFootballStatus(
+    val configured: Boolean = false,
+    val provider: String = "football-data.org",
+    val competitions: List<String> = emptyList()
+)
+
+data class BackendReadiness(
+    val flightBookingReady: Boolean = false,
+    val aiCouncilReadyCount: Int = 0,
+    val aiIntentReady: Boolean = false,
+    val footballDataReady: Boolean = false
+)
+
+data class BackendStatusSnapshot(
+    val ok: Boolean,
+    val service: String,
+    val version: String,
+    val uptimeSeconds: Long,
+    val vaultState: String,
+    val latencyMs: Long,
+    val baseUrl: String,
+    val flights: BackendFlightsStatus,
+    val aiCouncil: Map<String, Boolean>,
+    val aiIntentConfigured: Boolean,
+    val aiIntentModel: String,
+    val football: BackendFootballStatus,
+    val readiness: BackendReadiness
+)
+
+sealed interface BackendStatusUiState {
+    data object NotConfigured : BackendStatusUiState
+    data class Checking(val baseUrl: String) : BackendStatusUiState
+    data class Connected(val snapshot: BackendStatusSnapshot) : BackendStatusUiState
+    data class Error(val baseUrl: String, val message: String, val statusCode: Int? = null) : BackendStatusUiState
+}
+
+/**
+ * Runtime HTTPS backend connection hub shared by Flights, AI Council, Backend Intent,
+ * and Live Football Data clients.
+ *
+ * Security boundary:
+ * - Only validated public `https://` base URLs are accepted (blocks `http://`, localhost,
+ *   private IPs, and embedded credentials).
+ * - Optional client Bearer tokens live strictly in process memory and are NEVER persisted
+ *   to SharedPreferences or disk.
+ */
+class BackendConnectionManager(
+    initialBaseUrl: String = BuildConfig.FLIGHT_BACKEND_BASE_URL,
+    private val transport: FlightHttpTransport = HttpsFlightTransport,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+) {
+    private val _baseUrl = MutableStateFlow(FlightBookingValidator.normalizeBaseUrl(initialBaseUrl))
+    val baseUrl: StateFlow<String?> = _baseUrl.asStateFlow()
+
+    @Volatile
+    private var sessionClientToken: String? = null
+
+    private val _hasSessionToken = MutableStateFlow(false)
+    val hasSessionToken: StateFlow<Boolean> = _hasSessionToken.asStateFlow()
+
+    private val _statusState = MutableStateFlow<BackendStatusUiState>(
+        if (_baseUrl.value == null) BackendStatusUiState.NotConfigured
+        else BackendStatusUiState.Checking(_baseUrl.value.orEmpty())
+    )
+    val statusState: StateFlow<BackendStatusUiState> = _statusState.asStateFlow()
+
+    val isConfigured: Boolean get() = _baseUrl.value != null
+
+    fun currentBaseUrl(): String? = _baseUrl.value
+
+    fun currentAuthToken(): String? = sessionClientToken
+
+    fun setBaseUrl(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) {
+            _baseUrl.value = null
+            _statusState.value = BackendStatusUiState.NotConfigured
+            return null
+        }
+        val normalized = FlightBookingValidator.normalizeBaseUrl(trimmed)
+            ?: return "Enter a valid public https:// backend URL (localhost, private IPs, and http:// are blocked)."
+        _baseUrl.value = normalized
+        return null
+    }
+
+    fun setSessionClientToken(rawToken: String?) {
+        val clean = rawToken?.trim()?.takeIf { it.isNotEmpty() && !it.contains('\n') && !it.contains('\r') }
+        sessionClientToken = clean
+        _hasSessionToken.value = clean != null
+    }
+
+    fun clearConnection() {
+        _baseUrl.value = null
+        sessionClientToken = null
+        _hasSessionToken.value = false
+        _statusState.value = BackendStatusUiState.NotConfigured
+    }
+
+    suspend fun checkStatus(): BackendStatusUiState {
+        val activeBase = _baseUrl.value
+        if (activeBase == null) {
+            return BackendStatusUiState.NotConfigured.also { _statusState.value = it }
+        }
+        _statusState.value = BackendStatusUiState.Checking(activeBase)
+        val headers = authHeadersFor(sessionClientToken)
+        val startNs = System.nanoTime()
+
+        val result = withContext(ioDispatcher) {
+            runCatching {
+                val response = transport.execute(
+                    method = "GET",
+                    url = "$activeBase/v1/status",
+                    headers = headers,
+                    jsonBody = null
+                )
+                val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+                if (response.statusCode !in 200..299) {
+                    val errMsg = runCatching {
+                        JSONObject(response.body).optString("error")
+                    }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: "Health check failed (HTTP ${response.statusCode})."
+                    return@withContext BackendStatusUiState.Error(
+                        baseUrl = activeBase,
+                        message = errMsg,
+                        statusCode = response.statusCode
+                    )
+                }
+                val snapshot = parseStatusSnapshot(activeBase, response.body, latencyMs)
+                    ?: return@withContext BackendStatusUiState.Error(
+                        baseUrl = activeBase,
+                        message = "Server did not return a valid Neon AI status payload."
+                    )
+                BackendStatusUiState.Connected(snapshot)
+            }.getOrElse { ex ->
+                BackendStatusUiState.Error(
+                    baseUrl = activeBase,
+                    message = ex.localizedMessage ?: "Unable to reach backend server."
+                )
+            }
+        }
+        _statusState.value = result
+        return result
+    }
+
+    companion object {
+        fun authHeadersFor(token: String?): Map<String, String> {
+            val clean = token?.trim().orEmpty()
+            return if (clean.isNotEmpty()) mapOf("Authorization" to "Bearer $clean") else emptyMap()
+        }
+
+        internal fun parseStatusSnapshot(
+            baseUrl: String,
+            rawJson: String,
+            latencyMs: Long
+        ): BackendStatusSnapshot? = runCatching {
+            val root = JSONObject(rawJson)
+            if (!root.has("ok")) return null
+            val flightsObj = root.optJSONObject("flights") ?: JSONObject()
+            val councilObj = root.optJSONObject("aiCouncil") ?: JSONObject()
+            val intentObj = root.optJSONObject("aiIntent") ?: JSONObject()
+            val footballObj = root.optJSONObject("footballData") ?: JSONObject()
+            val readinessObj = root.optJSONObject("readiness") ?: JSONObject()
+
+            val councilMap = linkedMapOf<String, Boolean>()
+            for (key in listOf("grok", "claude", "chatgpt", "meta_ai", "gemini")) {
+                councilMap[key] = councilObj.optBoolean(key, false)
+            }
+
+            val compArray = footballObj.optJSONArray("competitions")
+            val competitions = buildList {
+                if (compArray != null) {
+                    for (i in 0 until compArray.length()) {
+                        val code = compArray.optString(i).trim().uppercase()
+                        if (code.isNotEmpty()) add(code)
+                    }
+                }
+            }
+
+            val flights = BackendFlightsStatus(
+                duffelConfigured = flightsObj.optBoolean("duffelConfigured", false),
+                stripeConfigured = flightsObj.optBoolean("stripeConfigured", false),
+                stripeWebhookConfigured = flightsObj.optBoolean("stripeWebhookConfigured", false),
+                duffelWebhookConfigured = flightsObj.optBoolean("duffelWebhookConfigured", false),
+                publicBaseUrlConfigured = flightsObj.optBoolean("publicBaseUrlConfigured", false),
+                persistentStoreEnabled = flightsObj.optBoolean("persistentStoreEnabled", false),
+                clientAuthEnabled = flightsObj.optBoolean("clientAuthEnabled", false)
+            )
+            val aiIntentConfigured = intentObj.optBoolean("configured", false)
+            val footballConfigured = footballObj.optBoolean("configured", false)
+
+            val readiness = BackendReadiness(
+                flightBookingReady = readinessObj.optBoolean(
+                    "flightBookingReady",
+                    flights.duffelConfigured && flights.stripeConfigured && flights.publicBaseUrlConfigured
+                ),
+                aiCouncilReadyCount = readinessObj.optInt(
+                    "aiCouncilReadyCount",
+                    councilMap.values.count { it }
+                ),
+                aiIntentReady = readinessObj.optBoolean("aiIntentReady", aiIntentConfigured),
+                footballDataReady = readinessObj.optBoolean("footballDataReady", footballConfigured)
+            )
+
+            BackendStatusSnapshot(
+                ok = root.optBoolean("ok", false),
+                service = root.optString("service", "neon-ai-backend").trim(),
+                version = root.optString("version", "1.0.0").trim(),
+                uptimeSeconds = root.optLong("uptimeSeconds", 0L).coerceAtLeast(0L),
+                vaultState = root.optString("vaultState", "disabled").trim(),
+                latencyMs = latencyMs,
+                baseUrl = baseUrl,
+                flights = flights,
+                aiCouncil = councilMap,
+                aiIntentConfigured = aiIntentConfigured,
+                aiIntentModel = intentObj.optString("model", "").trim(),
+                football = BackendFootballStatus(
+                    configured = footballConfigured,
+                    provider = footballObj.optString("provider", "football-data.org").trim(),
+                    competitions = competitions
+                ),
+                readiness = readiness
+            )
+        }.getOrNull()
+    }
+}

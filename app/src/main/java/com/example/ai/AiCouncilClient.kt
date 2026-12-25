@@ -81,11 +81,23 @@ sealed interface AiCouncilUiState {
  * public-host validation) as FlightBookingClient. Never fabricates replies.
  */
 class AiCouncilClient(
-    rawBaseUrl: String = BuildConfig.FLIGHT_BACKEND_BASE_URL,
+    private val baseUrlProvider: () -> String?,
+    private val authTokenProvider: () -> String? = { null },
     private val transport: FlightHttpTransport = HttpsFlightTransport,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
-    val baseUrl: String? = FlightBookingValidator.normalizeBaseUrl(rawBaseUrl)
+    constructor(
+        rawBaseUrl: String = BuildConfig.FLIGHT_BACKEND_BASE_URL,
+        transport: FlightHttpTransport = HttpsFlightTransport,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ) : this(
+        baseUrlProvider = { FlightBookingValidator.normalizeBaseUrl(rawBaseUrl) },
+        authTokenProvider = { null },
+        transport = transport,
+        ioDispatcher = ioDispatcher
+    )
+
+    val baseUrl: String? get() = baseUrlProvider()?.let { FlightBookingValidator.normalizeBaseUrl(it) }
     val isConfigured: Boolean get() = baseUrl != null
 
     suspend fun askAllPlatforms(
@@ -99,7 +111,7 @@ class AiCouncilClient(
         }
         val activeBase = baseUrl ?: return AiCouncilUiState.NotConfigured(
             prompt = cleanPrompt,
-            message = "Connect your HTTPS backend in FLIGHT_BACKEND_BASE_URL and add provider keys at /setup so all 5 AIs can answer inline. Tap any platform below to research on its official site right now."
+            message = "Connect your HTTPS backend in Controls → Backend and add provider keys at /setup so all 5 AIs can answer inline. Tap any platform below to research on its official site right now."
         )
 
         val payload = JSONObject().apply {
@@ -114,7 +126,7 @@ class AiCouncilClient(
                 val response = transport.execute(
                     method = "POST",
                     url = "$activeBase/v1/ai/council",
-                    headers = emptyMap(),
+                    headers = com.example.net.BackendConnectionManager.authHeadersFor(authTokenProvider()),
                     jsonBody = payload
                 )
                 if (response.statusCode !in 200..299) {

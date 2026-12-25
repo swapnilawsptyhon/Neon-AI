@@ -40,11 +40,23 @@ sealed interface BackendIntentResult {
  * Never fabricates plans or defaults missing flight airports or departure dates.
  */
 class AgentIntentClient(
-    rawBaseUrl: String = BuildConfig.FLIGHT_BACKEND_BASE_URL,
+    private val baseUrlProvider: () -> String?,
+    private val authTokenProvider: () -> String? = { null },
     private val transport: FlightHttpTransport = HttpsFlightTransport,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
-    val baseUrl: String? = FlightBookingValidator.normalizeBaseUrl(rawBaseUrl)
+    constructor(
+        rawBaseUrl: String = BuildConfig.FLIGHT_BACKEND_BASE_URL,
+        transport: FlightHttpTransport = HttpsFlightTransport,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ) : this(
+        baseUrlProvider = { FlightBookingValidator.normalizeBaseUrl(rawBaseUrl) },
+        authTokenProvider = { null },
+        transport = transport,
+        ioDispatcher = ioDispatcher
+    )
+
+    val baseUrl: String? get() = baseUrlProvider()?.let { FlightBookingValidator.normalizeBaseUrl(it) }
     val isConfigured: Boolean get() = baseUrl != null
 
     suspend fun classifyIntent(
@@ -69,7 +81,7 @@ class AgentIntentClient(
                 val response = transport.execute(
                     method = "POST",
                     url = "$activeBase/v1/ai/intent",
-                    headers = emptyMap(),
+                    headers = com.example.net.BackendConnectionManager.authHeadersFor(authTokenProvider()),
                     jsonBody = payload
                 )
                 if (response.statusCode == 503) {

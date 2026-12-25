@@ -86,6 +86,7 @@ import com.example.ui.screens.ExternalAiWebScreen
 import com.example.ui.screens.ExternalAiWebTarget
 import com.example.ui.screens.LocalOpenInAppWeb
 import com.example.ui.screens.LocalOpenMuseHub
+import com.example.ui.screens.ControlsSection
 import com.example.ui.screens.MuseHubScreen
 import com.example.ui.screens.NeonControlsHubScreen
 import com.example.ui.screens.NeonShopScreen
@@ -198,6 +199,7 @@ fun NeonAiApp(
     val streamState by viewModel.chatStreamState.collectAsStateWithLifecycle()
     val attachedImageUri by viewModel.attachedImageUri.collectAsStateWithLifecycle()
     val attachedBitmap by viewModel.attachedBitmap.collectAsStateWithLifecycle()
+    val attachedDocument by viewModel.attachedDocument.collectAsStateWithLifecycle()
     val labPrompt by viewModel.labPrompt.collectAsStateWithLifecycle()
     val labUiState by viewModel.labUiState.collectAsStateWithLifecycle()
     val telemetryEvents by viewModel.telemetryEvents.collectAsStateWithLifecycle()
@@ -225,6 +227,9 @@ fun NeonAiApp(
     val plannerTasks by viewModel.plannerTasks.collectAsStateWithLifecycle()
     val activeAgentRun by viewModel.activeAgentRun.collectAsStateWithLifecycle()
     val openKingdomEvent by viewModel.openKingdomEvent.collectAsStateWithLifecycle()
+    val backendBaseUrl by viewModel.backendBaseUrl.collectAsStateWithLifecycle()
+    val backendStatusState by viewModel.backendStatusState.collectAsStateWithLifecycle()
+    val hasBackendSessionToken by viewModel.hasBackendSessionToken.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -294,6 +299,7 @@ fun NeonAiApp(
     var kingdomInitialTab by rememberSaveable { mutableStateOf<KingdomTab?>(null) }
     var kingdomCoachDraft by remember { mutableStateOf<String?>(null) }
     var isControlsHubOpen by rememberSaveable { mutableStateOf(false) }
+    var controlsInitialSection by rememberSaveable { mutableStateOf(ControlsSection.PLANNER) }
     var pendingCouncilTopic by remember { mutableStateOf<String?>(null) }
     val palette = LocalNeonPalette.current
 
@@ -431,7 +437,10 @@ fun NeonAiApp(
                             onOpenMembership = viewModel::openMembershipStore,
                             isDarkTheme = isDarkTheme,
                             onToggleTheme = { viewModel.setDarkTheme(!isDarkTheme) },
-                            onOpenControlsHub = { isControlsHubOpen = true },
+                            onOpenControlsHub = {
+                                controlsInitialSection = ControlsSection.PLANNER
+                                isControlsHubOpen = true
+                            },
                             onOpenFootballKingdom = { isFootballKingdomOpen = true }
                         )
 
@@ -474,7 +483,10 @@ fun NeonAiApp(
                                     scope.launch { snackbarHostState.showSnackbar(err) }
                                 },
                                 onOpenFootballKingdom = { isFootballKingdomOpen = true },
-                                onOpenControlsHub = { isControlsHubOpen = true },
+                                onOpenControlsHub = {
+                                    controlsInitialSection = ControlsSection.PLANNER
+                                    isControlsHubOpen = true
+                                },
                                 activeAgentRun = activeAgentRun,
                                 enabledMemoryCount = if (memoryEnabled) memories.count { it.enabled } else 0,
                                 onStartAgentTask = viewModel::startAgentTask,
@@ -483,6 +495,9 @@ fun NeonAiApp(
                                 onRetryAgentStep = viewModel::retryAgentStep,
                                 onDismissAgentRun = viewModel::dismissAgentRun,
                                 onSubmitAgentFlightRoute = viewModel::submitAgentFlightRoute,
+                                attachedDocument = attachedDocument,
+                                onAttachDocument = { uri -> viewModel.attachDocument(context, uri) },
+                                onClearDocument = viewModel::clearAttachedDocument,
                                 modifier = Modifier.weight(1f)
                             )
 
@@ -535,7 +550,7 @@ fun NeonAiApp(
                                         snackbarHostState.showSnackbar(msg)
                                     }
                                 },
-                                isLiveFlightBackendConfigured = viewModel.isLiveFlightBackendConfigured,
+                                isLiveFlightBackendConfigured = !backendBaseUrl.isNullOrBlank(),
                                 liveFlightSearchState = liveFlightSearchState,
                                 selectedLiveOffer = selectedLiveOffer,
                                 liveFlightCheckoutState = liveFlightCheckoutState,
@@ -609,6 +624,12 @@ fun NeonAiApp(
             initialTab = kingdomInitialTab,
             coachDraft = kingdomCoachDraft,
             relevantMemories = viewModel::relevantMemories,
+            footballDataClient = viewModel.footballDataClient,
+            onOpenBackendSettings = {
+                isFootballKingdomOpen = false
+                controlsInitialSection = ControlsSection.BACKEND
+                isControlsHubOpen = true
+            },
             modifier = Modifier.fillMaxSize()
         )
     }
@@ -641,6 +662,13 @@ fun NeonAiApp(
             onFeedback = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
             },
+            initialSection = controlsInitialSection,
+            backendBaseUrl = backendBaseUrl,
+            backendStatusState = backendStatusState,
+            hasBackendSessionToken = hasBackendSessionToken,
+            onConnectBackend = viewModel::connectBackend,
+            onDisconnectBackend = viewModel::disconnectBackend,
+            onRefreshBackendStatus = viewModel::refreshBackendStatus,
             modifier = Modifier.fillMaxSize()
         )
     }

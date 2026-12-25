@@ -30,6 +30,8 @@ export const SECRET_DEFINITIONS = Object.freeze([
   { key: 'META_AI_BASE_URL', label: 'Meta AI Base URL', group: '5-Platform AI Council', isSecret: false, placeholder: 'https://api.llama.com' },
   { key: 'GEMINI_API_KEY', label: 'Gemini (Google) API Key', group: '5-Platform AI Council', isSecret: true, placeholder: 'Optional server-side Gemini key' },
   { key: 'GEMINI_MODEL', label: 'Gemini Model', group: '5-Platform AI Council', isSecret: false, placeholder: 'gemini-2.5-flash' },
+  { key: 'FOOTBALL_DATA_API_KEY', label: 'Football Data API Key (football-data.org)', group: 'Football Data API', isSecret: true, placeholder: 'Free or paid v4 X-Auth-Token' },
+  { key: 'FOOTBALL_DATA_API_BASE_URL', label: 'Football Data Base URL', group: 'Football Data API', isSecret: false, placeholder: 'https://api.football-data.org/v4' },
 ]);
 
 const ALLOWED_KEYS = new Set(SECRET_DEFINITIONS.map((d) => d.key));

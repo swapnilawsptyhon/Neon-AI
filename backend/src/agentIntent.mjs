@@ -25,6 +25,20 @@ export const AGENT_INTENT_RESPONSE_SCHEMA = Object.freeze({
       nullable: true,
       description: 'Departure date in YYYY-MM-DD format if stated or resolvable from todayIso; null otherwise.',
     },
+    flightReturnDateIso: {
+      type: 'STRING',
+      nullable: true,
+      description: 'Return date in YYYY-MM-DD format when known; null otherwise.',
+    },
+    wantsRoundTrip: {
+      type: 'BOOLEAN',
+      description: 'True if the user requests round-trip or return travel, even if the return date is missing.',
+    },
+    flightAdults: {
+      type: 'INTEGER',
+      nullable: true,
+      description: 'Number of adult travelers (1-6) if explicitly stated; null otherwise.',
+    },
     flightCabin: {
       type: 'STRING',
       nullable: true,
@@ -47,6 +61,16 @@ export const AGENT_INTENT_RESPONSE_SCHEMA = Object.freeze({
     memoryText: { type: 'STRING', nullable: true },
     wantsResearch: { type: 'BOOLEAN' },
     researchTopic: { type: 'STRING', nullable: true },
+    wantsCoding: {
+      type: 'BOOLEAN',
+      description: 'True if the user wants code architecture, debugging help, implementation plans, or software engineering guidance.',
+    },
+    codingTask: { type: 'STRING', nullable: true },
+    wantsDocument: {
+      type: 'BOOLEAN',
+      description: 'True if the user wants a structured report, memo, outline, email draft, or document summary.',
+    },
+    documentTopic: { type: 'STRING', nullable: true },
     missingInfoPrompt: { type: 'STRING', nullable: true },
   },
   required: [
@@ -124,6 +148,7 @@ export function buildIntentRouting(intent) {
     if (!intent.flightOriginCode) missingFields.push('origin');
     if (!intent.flightDestCode) missingFields.push('destination');
     if (!intent.flightDateIso) missingFields.push('departureDate');
+    if (intent.wantsRoundTrip && !intent.flightReturnDateIso) missingFields.push('returnDate');
   }
 
   const requiresApproval = Boolean(intent.wantsCheckout || intent.wantsSaveMemory);
@@ -147,6 +172,10 @@ export function buildIntentRouting(intent) {
     nextAction = 'OPEN_FOOTBALL_KINGDOM';
   } else if (intent.wantsResearch) {
     nextAction = 'RUN_RESEARCH';
+  } else if (intent.wantsCoding) {
+    nextAction = 'RUN_CODE_ARCHITECT';
+  } else if (intent.wantsDocument) {
+    nextAction = 'DRAFT_DOCUMENT';
   }
 
   return {
@@ -157,11 +186,19 @@ export function buildIntentRouting(intent) {
   };
 }
 
-function buildMissingFlightPrompt({ flightOriginCode, flightDestCode, flightDateIso, hadPastDate }) {
+function buildMissingFlightPrompt({
+  flightOriginCode,
+  flightDestCode,
+  flightDateIso,
+  hadPastDate,
+  needsReturnDate,
+  hadInvalidReturn,
+}) {
   const parts = [];
   if (!flightOriginCode) parts.push('departure city/airport');
   if (!flightDestCode) parts.push('arrival city/airport');
   if (!flightDateIso) parts.push(hadPastDate ? 'a future departure date' : 'departure date');
+  if (needsReturnDate) parts.push(hadInvalidReturn ? 'a return date on or after departure' : 'return date');
   const destSuffix = flightDestCode && flightOriginCode === null ? ` for your flight to ${flightDestCode}` : '';
   if (parts.length === 0) return null;
   if (parts.length === 1) return `Please provide your ${parts[0]}${destSuffix}.`;
@@ -187,6 +224,19 @@ export function normalizeAgentIntentOutput(raw, { todayIso = null } = {}) {
     flightDateIso = null;
     hadPastDate = true;
   }
+  let flightReturnDateIso = wantsFlight ? normalizeNullableDate(obj.flightReturnDateIso) : null;
+  let hadInvalidReturn = false;
+  if (flightReturnDateIso && flightDateIso && flightReturnDateIso < flightDateIso) {
+    flightReturnDateIso = null;
+    hadInvalidReturn = true;
+  } else if (flightReturnDateIso && todayIso && isValidIsoDate(todayIso) && flightReturnDateIso < todayIso) {
+    flightReturnDateIso = null;
+    hadInvalidReturn = true;
+  }
+  const wantsRoundTrip = wantsFlight ? Boolean(obj.wantsRoundTrip || flightReturnDateIso) : false;
+  const rawAdults = Number(obj.flightAdults);
+  const flightAdults =
+    wantsFlight && Number.isInteger(rawAdults) && rawAdults >= 1 && rawAdults <= 6 ? rawAdults : null;
   const wantsCheckout = wantsFlight ? Boolean(obj.wantsCheckout) : false;
 
   const plannerTitle = obj.wantsPlannerTask ? normalizeNullableString(obj.plannerTitle, 120) : null;
@@ -205,15 +255,24 @@ export function normalizeAgentIntentOutput(raw, { todayIso = null } = {}) {
   const researchTopic = obj.wantsResearch ? normalizeNullableString(obj.researchTopic, 300) : null;
   const wantsResearch = Boolean(obj.wantsResearch && researchTopic);
 
+  const codingTask = obj.wantsCoding ? normalizeNullableString(obj.codingTask, 240) : null;
+  const wantsCoding = Boolean(obj.wantsCoding && codingTask);
+
+  const documentTopic = obj.wantsDocument ? normalizeNullableString(obj.documentTopic, 240) : null;
+  const wantsDocument = Boolean(obj.wantsDocument && documentTopic);
+
+  const needsReturnDate = wantsRoundTrip && !flightReturnDateIso;
   let missingInfoPrompt = normalizeNullableString(obj.missingInfoPrompt, 240);
-  if (wantsFlight && (!flightOriginCode || !flightDestCode || !flightDateIso)) {
+  if (wantsFlight && (!flightOriginCode || !flightDestCode || !flightDateIso || needsReturnDate)) {
     const generated = buildMissingFlightPrompt({
       flightOriginCode,
       flightDestCode,
       flightDateIso,
       hadPastDate,
+      needsReturnDate,
+      hadInvalidReturn,
     });
-    if (hadPastDate || !missingInfoPrompt || !flightDateIso) {
+    if (hadPastDate || hadInvalidReturn || !missingInfoPrompt || !flightDateIso || needsReturnDate) {
       missingInfoPrompt = generated || missingInfoPrompt;
     }
   }
@@ -224,6 +283,9 @@ export function normalizeAgentIntentOutput(raw, { todayIso = null } = {}) {
     flightOriginCode,
     flightDestCode,
     flightDateIso,
+    flightReturnDateIso,
+    wantsRoundTrip,
+    flightAdults,
     flightCabin,
     wantsCheckout,
     wantsPlannerTask,
@@ -236,6 +298,10 @@ export function normalizeAgentIntentOutput(raw, { todayIso = null } = {}) {
     memoryText,
     wantsResearch,
     researchTopic,
+    wantsCoding,
+    codingTask,
+    wantsDocument,
+    documentTopic,
     missingInfoPrompt,
   };
 }

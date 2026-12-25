@@ -69,17 +69,20 @@ import com.example.R
 import com.example.model.CustomPersona
 import com.example.model.NeonMemoryItem
 import com.example.model.PlannerTask
+import com.example.net.BackendStatusUiState
 import com.example.travel.FlightBookingValidator
+import com.example.ui.components.BackendSettingsSection
 import com.example.ui.components.FlightDatePickerField
 import com.example.ui.theme.LocalNeonPalette
 import com.example.ui.theme.NeonCoral
 import com.example.ui.theme.NeonMint
 import com.example.work.NeonNotificationHelper
 
-private enum class ControlsSection(val label: String) {
+enum class ControlsSection(val label: String) {
     PLANNER("Planner"),
     MEMORY("Memory"),
     PERSONAS("Personas"),
+    BACKEND("Backend"),
     PRIVACY("Safety")
 }
 
@@ -109,11 +112,18 @@ fun NeonControlsHubScreen(
     onDeletePlannerTask: (String) -> Unit,
     onClearAllLocalData: () -> Unit,
     onFeedback: (String) -> Unit,
+    initialSection: ControlsSection = ControlsSection.PLANNER,
+    backendBaseUrl: String? = null,
+    backendStatusState: BackendStatusUiState = BackendStatusUiState.NotConfigured,
+    hasBackendSessionToken: Boolean = false,
+    onConnectBackend: (String, String?) -> String? = { _, _ -> null },
+    onDisconnectBackend: () -> Unit = {},
+    onRefreshBackendStatus: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = LocalNeonPalette.current
     val context = LocalContext.current
-    var section by rememberSaveable { mutableStateOf(ControlsSection.PLANNER) }
+    var section by rememberSaveable(initialSection) { mutableStateOf(initialSection) }
     var showClearDialog by rememberSaveable { mutableStateOf(false) }
 
     BackHandler(onBack = onClose)
@@ -236,6 +246,17 @@ fun NeonControlsHubScreen(
                     onAddPersona = onAddCustomPersona,
                     onSelectPersona = onSelectCustomPersona,
                     onDeletePersona = onDeleteCustomPersona,
+                    modifier = Modifier.weight(1f)
+                )
+
+                ControlsSection.BACKEND -> BackendSettingsSection(
+                    currentBaseUrl = backendBaseUrl,
+                    statusState = backendStatusState,
+                    hasSessionToken = hasBackendSessionToken,
+                    onConnectBackend = onConnectBackend,
+                    onDisconnectBackend = onDisconnectBackend,
+                    onRefreshStatus = onRefreshBackendStatus,
+                    onFeedback = onFeedback,
                     modifier = Modifier.weight(1f)
                 )
 

@@ -200,6 +200,7 @@ data class KingdomRankSummary(
 
 enum class KingdomTab(val label: String) {
     HOME("Kingdom"),
+    MATCHES("Matches"),
     PATHS("Paths"),
     CHALLENGES("Daily"),
     SKILLS("Skills"),

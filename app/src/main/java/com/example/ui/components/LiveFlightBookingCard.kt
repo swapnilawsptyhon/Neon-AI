@@ -189,7 +189,7 @@ fun LiveFlightBookingCard(
                         text = if (isBackendConfigured) {
                             "Connected to your HTTPS booking server. Real cards, Google Pay, and 3D Secure run inside a secure hosted checkout — Neon AI never stores raw card numbers or CVCs."
                         } else {
-                            "Real ticket purchases run directly on official airline checkout (Cards, Google Pay, PayPal, 3DS) in an in-app browser tab. To enable live in-app offers and orders, connect your Duffel/Amadeus + Stripe Checkout HTTPS backend via FLIGHT_BACKEND_BASE_URL."
+                            "Real ticket purchases run directly on official airline checkout (Cards, Google Pay, PayPal, 3DS) in an in-app browser tab. To enable live in-app offers and orders, connect your Duffel + Stripe HTTPS backend in Controls → Backend."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MistSlate

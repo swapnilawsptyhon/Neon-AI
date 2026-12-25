@@ -519,4 +519,42 @@ class NeonAgentPlannerTest {
         assertTrue(handoff.contains("Code Architect"))
         assertTrue(handoff.contains("atomic event ledger"))
     }
+
+    @Test
+    fun parallelBatch_runsIndependentSpecialistsAndRespectsBarriers() {
+        val run = NeonAgentPlanner.buildPlanFromIntent(
+            goal = "Research Stripe webhooks, design code, write memo, and save preference",
+            intent = AgentIntentPlan(
+                summary = "Parallel workflow",
+                research = AgentResearchIntent("Stripe webhooks"),
+                coding = AgentCodingIntent("Idempotent webhook handler"),
+                document = AgentDocumentIntent("Rollout memo"),
+                memory = AgentMemoryIntent("Prefer concise bullet points")
+            ),
+            enabledMemoryCount = 0,
+            requireActionConfirmation = false,
+            defaultDateIso = "2027-01-10"
+        )
+
+        val firstBatch = NeonAgentPlanner.parallelBatch(run.steps)
+        assertEquals(3, firstBatch.size)
+        assertTrue(firstBatch.any { it.toolType == AgentToolType.RESEARCH_COUNCIL })
+        assertTrue(firstBatch.any { it.toolType == AgentToolType.CODE_ARCHITECT })
+        assertTrue(firstBatch.any { it.toolType == AgentToolType.DOCUMENT_SYNTHESIS })
+
+        // Mark parallel specialists done -> next batch must isolate the approval-gated SAVE_MEMORY step
+        val afterSpecialists = run.steps.map { step ->
+            if (step.id in firstBatch.map { it.id }.toSet()) step.copy(status = AgentStepStatus.SUCCEEDED) else step
+        }
+        val approvalBatch = NeonAgentPlanner.parallelBatch(afterSpecialists)
+        assertEquals(1, approvalBatch.size)
+        assertEquals(AgentToolType.SAVE_MEMORY, approvalBatch.first().toolType)
+        assertTrue(approvalBatch.first().requiresApproval)
+
+        // With a NEEDS_INPUT step present, parallelBatch must return empty so nothing races ahead
+        val blocked = afterSpecialists.map { step ->
+            if (step.toolType == AgentToolType.SAVE_MEMORY) step.copy(status = AgentStepStatus.NEEDS_INPUT) else step
+        }
+        assertTrue(NeonAgentPlanner.parallelBatch(blocked).isEmpty())
+    }
 }

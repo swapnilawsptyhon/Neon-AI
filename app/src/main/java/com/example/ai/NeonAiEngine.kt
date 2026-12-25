@@ -508,27 +508,36 @@ class NeonAiEngine(
         membershipTier: NeonMembershipTier = NeonMembershipTier.FREE,
         researchNotes: String? = null,
         onStatusChange: (EngineUsed, Boolean, String?) -> Unit,
-        onChunkText: (String, EngineUsed, Boolean, String?) -> Unit
+        onChunkText: (String, EngineUsed, Boolean, String?) -> Unit,
+        attachedPdfBytes: ByteArray? = null
     ): EngineExecutionResult<String> {
         val (primary, fallback) = getOrCreatePersonaModels(persona, membershipTier)
+        val defaultInstruction = when {
+            attachedPdfBytes != null -> "Analyze this PDF document thoroughly and summarize key insights."
+            attachedImage != null -> "Analyze this image in detail."
+            else -> "How can I help you?"
+        }
         val composedPrompt = if (!researchNotes.isNullOrBlank()) {
             """
                 You are Stage 2 (Paraphrase Agent) in a keyless 3-stage Firebase AI Logic pipeline.
                 Paraphrase and clearly present the Stage 1 research notes below to answer the user's request in your active persona voice.
-                Do NOT invent facts not supported by the research notes (if an image is attached, incorporate what you directly observe).
+                Do NOT invent facts not supported by the research notes (if an image or PDF document is attached, incorporate what you directly observe).
 
                 USER REQUEST:
-                ${userText.ifBlank { "Analyze this image in detail." }}
+                ${userText.ifBlank { defaultInstruction }}
 
                 STAGE 1 RESEARCH NOTES:
                 $researchNotes
             """.trimIndent()
         } else {
-            userText.ifBlank { "Analyze this image in detail." }
+            userText.ifBlank { defaultInstruction }
         }
         val promptContent = content("user") {
             if (attachedImage != null) {
                 image(attachedImage)
+            }
+            if (attachedPdfBytes != null && attachedPdfBytes.isNotEmpty()) {
+                inlineData(attachedPdfBytes, "application/pdf")
             }
             text(composedPrompt)
         }

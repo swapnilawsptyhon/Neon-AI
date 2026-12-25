@@ -1151,4 +1151,236 @@ test('security headers, rate-limit Retry-After, and short-TTL offer search cache
   );
 });
 
+test('POST /v1/ai/intent enforces round-trip returnDate, adult bounds, and routes coding/document specialists', async () => {
+  let mockGeminiPayload = {};
+  const mockFetch = async () =>
+    new Response(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(mockGeminiPayload) }] } }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+
+  await withServer(
+    {
+      config: makeBaseConfig({ GEMINI_API_KEY: 'gem_test_parity_key' }),
+      fetchImpl: mockFetch,
+    },
+    async (baseUrl) => {
+      // Round-trip missing return date -> NEEDS_INPUT with returnDate
+      mockGeminiPayload = {
+        summary: 'Round trip flight for 3 adults.',
+        wantsFlight: true,
+        flightOriginCode: 'AUS',
+        flightDestCode: 'LHR',
+        flightDateIso: '2027-03-10',
+        flightReturnDateIso: '2027-03-01', // invalid (before departure)
+        wantsRoundTrip: true,
+        flightAdults: 3,
+        wantsCheckout: false,
+        wantsPlannerTask: false,
+        plannerCategory: 'Travel',
+        wantsFootballKingdom: false,
+        footballTab: 'HOME',
+        wantsSaveMemory: false,
+        wantsResearch: false,
+      };
+      const rtRes = await (
+        await fetch(`${baseUrl}/v1/ai/intent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ goal: 'Round trip AUS to LHR for 3 adults', todayIso: '2026-12-25' }),
+        })
+      ).json();
+      assert.equal(rtRes.intent.flightReturnDateIso, null);
+      assert.equal(rtRes.intent.flightAdults, 3);
+      assert.equal(rtRes.routing.status, 'NEEDS_INPUT');
+      assert.deepEqual(rtRes.routing.missingFields, ['returnDate']);
+
+      // Coding specialist routing
+      mockGeminiPayload = {
+        summary: 'Design webhook handler.',
+        wantsFlight: false,
+        wantsCheckout: false,
+        wantsPlannerTask: false,
+        plannerCategory: 'Daily',
+        wantsFootballKingdom: false,
+        footballTab: 'HOME',
+        wantsSaveMemory: false,
+        wantsResearch: false,
+        wantsCoding: true,
+        codingTask: 'Refactor Stripe webhook idempotency',
+        wantsDocument: false,
+      };
+      const codeRes = await (
+        await fetch(`${baseUrl}/v1/ai/intent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ goal: 'Refactor Stripe webhook idempotency', todayIso: '2026-12-25' }),
+        })
+      ).json();
+      assert.equal(codeRes.intent.wantsCoding, true);
+      assert.equal(codeRes.routing.nextAction, 'RUN_CODE_ARCHITECT');
+
+      // Document specialist routing
+      mockGeminiPayload = {
+        ...mockGeminiPayload,
+        wantsCoding: false,
+        codingTask: null,
+        wantsDocument: true,
+        documentTopic: 'Q2 launch memo',
+      };
+      const docRes = await (
+        await fetch(`${baseUrl}/v1/ai/intent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ goal: 'Write a Q2 launch memo', todayIso: '2026-12-25' }),
+        })
+      ).json();
+      assert.equal(docRes.intent.wantsDocument, true);
+      assert.equal(docRes.routing.nextAction, 'DRAFT_DOCUMENT');
+    }
+  );
+});
+
+test('GET /v1/status exposes readiness and /v1/football/* enforces auth, allowlists, crest safety, and caching', async () => {
+  await withServer(
+    { config: makeBaseConfig({ FOOTBALL_DATA_API_KEY: '', BACKEND_CLIENT_TOKEN: 'fb_tok' }) },
+    async (baseUrl) => {
+      const status = await (await fetch(`${baseUrl}/v1/status`)).json();
+      assert.equal(status.version, '1.0.0');
+      assert.equal(status.footballData.configured, false);
+      assert.equal(status.readiness.footballDataReady, false);
+      assert.ok(status.footballData.competitions.includes('PL'));
+
+      const unauth = await fetch(`${baseUrl}/v1/football/competitions`);
+      assert.equal(unauth.status, 401);
+
+      const comps = await (
+        await fetch(`${baseUrl}/v1/football/competitions`, {
+          headers: { Authorization: 'Bearer fb_tok' },
+        })
+      ).json();
+      assert.equal(comps.configured, false);
+      assert.ok(comps.competitions.length >= 6);
+
+      const unconfiguredStandings = await fetch(`${baseUrl}/v1/football/competitions/PL/standings`, {
+        headers: { Authorization: 'Bearer fb_tok' },
+      });
+      assert.equal(unconfiguredStandings.status, 503);
+    }
+  );
+
+  let upstreamCalls = 0;
+  const mockFetch = async (url, init = {}) => {
+    upstreamCalls += 1;
+    assert.equal(init.headers['X-Auth-Token'], 'football_test_secret');
+    assert.equal(String(url).includes('football_test_secret'), false);
+    if (String(url).endsWith('/standings')) {
+      return new Response(
+        JSON.stringify({
+          competition: { code: 'PL', name: 'Premier League' },
+          area: { name: 'England' },
+          season: { startDate: '2026-08-15', currentMatchday: 18 },
+          standings: [
+            {
+              type: 'TOTAL',
+              table: [
+                {
+                  position: 1,
+                  team: {
+                    id: 57,
+                    name: 'Arsenal FC',
+                    shortName: 'Arsenal',
+                    tla: 'ARS',
+                    crest: 'https://crests.football-data.org/57.png',
+                  },
+                  playedGames: 18,
+                  won: 13,
+                  draw: 3,
+                  lost: 2,
+                  goalsFor: 40,
+                  goalsAgainst: 15,
+                  goalDifference: 25,
+                  points: 42,
+                },
+                {
+                  position: 2,
+                  team: {
+                    id: 99,
+                    name: 'Bad Crest FC',
+                    shortName: 'Bad Crest',
+                    tla: 'BCF',
+                    crest: 'http://insecure.example/c.png',
+                  },
+                  playedGames: 18,
+                  won: 12,
+                  draw: 4,
+                  lost: 2,
+                  goalsFor: 33,
+                  goalsAgainst: 14,
+                  goalDifference: 19,
+                  points: 40,
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        competition: { code: 'PL', name: 'Premier League' },
+        area: { name: 'England' },
+        matches: [
+          {
+            id: 9001,
+            utcDate: '2026-12-26T15:00:00Z',
+            status: 'SCHEDULED',
+            matchday: 19,
+            homeTeam: { shortName: 'Arsenal', tla: 'ARS', crest: 'https://crests.football-data.org/57.png' },
+            awayTeam: { shortName: 'Chelsea', tla: 'CHE', crest: 'https://crests.football-data.org/61.png' },
+            score: { fullTime: { home: null, away: null } },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+  };
+
+  await withServer(
+    {
+      config: makeBaseConfig({ FOOTBALL_DATA_API_KEY: 'football_test_secret' }),
+      fetchImpl: mockFetch,
+    },
+    async (baseUrl) => {
+      const status = await (await fetch(`${baseUrl}/v1/status`)).json();
+      assert.equal(status.footballData.configured, true);
+      assert.equal(status.readiness.footballDataReady, true);
+
+      const badComp = await fetch(`${baseUrl}/v1/football/competitions/NOPE/standings`);
+      assert.equal(badComp.status, 400);
+
+      const badStatus = await fetch(`${baseUrl}/v1/football/competitions/PL/matches?status=BAD`);
+      assert.equal(badStatus.status, 400);
+
+      const st1 = await (await fetch(`${baseUrl}/v1/football/competitions/PL/standings`)).json();
+      const st2 = await (await fetch(`${baseUrl}/v1/football/competitions/PL/standings`)).json();
+      assert.equal(st1.cached, false);
+      assert.equal(st2.cached, true);
+      assert.equal(st1.table.length, 2);
+      assert.equal(st1.table[0].crestUrl, 'https://crests.football-data.org/57.png');
+      assert.equal(st1.table[1].crestUrl, '');
+
+      const matches = await (
+        await fetch(`${baseUrl}/v1/football/competitions/PL/matches?status=SCHEDULED`)
+      ).json();
+      assert.equal(matches.matches.length, 1);
+      assert.equal(matches.matches[0].homeTeam, 'Arsenal');
+      assert.equal(upstreamCalls, 2);
+    }
+  );
+});
+
 

@@ -42,8 +42,10 @@ import androidx.core.content.ContextCompat
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
+import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Close
@@ -87,6 +89,8 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.ai.AiCouncilUiState
+import com.example.ai.AttachedDocument
+import com.example.ai.DocumentAttachmentReader
 import com.example.model.ChatMessage
 import com.example.model.ChatStreamState
 import com.example.model.NeonMembershipTier
@@ -155,7 +159,10 @@ fun ChatStudioScreen(
     onSkipAgentStep: (String) -> Unit = {},
     onRetryAgentStep: (String) -> Unit = {},
     onDismissAgentRun: () -> Unit = {},
-    onSubmitAgentFlightRoute: (stepId: String, origin: String, dest: String, dateIso: String, returnDate: String, adults: String) -> String? = { _, _, _, _, _, _ -> null }
+    onSubmitAgentFlightRoute: (stepId: String, origin: String, dest: String, dateIso: String, returnDate: String, adults: String) -> String? = { _, _, _, _, _, _ -> null },
+    attachedDocument: AttachedDocument? = null,
+    onAttachDocument: (Uri?) -> Unit = {},
+    onClearDocument: () -> Unit = {}
 ) {
     val palette = LocalNeonPalette.current
     var draftPrompt by rememberSaveable { mutableStateOf("") }
@@ -167,6 +174,14 @@ fun ChatStudioScreen(
     ) { uri ->
         if (uri != null) {
             onAttachImage(uri)
+        }
+    }
+
+    val documentPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onAttachDocument(uri)
         }
     }
 
@@ -722,6 +737,56 @@ fun ChatStudioScreen(
                         }
                     }
 
+                    if (attachedDocument != null) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = palette.surfaceHigh,
+                            border = BorderStroke(1.dp, palette.accentBlue.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .testTag("attached_document_chip")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Description,
+                                    contentDescription = null,
+                                    tint = palette.accentBlue,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f, fill = false)) {
+                                    Text(
+                                        text = attachedDocument.displayName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.textPrimary,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = "${if (attachedDocument.isPdf) "PDF" else "Text"} • ${attachedDocument.readableSizeLabel}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                                IconButton(
+                                    onClick = onClearDocument,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("remove_document_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Remove attached document",
+                                        tint = palette.textSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -741,6 +806,22 @@ fun ChatStudioScreen(
                                 imageVector = Icons.Outlined.AddPhotoAlternate,
                                 contentDescription = stringResource(R.string.attach_image),
                                 tint = if (isBusy) MistSlate.copy(alpha = 0.4f) else NeonCyan
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                documentPickerLauncher.launch(DocumentAttachmentReader.SUPPORTED_PICKER_MIME_TYPES)
+                            },
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("attach_document_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.AttachFile,
+                                contentDescription = "Attach PDF or text document",
+                                tint = if (isBusy) MistSlate.copy(alpha = 0.4f) else palette.accentBlue
                             )
                         }
 
@@ -767,7 +848,7 @@ fun ChatStudioScreen(
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                             keyboardActions = KeyboardActions(
                                 onSend = {
-                                    if (!isBusy && (draftPrompt.isNotBlank() || attachedBitmap != null)) {
+                                    if (!isBusy && (draftPrompt.isNotBlank() || attachedBitmap != null || attachedDocument != null)) {
                                         val toSend = draftPrompt
                                         draftPrompt = ""
                                         onSendPrompt(toSend)
@@ -807,7 +888,7 @@ fun ChatStudioScreen(
                             )
                         }
 
-                        val canSend = !isBusy && (draftPrompt.isNotBlank() || attachedBitmap != null)
+                        val canSend = !isBusy && (draftPrompt.isNotBlank() || attachedBitmap != null || attachedDocument != null)
                         IconButton(
                             onClick = {
                                 if (canSend) {

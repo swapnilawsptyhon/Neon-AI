@@ -1,0 +1,86 @@
+package com.example.net
+
+import com.example.travel.FlightBookingClient
+import com.example.travel.FlightHttpResponse
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+class BackendConnectionManagerTest {
+
+    @Test
+    fun blocksUnsafeUrlsAndNormalizesValidHttps() {
+        val manager = BackendConnectionManager(initialBaseUrl = "")
+        assertNotNull(manager.setBaseUrl("http://api.neonai.example"))
+        assertNotNull(manager.setBaseUrl("https://localhost:8080"))
+        assertNotNull(manager.setBaseUrl("https://192.168.1.5"))
+        assertNull(manager.setBaseUrl("https://api.neonai.example/"))
+        assertEquals("https://api.neonai.example", manager.currentBaseUrl())
+    }
+
+    @Test
+    fun dynamicUrlAndSessionTokenPropagateToClients() = runTest {
+        var lastUrl = ""
+        var lastAuth = ""
+        val manager = BackendConnectionManager(
+            initialBaseUrl = "",
+            transport = { _, url, headers, _ ->
+                lastUrl = url
+                lastAuth = headers["Authorization"].orEmpty()
+                FlightHttpResponse(
+                    statusCode = 200,
+                    body = """
+                        {
+                          "ok": true,
+                          "service": "neon-ai-backend",
+                          "version": "1.0.0",
+                          "uptimeSeconds": 42,
+                          "vaultState": "unlocked",
+                          "flights": { "duffelConfigured": true, "stripeConfigured": true, "publicBaseUrlConfigured": true },
+                          "aiCouncil": { "grok": true, "claude": false, "chatgpt": true, "meta_ai": false, "gemini": true },
+                          "aiIntent": { "configured": true, "model": "gemini-2.5-flash" },
+                          "footballData": { "configured": true, "provider": "football-data.org", "competitions": ["PL", "CL"] },
+                          "readiness": { "flightBookingReady": true, "aiCouncilReadyCount": 3, "aiIntentReady": true, "footballDataReady": true }
+                        }
+                    """.trimIndent()
+                )
+            },
+            ioDispatcher = StandardTestDispatcher(testScheduler)
+        )
+        val flightsClient = FlightBookingClient(
+            baseUrlProvider = { manager.currentBaseUrl() },
+            authTokenProvider = { manager.currentAuthToken() }
+        )
+
+        assertFalse(flightsClient.isConfigured)
+        assertNull(manager.setBaseUrl("https://neon.example.com"))
+        manager.setSessionClientToken("tok_123")
+        assertTrue(flightsClient.isConfigured)
+        assertTrue(manager.hasSessionToken.value)
+
+        val state = manager.checkStatus()
+        assertTrue(state is BackendStatusUiState.Connected)
+        val snapshot = (state as BackendStatusUiState.Connected).snapshot
+        assertEquals("https://neon.example.com/v1/status", lastUrl)
+        assertEquals("Bearer tok_123", lastAuth)
+        assertTrue(snapshot.readiness.flightBookingReady)
+        assertTrue(snapshot.readiness.footballDataReady)
+        assertEquals(3, snapshot.readiness.aiCouncilReadyCount)
+        assertEquals(listOf("PL", "CL"), snapshot.football.competitions)
+
+        manager.clearConnection()
+        assertFalse(flightsClient.isConfigured)
+        assertFalse(manager.hasSessionToken.value)
+        assertTrue(manager.statusState.value is BackendStatusUiState.NotConfigured)
+    }
+}

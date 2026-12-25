@@ -16,6 +16,9 @@ import com.example.agent.BackendIntentResult
 import com.example.agent.NeonAgentPlanner
 import com.example.ai.AiCouncilClient
 import com.example.ai.AiCouncilUiState
+import com.example.ai.AttachedDocument
+import com.example.ai.DocumentAttachmentReader
+import com.example.ai.DocumentReadResult
 import com.example.ai.NeonAiEngine
 import com.example.ai.TriModelPipeline
 import com.example.ai.decodeScaledBitmap
@@ -44,7 +47,10 @@ import com.example.model.PlannerTask
 import com.example.model.StarterPrompt
 import com.example.model.StudioTab
 import com.example.model.TelemetryEvent
+import com.example.football.FootballDataClient
 import com.example.football.KingdomTab
+import com.example.net.BackendConnectionManager
+import com.example.net.BackendStatusUiState
 import com.example.preferences.NeonMemoryContext
 import com.example.preferences.NeonPreferencesStore
 import com.example.travel.AirlineDirectory
@@ -68,6 +74,10 @@ import com.google.firebase.ai.type.content
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -87,10 +97,32 @@ data class KingdomHandoff(
 class NeonViewModel(
     private val engine: NeonAiEngine = NeonAiEngine(),
     private val pipeline: TriModelPipeline = TriModelPipeline(),
-    private val flightBookingClient: FlightBookingClient = FlightBookingClient(),
-    private val aiCouncilClient: AiCouncilClient = AiCouncilClient(),
-    private val agentIntentClient: AgentIntentClient = AgentIntentClient()
+    flightBookingClient: FlightBookingClient? = null,
+    aiCouncilClient: AiCouncilClient? = null,
+    agentIntentClient: AgentIntentClient? = null,
+    val backendConnectionManager: BackendConnectionManager = BackendConnectionManager()
 ) : ViewModel() {
+
+    private val flightBookingClient: FlightBookingClient = flightBookingClient ?: FlightBookingClient(
+        baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
+        authTokenProvider = { backendConnectionManager.currentAuthToken() }
+    )
+    private val aiCouncilClient: AiCouncilClient = aiCouncilClient ?: AiCouncilClient(
+        baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
+        authTokenProvider = { backendConnectionManager.currentAuthToken() }
+    )
+    private val agentIntentClient: AgentIntentClient = agentIntentClient ?: AgentIntentClient(
+        baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
+        authTokenProvider = { backendConnectionManager.currentAuthToken() }
+    )
+    val footballDataClient: FootballDataClient = FootballDataClient(
+        baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
+        authTokenProvider = { backendConnectionManager.currentAuthToken() }
+    )
+
+    val backendBaseUrl: StateFlow<String?> = backendConnectionManager.baseUrl
+    val backendStatusState: StateFlow<BackendStatusUiState> = backendConnectionManager.statusState
+    val hasBackendSessionToken: StateFlow<Boolean> = backendConnectionManager.hasSessionToken
 
     private var appContext: Context? = null
     private var prefsStore: NeonPreferencesStore? = null
@@ -150,6 +182,9 @@ class NeonViewModel(
 
     private val _attachedBitmap = MutableStateFlow<Bitmap?>(null)
     val attachedBitmap: StateFlow<Bitmap?> = _attachedBitmap.asStateFlow()
+
+    private val _attachedDocument = MutableStateFlow<AttachedDocument?>(null)
+    val attachedDocument: StateFlow<AttachedDocument?> = _attachedDocument.asStateFlow()
 
     private val _labPrompt = MutableStateFlow("")
     val labPrompt: StateFlow<String> = _labPrompt.asStateFlow()
@@ -376,6 +411,12 @@ class NeonViewModel(
             _customPersonas.value = store.loadCustomPersonas()
             _activeCustomPersonaId.value = store.loadActiveCustomPersonaId()
             _plannerTasks.value = store.loadPlannerTasks()
+            store.loadBackendBaseUrl()?.let { savedUrl ->
+                backendConnectionManager.setBaseUrl(savedUrl)
+            }
+            if (backendConnectionManager.isConfigured) {
+                refreshBackendStatus()
+            }
         }
         NeonAiWorker.catalogProvider = { neonShopCatalog }
         _backgroundExecutionEnabled.value = NeonBackgroundStore.isBackgroundExecutionEnabled(app)
@@ -387,6 +428,28 @@ class NeonViewModel(
             }
         }
         syncBackgroundTasks()
+    }
+
+    fun connectBackend(rawUrl: String, sessionToken: String?): String? {
+        val error = backendConnectionManager.setBaseUrl(rawUrl)
+        if (error != null) return error
+        backendConnectionManager.setSessionClientToken(sessionToken)
+        prefsStore?.saveBackendBaseUrl(backendConnectionManager.currentBaseUrl())
+        if (backendConnectionManager.isConfigured) {
+            refreshBackendStatus()
+        }
+        return null
+    }
+
+    fun disconnectBackend() {
+        backendConnectionManager.clearConnection()
+        prefsStore?.saveBackendBaseUrl(null)
+    }
+
+    fun refreshBackendStatus() {
+        viewModelScope.launch {
+            backendConnectionManager.checkStatus()
+        }
     }
 
     fun setDarkTheme(dark: Boolean) {
@@ -796,6 +859,28 @@ class NeonViewModel(
         _attachedBitmap.value = null
     }
 
+    fun attachDocument(context: Context, uri: Uri?) {
+        if (uri == null) return
+        viewModelScope.launch {
+            when (val result = DocumentAttachmentReader.readDocument(context, uri)) {
+                is DocumentReadResult.Success -> {
+                    _attachedDocument.value = result.document
+                }
+                is DocumentReadResult.Error -> {
+                    _attachedDocument.value = null
+                    _chatStreamState.value = ChatStreamState.Error(
+                        message = result.message,
+                        canRetry = false
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearAttachedDocument() {
+        _attachedDocument.value = null
+    }
+
     fun clearChat() {
         _messages.value = emptyList()
         modelHistory.clear()
@@ -803,6 +888,7 @@ class NeonViewModel(
         _chatStreamState.value = ChatStreamState.Idle
         _lastFailedPrompt.value = null
         clearAttachedImage()
+        clearAttachedDocument()
     }
 
     fun launchStarter(starter: StarterPrompt) {
@@ -823,16 +909,28 @@ class NeonViewModel(
         val trimmed = rawPrompt.trim()
         val imageBitmap = overrideBitmap ?: _attachedBitmap.value
         val imageUri = if (overrideBitmap != null) null else _attachedImageUri.value
-        if (trimmed.isEmpty() && imageBitmap == null) return
+        val attachedDoc = if (isRetry) null else _attachedDocument.value
+        if (trimmed.isEmpty() && imageBitmap == null && attachedDoc == null) return
 
-        val effectivePrompt = trimmed.ifEmpty { "Analyze this image and describe key details." }
-        _lastFailedPrompt.value = effectivePrompt to imageBitmap
+        val baseUserDisplay = when {
+            trimmed.isNotEmpty() && attachedDoc != null -> "📎 ${attachedDoc.displayName}\n$trimmed"
+            trimmed.isNotEmpty() -> trimmed
+            attachedDoc != null -> "📎 ${attachedDoc.displayName} — Summarize and highlight key insights."
+            else -> "Analyze this image and describe key details."
+        }
+        val effectivePrompt = when {
+            attachedDoc?.isPdf == true -> trimmed.ifEmpty { "Summarize this PDF document and highlight key insights." }
+            attachedDoc != null -> DocumentAttachmentReader.formatTextDocumentPrompt(trimmed, attachedDoc)
+            else -> trimmed.ifEmpty { "Analyze this image and describe key details." }
+        }
+        val pdfBytes = attachedDoc?.pdfBytes
+        _lastFailedPrompt.value = baseUserDisplay to imageBitmap
 
         if (!isRetry) {
             val userMessage = ChatMessage(
                 id = UUID.randomUUID().toString(),
                 isUser = true,
-                text = effectivePrompt,
+                text = baseUserDisplay,
                 imageUri = imageUri,
                 imageBitmap = imageBitmap,
                 timestampLabel = currentTimestamp()
@@ -841,6 +939,7 @@ class NeonViewModel(
         }
 
         clearAttachedImage()
+        clearAttachedDocument()
 
         val activePersona = _selectedPersona.value
         val activeRouting = _routingMode.value
@@ -855,11 +954,12 @@ class NeonViewModel(
 
         val contextualPrompt = composePromptWithContext(effectivePrompt)
         val ctx = appContext
-        if (ctx != null && _backgroundExecutionEnabled.value) {
+        // PDF binary payloads run directly in foreground streaming (never serialized into WorkManager/SharedPreferences).
+        if (ctx != null && _backgroundExecutionEnabled.value && pdfBytes == null) {
             val taskId = NeonAiWorker.newTaskId()
             if (!isRetry) {
                 val updatedList = _messages.value.toMutableList()
-                if (updatedList.isNotEmpty() && updatedList.last().isUser && updatedList.last().text == effectivePrompt) {
+                if (updatedList.isNotEmpty() && updatedList.last().isUser && updatedList.last().text == baseUserDisplay) {
                     val lastUser = updatedList.removeAt(updatedList.lastIndex)
                     updatedList.add(lastUser.copy(id = "user_$taskId"))
                     _messages.value = updatedList
@@ -900,7 +1000,7 @@ class NeonViewModel(
                 val triResult = pipeline.executeFullPipeline(
                     userRequest = contextualPrompt,
                     taskContext = "Studio Chat (${activePersona.title})",
-                    hasAttachedImage = imageBitmap != null,
+                    hasAttachedImage = imageBitmap != null || pdfBytes != null,
                     expectJson = false,
                     onStageChanged = { stage ->
                         _chatStreamState.value = ChatStreamState.Connecting(
@@ -935,7 +1035,8 @@ class NeonViewModel(
                                     fallbackReason = latestFailoverReason,
                                     pipelineStage = PipelineStage.PARAPHRASING
                                 )
-                            }
+                            },
+                            attachedPdfBytes = pdfBytes
                         )
                     },
                     decodeFinal = { finalText, _, _ -> finalText }
@@ -2066,18 +2167,37 @@ class NeonViewModel(
     private suspend fun runPendingAgentSteps() {
         while (true) {
             val run = _activeAgentRun.value ?: break
-            if (run.steps.any { it.status == AgentStepStatus.NEEDS_INPUT }) break
-            val nextStep = run.steps.firstOrNull { it.status == AgentStepStatus.PENDING } ?: break
-            if (nextStep.requiresApproval) {
-                _activeAgentRun.value = NeonAgentPlanner.updateStep(run, nextStep.id) {
-                    it.copy(status = AgentStepStatus.WAITING_APPROVAL)
+            val batch = NeonAgentPlanner.parallelBatch(run.steps)
+            if (batch.isEmpty()) break
+            if (batch.size == 1 && batch.first().requiresApproval) {
+                val approvalStep = batch.first()
+                _activeAgentRun.update { current ->
+                    current?.let {
+                        NeonAgentPlanner.updateStep(it, approvalStep.id) { step ->
+                            step.copy(status = AgentStepStatus.WAITING_APPROVAL)
+                        }
+                    }
                 }
                 break
             }
-            _activeAgentRun.value = NeonAgentPlanner.updateStep(run, nextStep.id) {
-                it.copy(status = AgentStepStatus.RUNNING, errorMessage = null)
+            val batchIds = batch.map { it.id }.toSet()
+            _activeAgentRun.update { current ->
+                current?.let { active ->
+                    val updated = active.steps.map { step ->
+                        if (step.id in batchIds) step.copy(status = AgentStepStatus.RUNNING, errorMessage = null) else step
+                    }
+                    active.copy(steps = updated, status = NeonAgentPlanner.deriveRunStatus(updated))
+                }
             }
-            executeAgentStep(nextStep)
+            if (batch.size == 1) {
+                executeAgentStep(batch.first())
+            } else {
+                coroutineScope {
+                    batch.map { step ->
+                        async { executeAgentStep(step) }
+                    }.awaitAll()
+                }
+            }
         }
     }
 
@@ -2150,7 +2270,7 @@ class NeonViewModel(
                             searchLiveFlights(req)
                             updateAgentStepSuccess(step.id, "Opened Flight Shop & started live fare search for $origin → $dest ($dateIso).")
                         } else {
-                            updateAgentStepSuccess(step.id, "Validated $origin → $dest ($dateIso). Connect FLIGHT_BACKEND_BASE_URL for live offers, or use official airline checkout inside Neon Shop.")
+                            updateAgentStepSuccess(step.id, "Validated $origin → $dest ($dateIso). Connect your backend in Controls → Backend for live offers, or use official airline checkout inside Neon Shop.")
                         }
                     }
                 }
@@ -2290,16 +2410,22 @@ class NeonViewModel(
     }
 
     private fun updateAgentStepSuccess(stepId: String, summary: String) {
-        val current = _activeAgentRun.value ?: return
-        _activeAgentRun.value = NeonAgentPlanner.updateStep(current, stepId) {
-            it.copy(status = AgentStepStatus.SUCCEEDED, resultSummary = summary, errorMessage = null)
+        _activeAgentRun.update { current ->
+            current?.let {
+                NeonAgentPlanner.updateStep(it, stepId) { step ->
+                    step.copy(status = AgentStepStatus.SUCCEEDED, resultSummary = summary, errorMessage = null)
+                }
+            }
         }
     }
 
     private fun updateAgentStepFailure(stepId: String, message: String) {
-        val current = _activeAgentRun.value ?: return
-        _activeAgentRun.value = NeonAgentPlanner.updateStep(current, stepId) {
-            it.copy(status = AgentStepStatus.FAILED, errorMessage = message)
+        _activeAgentRun.update { current ->
+            current?.let {
+                NeonAgentPlanner.updateStep(it, stepId) { step ->
+                    step.copy(status = AgentStepStatus.FAILED, errorMessage = message)
+                }
+            }
         }
     }
 
