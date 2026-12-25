@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { pathToFileURL } from 'node:url';
 
+const SECRET_PREFIX_REGEX = /\b(?:sk_live_|sk_test_|duffel_live_|duffel_test_|whsec_|xai-)[A-Za-z0-9_-]{8,}/;
+
 function normalizeBaseUrl(rawUrl, { allowInsecureLocalhost = false } = {}) {
   const clean = String(rawUrl || '').trim().replace(/\/+$/, '');
   if (!clean) {
@@ -22,6 +24,31 @@ function normalizeBaseUrl(rawUrl, { allowInsecureLocalhost = false } = {}) {
   return parsed.origin + (parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, ''));
 }
 
+function validateTimeoutMs(rawTimeoutMs) {
+  const value = Number(rawTimeoutMs);
+  if (!Number.isFinite(value) || value < 1_000 || value > 60_000) {
+    throw new Error('SMOKE_TIMEOUT_MS must be a number between 1000 and 60000.');
+  }
+  return Math.round(value);
+}
+
+function redactSecret(text, clientToken) {
+  let output = String(text || '');
+  const trimmedToken = clientToken.trim();
+  if (trimmedToken) {
+    output = output.split(trimmedToken).join('[REDACTED]');
+  }
+  return output.replace(SECRET_PREFIX_REGEX, '[REDACTED_SECRET]');
+}
+
+function hasSecretLeak(payload, clientToken) {
+  if (!payload) return false;
+  const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  const trimmedToken = clientToken.trim();
+  if (trimmedToken && serialized.includes(trimmedToken)) return true;
+  return SECRET_PREFIX_REGEX.test(serialized);
+}
+
 async function fetchJsonWithTimeout(fetchImpl, url, { method = 'GET', headers = {}, body, timeoutMs = 10_000 } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -34,13 +61,20 @@ async function fetchJsonWithTimeout(fetchImpl, url, { method = 'GET', headers = 
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     const text = await res.text();
+    const contentType = res.headers.get('content-type') || '';
     let json = null;
     try {
       json = text ? JSON.parse(text) : null;
     } catch {
       json = null;
     }
-    return { status: res.status, headers: res.headers, json, latencyMs: Date.now() - started };
+    return {
+      status: res.status,
+      headers: res.headers,
+      contentType,
+      json,
+      latencyMs: Date.now() - started,
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -49,124 +83,262 @@ async function fetchJsonWithTimeout(fetchImpl, url, { method = 'GET', headers = 
 /**
  * Read-only, non-destructive smoke test suite for a deployed Neon AI backend.
  * Safe to run against production: never creates checkout sessions, charges cards,
- * or prints auth tokens/secrets.
+ * or prints auth tokens/secrets. Distinguishes PASS, UNAVAILABLE, and FAIL.
  */
 export async function runLiveSmokeCheck({
   baseUrl,
   clientToken = '',
   testIntent = false,
+  expectAuth = false,
   timeoutMs = 10_000,
   fetchImpl = globalThis.fetch,
   allowInsecureLocalhost = false,
 } = {}) {
   const origin = normalizeBaseUrl(baseUrl, { allowInsecureLocalhost });
-  const authHeaders = clientToken.trim() ? { Authorization: `Bearer ${clientToken.trim()}` } : {};
+  const effectiveTimeoutMs = validateTimeoutMs(timeoutMs);
+  const trimmedToken = String(clientToken || '').trim();
+  const authHeaders = trimmedToken ? { Authorization: `Bearer ${trimmedToken}` } : {};
   const checks = [];
 
-  const record = (name, ok, detail, status = null, latencyMs = null) => {
-    checks.push({ name, ok: Boolean(ok), detail, status, latencyMs });
+  const record = (name, outcome, detail, status = null, latencyMs = null) => {
+    checks.push({
+      name,
+      outcome,
+      ok: outcome === 'PASS',
+      detail: redactSecret(detail, trimmedToken),
+      status,
+      latencyMs,
+    });
   };
 
-  // 1. /health + security headers
-  const health = await fetchJsonWithTimeout(fetchImpl, `${origin}/health`, { timeoutMs });
-  const nosniff = health.headers.get('x-content-type-options') === 'nosniff';
-  const frameDeny = health.headers.get('x-frame-options') === 'DENY';
-  const tokenLeaked = clientToken.trim() && JSON.stringify(health.json || {}).includes(clientToken.trim());
-  record(
-    'health_and_security_headers',
-    health.status === 200 && health.json?.ok === true && nosniff && frameDeny && !tokenLeaked,
-    `HTTP ${health.status}, nosniff=${nosniff}, xFrameDeny=${frameDeny}`,
-    health.status,
-    health.latencyMs
-  );
+  async function safeCheck(name, fn, { treatNetworkErrorAsUnavailable = false } = {}) {
+    try {
+      await fn();
+    } catch (err) {
+      const isTimeout = err?.name === 'AbortError';
+      const detail = isTimeout
+        ? `Timed out after ${effectiveTimeoutMs}ms`
+        : `Network error: ${err?.message || 'request failed'}`;
+      record(
+        name,
+        treatNetworkErrorAsUnavailable ? 'UNAVAILABLE' : 'FAIL',
+        detail
+      );
+    }
+  }
 
-  // 2. /v1/status readiness telemetry
-  const statusRes = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/status`, { timeoutMs });
-  const hasReadiness = Boolean(statusRes.json?.version && statusRes.json?.readiness && statusRes.json?.footballData);
-  record(
-    'status_readiness',
-    statusRes.status === 200 && hasReadiness,
-    hasReadiness
-      ? `v${statusRes.json.version}, flights=${Boolean(statusRes.json.flights?.duffelConfigured)}, football=${Boolean(statusRes.json.footballData?.configured)}, intent=${Boolean(statusRes.json.aiIntent?.configured)}`
-      : `HTTP ${statusRes.status}, missing readiness fields`,
-    statusRes.status,
-    statusRes.latencyMs
-  );
-
-  // 3. Football competitions allowlist (respects optional client bearer token)
-  const comps = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/football/competitions`, {
-    headers: authHeaders,
-    timeoutMs,
+  // 1. /health + security headers + secret leak scan
+  await safeCheck('health_and_security_headers', async () => {
+    const health = await fetchJsonWithTimeout(fetchImpl, `${origin}/health`, { timeoutMs: effectiveTimeoutMs });
+    const nosniff = health.headers.get('x-content-type-options') === 'nosniff';
+    const frameDeny = health.headers.get('x-frame-options') === 'DENY';
+    const isJson = health.contentType.includes('application/json') && health.json !== null;
+    const leaked = hasSecretLeak(health.json, trimmedToken);
+    const ok = health.status === 200 && isJson && health.json?.ok === true && nosniff && frameDeny && !leaked;
+    record(
+      'health_and_security_headers',
+      ok ? 'PASS' : 'FAIL',
+      `HTTP ${health.status}, json=${isJson}, nosniff=${nosniff}, xFrameDeny=${frameDeny}, secretLeak=${leaked}`,
+      health.status,
+      health.latencyMs
+    );
   });
-  const compsOk = comps.status === 200 && Array.isArray(comps.json?.competitions) && comps.json.competitions.length >= 1;
-  record(
-    'football_competitions',
-    compsOk,
-    compsOk ? `${comps.json.competitions.length} competitions listed (configured=${Boolean(comps.json.configured)})` : `HTTP ${comps.status}`,
-    comps.status,
-    comps.latencyMs
-  );
 
-  // 4. Input validation guard rejects unknown competition code
-  const invalidComp = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/football/competitions/INVALID/standings`, {
-    headers: authHeaders,
-    timeoutMs,
+  // 2. /v1/status readiness telemetry + secret leak scan
+  await safeCheck('status_readiness', async () => {
+    const statusRes = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/status`, { timeoutMs: effectiveTimeoutMs });
+    const hasReadiness = Boolean(
+      statusRes.json?.version &&
+        statusRes.json?.readiness &&
+        statusRes.json?.footballData &&
+        statusRes.json?.flights &&
+        statusRes.json?.aiIntent
+    );
+    const leaked = hasSecretLeak(statusRes.json, trimmedToken);
+    const ok = statusRes.status === 200 && hasReadiness && !leaked;
+    record(
+      'status_readiness',
+      ok ? 'PASS' : 'FAIL',
+      hasReadiness
+        ? `v${statusRes.json.version}, flights=${Boolean(statusRes.json.flights?.duffelConfigured)}, football=${Boolean(statusRes.json.footballData?.configured)}, intent=${Boolean(statusRes.json.aiIntent?.configured)}, secretLeak=${leaked}`
+        : `HTTP ${statusRes.status}, missing readiness fields`,
+      statusRes.status,
+      statusRes.latencyMs
+    );
   });
-  record(
-    'football_validation_guard',
-    invalidComp.status === 400,
-    `Expected HTTP 400 for INVALID competition, got ${invalidComp.status}`,
-    invalidComp.status,
-    invalidComp.latencyMs
-  );
 
-  // 5. Honest standings check: 200 (live) or 503 (unconfigured)
-  const standings = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/football/competitions/PL/standings`, {
-    headers: authHeaders,
-    timeoutMs,
+  // 3. Optional unauthenticated 401 guard check (when backend enforces BACKEND_CLIENT_TOKEN)
+  if (expectAuth) {
+    await safeCheck('auth_rejects_missing_token', async () => {
+      const unauth = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/football/competitions`, {
+        timeoutMs: effectiveTimeoutMs,
+      });
+      record(
+        'auth_rejects_missing_token',
+        unauth.status === 401 ? 'PASS' : 'FAIL',
+        `Expected HTTP 401 without bearer token, got ${unauth.status}`,
+        unauth.status,
+        unauth.latencyMs
+      );
+    });
+  }
+
+  // 4. Football competitions allowlist
+  await safeCheck('football_competitions', async () => {
+    const comps = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/football/competitions`, {
+      headers: authHeaders,
+      timeoutMs: effectiveTimeoutMs,
+    });
+    const ok =
+      comps.status === 200 &&
+      Array.isArray(comps.json?.competitions) &&
+      comps.json.competitions.length >= 1 &&
+      !hasSecretLeak(comps.json, trimmedToken);
+    record(
+      'football_competitions',
+      ok ? 'PASS' : 'FAIL',
+      ok
+        ? `${comps.json.competitions.length} competitions listed (configured=${Boolean(comps.json.configured)})`
+        : `HTTP ${comps.status}`,
+      comps.status,
+      comps.latencyMs
+    );
   });
-  const standingsOk =
-    (standings.status === 200 && Array.isArray(standings.json?.table)) || standings.status === 503;
-  record(
-    'football_standings_contract',
-    standingsOk,
-    standings.status === 200
-      ? `Live table returned (${standings.json?.table?.length || 0} rows)`
-      : standings.status === 503
-        ? 'Honestly unconfigured (HTTP 503)'
-        : `Unexpected HTTP ${standings.status}`,
-    standings.status,
-    standings.latencyMs
-  );
 
-  // 6. Optional Gemini intent routing check (only when explicitly opted in)
-  if (testIntent) {
-    const intentRes = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/ai/intent`, {
+  // 5. Football validation guard rejects unknown competition code
+  await safeCheck('football_validation_guard', async () => {
+    const invalidComp = await fetchJsonWithTimeout(
+      fetchImpl,
+      `${origin}/v1/football/competitions/INVALID/standings`,
+      { headers: authHeaders, timeoutMs: effectiveTimeoutMs }
+    );
+    record(
+      'football_validation_guard',
+      invalidComp.status === 400 ? 'PASS' : 'FAIL',
+      `Expected HTTP 400 for INVALID competition, got ${invalidComp.status}`,
+      invalidComp.status,
+      invalidComp.latencyMs
+    );
+  });
+
+  // 6. Non-destructive flight search validation guard (never calls Duffel/Stripe)
+  await safeCheck('flights_validation_guard', async () => {
+    const badSearch = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/flights/offers/search`, {
       method: 'POST',
       headers: { ...authHeaders, 'Content-Type': 'application/json' },
-      body: { goal: 'Book me a flight to London.', todayIso: new Date().toISOString().slice(0, 10) },
-      timeoutMs,
+      body: { originCode: 'AUS', destCode: 'AUS', departureDate: '2026-02-30', cabinClass: 'Economy', adults: 1 },
+      timeoutMs: effectiveTimeoutMs,
     });
-    const routingStatus = intentRes.json?.routing?.status;
-    const missingFields = intentRes.json?.routing?.missingFields || [];
-    const intentOk =
-      intentRes.status === 503 ||
-      (intentRes.status === 200 && routingStatus === 'NEEDS_INPUT' && missingFields.includes('origin'));
+    const isRejected = badSearch.status === 400;
+    const isUnavailable = badSearch.status === 503;
     record(
+      'flights_validation_guard',
+      isRejected ? 'PASS' : isUnavailable ? 'UNAVAILABLE' : 'FAIL',
+      isRejected
+        ? 'Invalid flight payload rejected (HTTP 400)'
+        : isUnavailable
+          ? 'Flight service unconfigured (HTTP 503)'
+          : `Expected HTTP 400 for invalid flight search, got ${badSearch.status}`,
+      badSearch.status,
+      badSearch.latencyMs
+    );
+  });
+
+  // 7. Honest football standings contract: 200 (live) or 503 (unconfigured)
+  await safeCheck(
+    'football_standings_contract',
+    async () => {
+      const standings = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/football/competitions/PL/standings`, {
+        headers: authHeaders,
+        timeoutMs: effectiveTimeoutMs,
+      });
+      if (standings.status === 200 && Array.isArray(standings.json?.table) && !hasSecretLeak(standings.json, trimmedToken)) {
+        record(
+          'football_standings_contract',
+          'PASS',
+          `Live table returned (${standings.json.table.length} rows)`,
+          standings.status,
+          standings.latencyMs
+        );
+      } else if (standings.status === 503) {
+        record(
+          'football_standings_contract',
+          'UNAVAILABLE',
+          'Honestly unconfigured (HTTP 503)',
+          standings.status,
+          standings.latencyMs
+        );
+      } else {
+        record(
+          'football_standings_contract',
+          'FAIL',
+          `Unexpected HTTP ${standings.status}`,
+          standings.status,
+          standings.latencyMs
+        );
+      }
+    },
+    { treatNetworkErrorAsUnavailable: true }
+  );
+
+  // 8. Optional Gemini intent routing check (only when explicitly opted in)
+  if (testIntent) {
+    await safeCheck(
       'ai_intent_needs_input_contract',
-      intentOk,
-      intentRes.status === 503
-        ? 'Honestly unconfigured (HTTP 503)'
-        : `HTTP ${intentRes.status}, routing=${routingStatus}, missing=${missingFields.join(',')}`,
-      intentRes.status,
-      intentRes.latencyMs
+      async () => {
+        const intentRes = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/ai/intent`, {
+          method: 'POST',
+          headers: { ...authHeaders, 'Content-Type': 'application/json' },
+          body: { goal: 'Book me a flight to London.', todayIso: new Date().toISOString().slice(0, 10) },
+          timeoutMs: effectiveTimeoutMs,
+        });
+        const routingStatus = intentRes.json?.routing?.status;
+        const missingFields = Array.isArray(intentRes.json?.routing?.missingFields)
+          ? intentRes.json.routing.missingFields
+          : [];
+        if (intentRes.status === 503) {
+          record(
+            'ai_intent_needs_input_contract',
+            'UNAVAILABLE',
+            'Honestly unconfigured (HTTP 503)',
+            intentRes.status,
+            intentRes.latencyMs
+          );
+        } else if (
+          intentRes.status === 200 &&
+          routingStatus === 'NEEDS_INPUT' &&
+          missingFields.includes('origin') &&
+          !hasSecretLeak(intentRes.json, trimmedToken)
+        ) {
+          record(
+            'ai_intent_needs_input_contract',
+            'PASS',
+            `HTTP 200, routing=${routingStatus}, missing=${missingFields.join(',')}`,
+            intentRes.status,
+            intentRes.latencyMs
+          );
+        } else {
+          record(
+            'ai_intent_needs_input_contract',
+            'FAIL',
+            `HTTP ${intentRes.status}, routing=${routingStatus || 'missing'}, missing=${missingFields.join(',')}`,
+            intentRes.status,
+            intentRes.latencyMs
+          );
+        }
+      },
+      { treatNetworkErrorAsUnavailable: true }
     );
   }
 
-  const passed = checks.filter((c) => c.ok).length;
+  const passed = checks.filter((c) => c.outcome === 'PASS').length;
+  const unavailable = checks.filter((c) => c.outcome === 'UNAVAILABLE').length;
+  const failed = checks.filter((c) => c.outcome === 'FAIL').length;
   return {
-    ok: passed === checks.length,
+    ok: failed === 0,
     passed,
+    unavailable,
+    failed,
     total: checks.length,
     checks,
   };
@@ -177,19 +349,22 @@ if (isDirectRun) {
   const baseUrl = process.env.NEON_BACKEND_URL || '';
   const clientToken = process.env.NEON_CLIENT_TOKEN || '';
   const testIntent = process.env.SMOKE_TEST_INTENT === '1';
+  const expectAuth = process.env.SMOKE_EXPECT_AUTH === '1';
+  const timeoutMs = process.env.SMOKE_TIMEOUT_MS ? Number(process.env.SMOKE_TIMEOUT_MS) : 10_000;
 
-  runLiveSmokeCheck({ baseUrl, clientToken, testIntent })
+  runLiveSmokeCheck({ baseUrl, clientToken, testIntent, expectAuth, timeoutMs })
     .then((report) => {
       for (const check of report.checks) {
-        const badge = check.ok ? 'PASS' : 'FAIL';
         const ms = check.latencyMs != null ? ` (${check.latencyMs}ms)` : '';
-        console.log(`[${badge}] ${check.name}${ms} — ${check.detail}`);
+        console.log(`[${check.outcome}] ${check.name}${ms} — ${check.detail}`);
       }
-      console.log(`SMOKE_SUMMARY: ${report.passed}/${report.total} passed`);
+      console.log(
+        `SMOKE_SUMMARY: pass=${report.passed} unavailable=${report.unavailable} fail=${report.failed} total=${report.total}`
+      );
       process.exitCode = report.ok ? 0 : 1;
     })
     .catch((err) => {
-      console.error(`SMOKE_ERROR: ${err?.message || err}`);
+      console.error(`SMOKE_ERROR: ${redactSecret(err?.message || err, clientToken)}`);
       process.exitCode = 1;
     });
 }

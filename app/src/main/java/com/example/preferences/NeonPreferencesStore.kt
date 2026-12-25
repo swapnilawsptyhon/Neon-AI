@@ -14,26 +14,48 @@ import org.json.JSONObject
  *
  * Security boundary: Never store API keys, auth tokens, raw card numbers, or CVCs here.
  */
-class NeonPreferencesStore(context: Context) {
+interface NeonPreferencesBacking {
+    fun isDarkTheme(): Boolean
+    fun setDarkTheme(dark: Boolean)
+    fun isAutoSpeakEnabled(): Boolean
+    fun setAutoSpeakEnabled(enabled: Boolean)
+    fun isMemoryEnabled(): Boolean
+    fun setMemoryEnabled(enabled: Boolean)
+    fun isActionConfirmationRequired(): Boolean
+    fun setActionConfirmationRequired(required: Boolean)
+    fun loadMemories(): List<NeonMemoryItem>
+    fun saveMemories(items: List<NeonMemoryItem>)
+    fun loadCustomPersonas(): List<CustomPersona>
+    fun saveCustomPersonas(items: List<CustomPersona>)
+    fun loadActiveCustomPersonaId(): String?
+    fun setActiveCustomPersonaId(id: String?)
+    fun loadPlannerTasks(): List<PlannerTask>
+    fun savePlannerTasks(items: List<PlannerTask>)
+    fun loadBackendBaseUrl(): String?
+    fun saveBackendBaseUrl(url: String?)
+    fun clearAllLocalData()
+}
+
+class NeonPreferencesStore(context: Context) : NeonPreferencesBacking {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun isDarkTheme(): Boolean = prefs.getBoolean(KEY_DARK_THEME, true)
-    fun setDarkTheme(dark: Boolean) = prefs.edit().putBoolean(KEY_DARK_THEME, dark).apply()
+    override fun isDarkTheme(): Boolean = prefs.getBoolean(KEY_DARK_THEME, true)
+    override fun setDarkTheme(dark: Boolean) = prefs.edit().putBoolean(KEY_DARK_THEME, dark).apply()
 
-    fun isAutoSpeakEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_SPEAK, false)
-    fun setAutoSpeakEnabled(enabled: Boolean) = prefs.edit().putBoolean(KEY_AUTO_SPEAK, enabled).apply()
+    override fun isAutoSpeakEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_SPEAK, false)
+    override fun setAutoSpeakEnabled(enabled: Boolean) = prefs.edit().putBoolean(KEY_AUTO_SPEAK, enabled).apply()
 
-    fun isMemoryEnabled(): Boolean = prefs.getBoolean(KEY_MEMORY_ENABLED, true)
-    fun setMemoryEnabled(enabled: Boolean) = prefs.edit().putBoolean(KEY_MEMORY_ENABLED, enabled).apply()
+    override fun isMemoryEnabled(): Boolean = prefs.getBoolean(KEY_MEMORY_ENABLED, true)
+    override fun setMemoryEnabled(enabled: Boolean) = prefs.edit().putBoolean(KEY_MEMORY_ENABLED, enabled).apply()
 
-    fun isActionConfirmationRequired(): Boolean =
+    override fun isActionConfirmationRequired(): Boolean =
         prefs.getBoolean(KEY_REQUIRE_ACTION_CONFIRMATION, true)
 
-    fun setActionConfirmationRequired(required: Boolean) =
+    override fun setActionConfirmationRequired(required: Boolean) =
         prefs.edit().putBoolean(KEY_REQUIRE_ACTION_CONFIRMATION, required).apply()
 
-    fun loadMemories(): List<NeonMemoryItem> {
+    override fun loadMemories(): List<NeonMemoryItem> {
         val raw = prefs.getString(KEY_MEMORIES, null) ?: return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
@@ -50,7 +72,7 @@ class NeonPreferencesStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun saveMemories(items: List<NeonMemoryItem>) {
+    override fun saveMemories(items: List<NeonMemoryItem>) {
         val arr = JSONArray()
         items.take(MAX_MEMORIES).forEach { item ->
             arr.put(JSONObject().apply {
@@ -62,7 +84,7 @@ class NeonPreferencesStore(context: Context) {
         prefs.edit().putString(KEY_MEMORIES, arr.toString()).apply()
     }
 
-    fun loadCustomPersonas(): List<CustomPersona> {
+    override fun loadCustomPersonas(): List<CustomPersona> {
         val raw = prefs.getString(KEY_CUSTOM_PERSONAS, null) ?: return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
@@ -80,7 +102,7 @@ class NeonPreferencesStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun saveCustomPersonas(items: List<CustomPersona>) {
+    override fun saveCustomPersonas(items: List<CustomPersona>) {
         val arr = JSONArray()
         items.take(MAX_CUSTOM_PERSONAS).forEach { persona ->
             arr.put(JSONObject().apply {
@@ -92,14 +114,14 @@ class NeonPreferencesStore(context: Context) {
         prefs.edit().putString(KEY_CUSTOM_PERSONAS, arr.toString()).apply()
     }
 
-    fun loadActiveCustomPersonaId(): String? =
+    override fun loadActiveCustomPersonaId(): String? =
         prefs.getString(KEY_ACTIVE_CUSTOM_PERSONA_ID, null)?.takeIf { it.isNotBlank() }
 
-    fun setActiveCustomPersonaId(id: String?) {
+    override fun setActiveCustomPersonaId(id: String?) {
         prefs.edit().putString(KEY_ACTIVE_CUSTOM_PERSONA_ID, id.orEmpty()).apply()
     }
 
-    fun loadPlannerTasks(): List<PlannerTask> {
+    override fun loadPlannerTasks(): List<PlannerTask> {
         val raw = prefs.getString(KEY_PLANNER_TASKS, null) ?: return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
@@ -127,7 +149,7 @@ class NeonPreferencesStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun savePlannerTasks(items: List<PlannerTask>) {
+    override fun savePlannerTasks(items: List<PlannerTask>) {
         val arr = JSONArray()
         items.take(MAX_PLANNER_TASKS).forEach { task ->
             arr.put(JSONObject().apply {
@@ -143,15 +165,15 @@ class NeonPreferencesStore(context: Context) {
         prefs.edit().putString(KEY_PLANNER_TASKS, arr.toString()).apply()
     }
 
-    fun loadBackendBaseUrl(): String? =
+    override fun loadBackendBaseUrl(): String? =
         prefs.getString(KEY_BACKEND_BASE_URL, null)?.trim()?.takeIf { it.isNotEmpty() }
 
-    fun saveBackendBaseUrl(url: String?) {
+    override fun saveBackendBaseUrl(url: String?) {
         val clean = url?.trim().orEmpty()
         prefs.edit().putString(KEY_BACKEND_BASE_URL, clean).apply()
     }
 
-    fun clearAllLocalData() {
+    override fun clearAllLocalData() {
         prefs.edit().clear().apply()
     }
 

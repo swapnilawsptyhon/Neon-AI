@@ -10,10 +10,11 @@ import java.util.UUID
 
 /**
  * Focused state delegate owning device-local UI preferences, validated Neon Memory
- * (with deduplication and in-place editing), custom personas, and Daily Planner tasks.
+ * (with deduplication, sanitization on load, and in-place editing), custom personas,
+ * and Daily Planner tasks.
  */
 class LocalPreferencesDelegate(
-    private var store: NeonPreferencesStore? = null
+    private var store: NeonPreferencesBacking? = null
 ) {
     private val _isDarkTheme = MutableStateFlow(true)
     val isDarkTheme: StateFlow<Boolean> = _isDarkTheme.asStateFlow()
@@ -39,18 +40,76 @@ class LocalPreferencesDelegate(
     private val _plannerTasks = MutableStateFlow<List<PlannerTask>>(emptyList())
     val plannerTasks: StateFlow<List<PlannerTask>> = _plannerTasks.asStateFlow()
 
-    fun attachStore(preferencesStore: NeonPreferencesStore): Boolean {
+    init {
+        store?.let(::hydrateFromStore)
+    }
+
+    fun attachStore(preferencesStore: NeonPreferencesBacking): Boolean {
         if (store != null) return false
         store = preferencesStore
+        hydrateFromStore(preferencesStore)
+        return true
+    }
+
+    private fun hydrateFromStore(preferencesStore: NeonPreferencesBacking) {
         _isDarkTheme.value = preferencesStore.isDarkTheme()
         _autoSpeakEnabled.value = preferencesStore.isAutoSpeakEnabled()
         _memoryEnabled.value = preferencesStore.isMemoryEnabled()
         _requireActionConfirmation.value = preferencesStore.isActionConfirmationRequired()
-        _memories.value = preferencesStore.loadMemories()
-        _customPersonas.value = preferencesStore.loadCustomPersonas()
-        _activeCustomPersonaId.value = preferencesStore.loadActiveCustomPersonaId()
+
+        val rawMemories = preferencesStore.loadMemories()
+        val cleanMemories = sanitizeLoadedMemories(rawMemories)
+        _memories.value = cleanMemories
+        if (cleanMemories.size != rawMemories.size) {
+            preferencesStore.saveMemories(cleanMemories)
+        }
+
+        val cleanPersonas = preferencesStore.loadCustomPersonas()
+            .filter { it.id.isNotBlank() && it.name.isNotBlank() && it.instruction.isNotBlank() }
+            .distinctBy { it.id }
+            .map {
+                it.copy(
+                    name = it.name.trim().take(MAX_PERSONA_NAME_LEN),
+                    instruction = it.instruction.trim().take(MAX_PERSONA_INSTRUCTION_LEN)
+                )
+            }
+            .take(MAX_CUSTOM_PERSONAS)
+        _customPersonas.value = cleanPersonas
+
+        val loadedActiveId = preferencesStore.loadActiveCustomPersonaId()
+        val validActiveId = loadedActiveId?.takeIf { id -> cleanPersonas.any { it.id == id } }
+        _activeCustomPersonaId.value = validActiveId
+        if (loadedActiveId != validActiveId) {
+            preferencesStore.setActiveCustomPersonaId(validActiveId)
+        }
+
         _plannerTasks.value = preferencesStore.loadPlannerTasks()
-        return true
+            .filter { it.id.isNotBlank() && it.title.isNotBlank() }
+            .distinctBy { it.id }
+            .map {
+                it.copy(
+                    title = it.title.trim().take(MAX_TASK_TITLE_LEN),
+                    dateIso = it.dateIso.trim().takeIf(ISO_DATE_REGEX::matches).orEmpty(),
+                    timeLabel = it.timeLabel.trim().ifBlank { DEFAULT_TIME_LABEL },
+                    category = it.category.trim().ifBlank { DEFAULT_CATEGORY }
+                )
+            }
+            .take(MAX_PLANNER_TASKS)
+    }
+
+    private fun sanitizeLoadedMemories(items: List<NeonMemoryItem>): List<NeonMemoryItem> {
+        val seenKeys = mutableSetOf<String>()
+        val result = mutableListOf<NeonMemoryItem>()
+        for (item in items) {
+            val cleanText = item.text.trim()
+            if (item.id.isBlank() || NeonMemoryContext.validationError(cleanText) != null) continue
+            val dedupKey = NeonMemoryContext.normalizeForDedup(cleanText)
+            if (seenKeys.add(dedupKey)) {
+                result += item.copy(text = cleanText)
+                if (result.size >= MAX_MEMORIES) break
+            }
+        }
+        return result
     }
 
     fun loadBackendBaseUrl(): String? = store?.loadBackendBaseUrl()
@@ -95,11 +154,11 @@ class LocalPreferencesDelegate(
         if (NeonMemoryContext.isDuplicate(clean, _memories.value)) {
             return "That preference is already saved in Neon Memory."
         }
-        val updated = listOf(
+        val updated = (listOf(
             NeonMemoryItem(id = "mem_${UUID.randomUUID().toString().take(8)}", text = clean)
-        ) + _memories.value
-        _memories.value = updated.take(MAX_MEMORIES)
-        store?.saveMemories(_memories.value)
+        ) + _memories.value).take(MAX_MEMORIES)
+        _memories.value = updated
+        store?.saveMemories(updated)
         return null
     }
 
@@ -118,6 +177,7 @@ class LocalPreferencesDelegate(
     }
 
     fun toggleMemoryItem(id: String) {
+        if (_memories.value.none { it.id == id }) return
         val updated = _memories.value.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
         _memories.value = updated
         store?.saveMemories(updated)
@@ -125,33 +185,36 @@ class LocalPreferencesDelegate(
 
     fun deleteMemory(id: String) {
         val updated = _memories.value.filterNot { it.id == id }
+        if (updated.size == _memories.value.size) return
         _memories.value = updated
         store?.saveMemories(updated)
     }
 
     fun addCustomPersona(name: String, instruction: String) {
-        val cleanName = name.trim()
-        val cleanInstr = instruction.trim()
+        val cleanName = name.trim().take(MAX_PERSONA_NAME_LEN)
+        val cleanInstr = instruction.trim().take(MAX_PERSONA_INSTRUCTION_LEN)
         if (cleanName.isEmpty() || cleanInstr.isEmpty()) return
         val item = CustomPersona(
             id = "cp_${UUID.randomUUID().toString().take(8)}",
             name = cleanName,
             instruction = cleanInstr
         )
-        val updated = listOf(item) + _customPersonas.value
-        _customPersonas.value = updated.take(MAX_CUSTOM_PERSONAS)
+        val updated = (listOf(item) + _customPersonas.value).take(MAX_CUSTOM_PERSONAS)
+        _customPersonas.value = updated
         _activeCustomPersonaId.value = item.id
-        store?.saveCustomPersonas(_customPersonas.value)
+        store?.saveCustomPersonas(updated)
         store?.setActiveCustomPersonaId(item.id)
     }
 
     fun selectCustomPersona(id: String?) {
+        if (id != null && _customPersonas.value.none { it.id == id }) return
         _activeCustomPersonaId.value = id
         store?.setActiveCustomPersonaId(id)
     }
 
     fun deleteCustomPersona(id: String) {
         val updated = _customPersonas.value.filterNot { it.id == id }
+        if (updated.size == _customPersonas.value.size) return
         _customPersonas.value = updated
         store?.saveCustomPersonas(updated)
         if (_activeCustomPersonaId.value == id) {
@@ -167,23 +230,27 @@ class LocalPreferencesDelegate(
         category: String,
         reminderEnabled: Boolean
     ) {
-        val clean = title.trim()
-        if (clean.isEmpty()) return
+        val cleanTitle = title.trim().take(MAX_TASK_TITLE_LEN)
+        if (cleanTitle.isEmpty()) return
+        val cleanDate = dateIso.trim().takeIf(ISO_DATE_REGEX::matches).orEmpty()
+        val cleanTime = timeLabel.trim().ifBlank { DEFAULT_TIME_LABEL }
+        val cleanCategory = category.trim().ifBlank { DEFAULT_CATEGORY }
         val task = PlannerTask(
             id = "task_${UUID.randomUUID().toString().take(8)}",
-            title = clean,
-            dateIso = dateIso,
-            timeLabel = timeLabel,
-            category = category,
+            title = cleanTitle,
+            dateIso = cleanDate,
+            timeLabel = cleanTime,
+            category = cleanCategory,
             reminderEnabled = reminderEnabled,
             completed = false
         )
-        val updated = listOf(task) + _plannerTasks.value
-        _plannerTasks.value = updated.take(MAX_PLANNER_TASKS)
-        store?.savePlannerTasks(_plannerTasks.value)
+        val updated = (listOf(task) + _plannerTasks.value).take(MAX_PLANNER_TASKS)
+        _plannerTasks.value = updated
+        store?.savePlannerTasks(updated)
     }
 
     fun togglePlannerTask(id: String) {
+        if (_plannerTasks.value.none { it.id == id }) return
         val updated = _plannerTasks.value.map {
             if (it.id == id) it.copy(completed = !it.completed) else it
         }
@@ -193,6 +260,7 @@ class LocalPreferencesDelegate(
 
     fun deletePlannerTask(id: String) {
         val updated = _plannerTasks.value.filterNot { it.id == id }
+        if (updated.size == _plannerTasks.value.size) return
         _plannerTasks.value = updated
         store?.savePlannerTasks(updated)
     }
@@ -205,11 +273,19 @@ class LocalPreferencesDelegate(
         store?.clearAllLocalData()
         store?.setDarkTheme(_isDarkTheme.value)
         store?.setActionConfirmationRequired(_requireActionConfirmation.value)
+        store?.setAutoSpeakEnabled(_autoSpeakEnabled.value)
+        store?.setMemoryEnabled(_memoryEnabled.value)
     }
 
     companion object {
         private const val MAX_MEMORIES = 25
         private const val MAX_CUSTOM_PERSONAS = 12
+        private const val MAX_PERSONA_NAME_LEN = 36
+        private const val MAX_PERSONA_INSTRUCTION_LEN = 400
         private const val MAX_PLANNER_TASKS = 50
+        private const val MAX_TASK_TITLE_LEN = 120
+        private const val DEFAULT_TIME_LABEL = "09:00"
+        private const val DEFAULT_CATEGORY = "Daily"
+        private val ISO_DATE_REGEX = Regex("""^\d{4}-\d{2}-\d{2}$""")
     }
 }

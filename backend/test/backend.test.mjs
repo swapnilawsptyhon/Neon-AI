@@ -1403,11 +1403,16 @@ test('GET /v1/status exposes readiness and /v1/football/* enforces auth, allowli
   );
 });
 
-test('runLiveSmokeCheck enforces HTTPS by default and passes read-only contract checks', async () => {
+test('runLiveSmokeCheck enforces HTTPS/timeout bounds, checks auth & validation, isolates errors, and never leaks tokens', async () => {
   await assert.rejects(
     () => runLiveSmokeCheck({ baseUrl: 'http://example.com' }),
     /must use https/
   );
+  await assert.rejects(
+    () => runLiveSmokeCheck({ baseUrl: 'https://api.example.com', timeoutMs: 100 }),
+    /SMOKE_TIMEOUT_MS/
+  );
+
   await withServer(
     {
       config: makeBaseConfig({
@@ -1420,15 +1425,42 @@ test('runLiveSmokeCheck enforces HTTPS by default and passes read-only contract 
       const report = await runLiveSmokeCheck({
         baseUrl,
         clientToken: 'smoke_tok_123',
+        expectAuth: true,
         testIntent: true,
+        timeoutMs: 5_000,
         allowInsecureLocalhost: true,
       });
       assert.equal(report.ok, true);
+      assert.equal(report.failed, 0);
+      assert.equal(report.unavailable, 2); // football standings & AI intent honestly 503
       assert.equal(report.passed, 6);
-      assert.equal(report.total, 6);
+      assert.equal(report.total, 8);
       assert.equal(JSON.stringify(report).includes('smoke_tok_123'), false);
     }
   );
+
+  // Network/timeout failure on optional endpoints is classified UNAVAILABLE while core /health error is FAIL
+  const failingReport = await runLiveSmokeCheck({
+    baseUrl: 'https://api.example.com',
+    clientToken: 'super_secret_smoke_tok',
+    testIntent: true,
+    timeoutMs: 2_000,
+    fetchImpl: async (url) => {
+      if (String(url).includes('standings') || String(url).includes('/ai/intent')) {
+        const err = new Error('upstream timeout super_secret_smoke_tok');
+        err.name = 'AbortError';
+        throw err;
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  });
+  assert.equal(failingReport.ok, false);
+  assert.ok(failingReport.failed >= 1);
+  assert.equal(failingReport.unavailable, 2);
+  assert.equal(JSON.stringify(failingReport).includes('super_secret_smoke_tok'), false);
 });
 
 

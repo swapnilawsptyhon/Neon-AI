@@ -12,11 +12,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.Collections
 import java.util.Locale
 
 /**
@@ -56,9 +59,11 @@ data class AgentRunnerCallbacks(
 
 /**
  * Cohesive orchestrator for Neon's multi-step agent lifecycle:
- * intent classification (backend Gemini → keyless Firebase AI Logic),
- * NEEDS_INPUT & approval barriers, parallel safe tool execution,
- * and [NeonToolRegistry] policy verification & trace capture.
+ * UNDERSTAND → PLAN → SELECT TOOL → EXECUTE → VERIFY → RESPOND.
+ *
+ * Enforces run-ID isolation (preventing stale coroutine overwrites or phantom deliveries
+ * after cancellation/replacement), duplicate in-flight step guards, strict status transitions
+ * for approve/skip/retry, NEEDS_INPUT & approval barriers, and [NeonToolRegistry] policy traces.
  */
 class AgentRunnerDelegate(
     private val scope: CoroutineScope,
@@ -69,12 +74,15 @@ class AgentRunnerDelegate(
     private val _activeAgentRun = MutableStateFlow<AgentRun?>(null)
     val activeAgentRun: StateFlow<AgentRun?> = _activeAgentRun.asStateFlow()
 
+    @Volatile
+    private var activeRunId: String? = null
     private var agentRunnerJob: Job? = null
+    private val inFlightStepIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
     fun startAgentTask(rawGoal: String) {
         val clean = rawGoal.trim()
         if (clean.isEmpty()) return
-        agentRunnerJob?.cancel()
+        cancelActiveJob()
         val enabledMemories = callbacks.enabledMemoryTexts()
         val startedAt = callbacks.currentTimestamp()
         val analyzingRun = NeonAgentPlanner.buildAnalyzingRun(
@@ -82,13 +90,25 @@ class AgentRunnerDelegate(
             enabledMemoryCount = enabledMemories.size,
             nowLabel = startedAt
         )
+        val runId = analyzingRun.id
+        activeRunId = runId
         _activeAgentRun.value = analyzingRun
 
         agentRunnerJob = scope.launch {
             val todayIso = todayIsoProvider()
             var backendFailureNote: String? = null
 
-            when (val backendResult = callbacks.classifyBackendIntent(clean, enabledMemories, todayIso)) {
+            val backendResult = try {
+                callbacks.classifyBackendIntent(clean, enabledMemories, todayIso)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                callbacks.logWarning("Backend intent threw unexpectedly, attempting Firebase AI Logic: ${e.localizedMessage}")
+                BackendIntentResult.Failure(e.localizedMessage ?: "Backend intent request failed.")
+            }
+            if (!isCurrentRun(runId)) return@launch
+
+            when (backendResult) {
                 is BackendIntentResult.Success -> {
                     val routingLabel = backendResult.routing?.status
                         ?.takeIf { it.isNotBlank() && it != "READY" }
@@ -101,12 +121,12 @@ class AgentRunnerDelegate(
                         requireActionConfirmation = callbacks.requireActionConfirmation(),
                         defaultDateIso = defaultDateProvider(),
                         nowLabel = startedAt,
-                        existingRunId = analyzingRun.id,
+                        existingRunId = runId,
                         intentSourceLabel = "Backend Gemini • ${backendResult.model}$routingLabel",
                         todayIso = todayIso
                     )
-                    _activeAgentRun.value = plannedRun
-                    runPendingAgentSteps()
+                    if (!replaceRunIfCurrent(runId, plannedRun)) return@launch
+                    runPendingAgentSteps(runId)
                     return@launch
                 }
 
@@ -120,6 +140,7 @@ class AgentRunnerDelegate(
 
             try {
                 val (localPlan, engineDisplayName) = callbacks.classifyLocalIntent(clean, enabledMemories, todayIso)
+                if (!isCurrentRun(runId)) return@launch
                 val sourceLabel = if (backendFailureNote != null) {
                     "Firebase AI Logic • backend unavailable"
                 } else {
@@ -132,15 +153,16 @@ class AgentRunnerDelegate(
                     requireActionConfirmation = callbacks.requireActionConfirmation(),
                     defaultDateIso = defaultDateProvider(),
                     nowLabel = startedAt,
-                    existingRunId = analyzingRun.id,
+                    existingRunId = runId,
                     intentSourceLabel = sourceLabel,
                     todayIso = todayIso
                 )
-                _activeAgentRun.value = plannedRun
-                runPendingAgentSteps()
+                if (!replaceRunIfCurrent(runId, plannedRun)) return@launch
+                runPendingAgentSteps(runId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (!isCurrentRun(runId)) return@launch
                 callbacks.logError("Agent intent classification failed", e)
                 val localError = e.localizedMessage
                     ?: "Unable to understand goal with Neon AI. Check connection and retry."
@@ -149,11 +171,14 @@ class AgentRunnerDelegate(
                 } else {
                     localError
                 }
-                _activeAgentRun.value = NeonAgentPlanner.buildFailedAnalysisRun(
-                    goal = clean,
-                    errorMessage = combinedError,
-                    enabledMemoryCount = enabledMemories.size,
-                    nowLabel = startedAt
+                replaceRunIfCurrent(
+                    runId,
+                    NeonAgentPlanner.buildFailedAnalysisRun(
+                        goal = clean,
+                        errorMessage = combinedError,
+                        enabledMemoryCount = enabledMemories.size,
+                        nowLabel = startedAt
+                    ).copy(id = runId)
                 )
             }
         }
@@ -168,6 +193,11 @@ class AgentRunnerDelegate(
         adults: String = ""
     ): String? {
         val current = _activeAgentRun.value ?: return "No active agent task."
+        val target = current.steps.firstOrNull { it.id == stepId }
+            ?: return "Flight step is no longer active."
+        if (target.toolType != AgentToolType.SEARCH_FLIGHTS || target.status != AgentStepStatus.NEEDS_INPUT) {
+            return "This step is not waiting for flight route details."
+        }
         val dateErr = FlightBookingValidator.validateDepartureDate(dateIso)
         if (dateErr != null) return dateErr
         val (updated, routeErr) = NeonAgentPlanner.resolveFlightRoute(
@@ -180,8 +210,8 @@ class AgentRunnerDelegate(
             rawAdults = adults
         )
         if (routeErr != null) return routeErr
-        _activeAgentRun.value = updated
-        advanceAgentRun()
+        if (!replaceRunIfCurrent(current.id, updated)) return "Active agent task changed."
+        advanceAgentRun(current.id)
         return null
     }
 
@@ -189,85 +219,166 @@ class AgentRunnerDelegate(
         val current = _activeAgentRun.value ?: return
         val target = current.steps.firstOrNull { it.id == stepId } ?: return
         if (target.status != AgentStepStatus.WAITING_APPROVAL) return
-        _activeAgentRun.value = NeonAgentPlanner.updateStep(current, stepId) {
+        val updated = NeonAgentPlanner.updateStep(current, stepId) {
             it.copy(requiresApproval = false, status = AgentStepStatus.PENDING)
         }
-        advanceAgentRun()
+        if (replaceRunIfCurrent(current.id, updated)) {
+            advanceAgentRun(current.id)
+        }
     }
 
     fun skipAgentStep(stepId: String) {
         val current = _activeAgentRun.value ?: return
-        _activeAgentRun.value = NeonAgentPlanner.updateStep(current, stepId) {
-            it.copy(status = AgentStepStatus.SKIPPED, resultSummary = "Skipped by user.")
+        val target = current.steps.firstOrNull { it.id == stepId } ?: return
+        val skippable = target.status == AgentStepStatus.PENDING ||
+            target.status == AgentStepStatus.NEEDS_INPUT ||
+            target.status == AgentStepStatus.WAITING_APPROVAL ||
+            target.status == AgentStepStatus.FAILED
+        if (!skippable) return
+        val updated = NeonAgentPlanner.updateStep(current, stepId) {
+            it.copy(status = AgentStepStatus.SKIPPED, resultSummary = "Skipped by user.", errorMessage = null)
         }
-        advanceAgentRun()
+        if (replaceRunIfCurrent(current.id, updated)) {
+            advanceAgentRun(current.id)
+        }
     }
 
     fun retryAgentStep(stepId: String) {
         val current = _activeAgentRun.value ?: return
         val target = current.steps.firstOrNull { it.id == stepId } ?: return
+        if (target.status != AgentStepStatus.FAILED) return
         if (target.toolType == AgentToolType.ANALYZE_CONTEXT && current.steps.size == 1) {
             startAgentTask(current.goal)
             return
         }
-        _activeAgentRun.value = NeonAgentPlanner.updateStep(current, stepId) {
-            it.copy(status = AgentStepStatus.PENDING, errorMessage = null, resultSummary = null)
+        val updated = NeonAgentPlanner.updateStep(current, stepId) {
+            it.copy(
+                status = AgentStepStatus.PENDING,
+                errorMessage = null,
+                resultSummary = null,
+                durationMs = 0L,
+                attempts = 0,
+                verified = false,
+                recoveredFromRetry = false
+            )
         }
-        advanceAgentRun()
+        if (replaceRunIfCurrent(current.id, updated)) {
+            advanceAgentRun(current.id)
+        }
     }
 
     fun dismissAgentRun() {
-        agentRunnerJob?.cancel()
+        activeRunId = null
+        cancelActiveJob()
         _activeAgentRun.value = null
     }
 
-    private fun advanceAgentRun() {
-        if (agentRunnerJob?.isActive == true) return
-        agentRunnerJob = scope.launch {
-            runPendingAgentSteps()
+    private fun cancelActiveJob() {
+        agentRunnerJob?.cancel()
+        agentRunnerJob = null
+        inFlightStepIds.clear()
+    }
+
+    private fun isCurrentRun(runId: String): Boolean =
+        activeRunId == runId && _activeAgentRun.value?.id == runId
+
+    private fun replaceRunIfCurrent(runId: String, next: AgentRun): Boolean {
+        var replaced = false
+        _activeAgentRun.update { current ->
+            if (current != null && current.id == runId && activeRunId == runId) {
+                replaced = true
+                next
+            } else {
+                current
+            }
+        }
+        return replaced
+    }
+
+    private fun updateRunIfCurrent(runId: String, transform: (AgentRun) -> AgentRun) {
+        _activeAgentRun.update { current ->
+            if (current != null && current.id == runId && activeRunId == runId) {
+                transform(current)
+            } else {
+                current
+            }
         }
     }
 
-    private suspend fun runPendingAgentSteps() {
-        while (true) {
+    private fun advanceAgentRun(runId: String) {
+        val existing = agentRunnerJob
+        if (existing?.isActive == true) {
+            // Ensure pending work made available right as the previous job finishes is not missed.
+            existing.invokeOnCompletion { cause ->
+                if (cause == null && isCurrentRun(runId)) {
+                    val run = _activeAgentRun.value
+                    if (run != null && NeonAgentPlanner.parallelBatch(run.steps).isNotEmpty()) {
+                        scope.launch {
+                            if (isCurrentRun(runId) && agentRunnerJob?.isActive != true) {
+                                runPendingAgentSteps(runId)
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+        agentRunnerJob = scope.launch {
+            runPendingAgentSteps(runId)
+        }
+    }
+
+    private suspend fun runPendingAgentSteps(runId: String) {
+        while (isCurrentRun(runId)) {
+            currentCoroutineContext().ensureActive()
             val run = _activeAgentRun.value ?: break
             val batch = NeonAgentPlanner.parallelBatch(run.steps)
+                .filterNot { it.id in inFlightStepIds }
             if (batch.isEmpty()) break
+
             if (batch.size == 1 && batch.first().requiresApproval) {
                 val approvalStep = batch.first()
-                _activeAgentRun.update { current ->
-                    current?.let {
-                        NeonAgentPlanner.updateStep(it, approvalStep.id) { step ->
-                            step.copy(status = AgentStepStatus.WAITING_APPROVAL)
-                        }
+                updateRunIfCurrent(runId) {
+                    NeonAgentPlanner.updateStep(it, approvalStep.id) { step ->
+                        step.copy(status = AgentStepStatus.WAITING_APPROVAL)
                     }
                 }
                 break
             }
-            val batchIds = batch.map { it.id }.toSet()
-            _activeAgentRun.update { current ->
-                current?.let { active ->
-                    val updated = active.steps.map { step ->
-                        if (step.id in batchIds) step.copy(status = AgentStepStatus.RUNNING, errorMessage = null) else step
-                    }
-                    active.copy(steps = updated, status = NeonAgentPlanner.deriveRunStatus(updated))
+
+            val claimed = batch.filter { inFlightStepIds.add(it.id) }
+            if (claimed.isEmpty()) break
+            val claimedIds = claimed.map { it.id }.toSet()
+            updateRunIfCurrent(runId) { active ->
+                val updated = active.steps.map { step ->
+                    if (step.id in claimedIds) step.copy(status = AgentStepStatus.RUNNING, errorMessage = null) else step
                 }
+                active.copy(steps = updated, status = NeonAgentPlanner.deriveRunStatus(updated))
             }
-            if (batch.size == 1) {
-                executeAgentStep(batch.first())
-            } else {
-                coroutineScope {
-                    batch.map { step ->
-                        async { executeAgentStep(step) }
-                    }.awaitAll()
+
+            try {
+                if (claimed.size == 1) {
+                    executeAgentStep(runId, claimed.first())
+                } else {
+                    coroutineScope {
+                        claimed.map { step ->
+                            async { executeAgentStep(runId, step) }
+                        }.awaitAll()
+                    }
                 }
+            } finally {
+                inFlightStepIds.removeAll(claimedIds)
             }
         }
     }
 
-    private suspend fun executeAgentStep(step: AgentStep) {
-        val run = _activeAgentRun.value ?: return
+    private suspend fun executeAgentStep(runId: String, step: AgentStep) {
+        val run = _activeAgentRun.value?.takeIf { it.id == runId } ?: return
         val executionResult = NeonToolRegistry.executeWithPolicy(step) {
+            currentCoroutineContext().ensureActive()
+            if (!isCurrentRun(runId)) {
+                throw CancellationException("Agent run was replaced or dismissed.")
+            }
             when (step.toolType) {
                 AgentToolType.ANALYZE_CONTEXT -> {
                     val activeMem = callbacks.enabledMemoryTexts().size
@@ -291,7 +402,7 @@ class AgentRunnerDelegate(
                     callbacks.addPlannerTask(title, dateIso, "09:00", category, true)
                     ToolActionOutput.Success("Added \"$title\" to Daily Planner ($category • $dateIso).")
                 }
-                AgentToolType.SEARCH_FLIGHTS -> executeFlightSearch(step)
+                AgentToolType.SEARCH_FLIGHTS -> executeFlightSearch(runId, step)
                 AgentToolType.OPEN_FLIGHT_CHECKOUT -> {
                     callbacks.openFlightCheckoutTab()
                     ToolActionOutput.Success(
@@ -327,6 +438,7 @@ class AgentRunnerDelegate(
                         NeonPersona.ARCHITECT
                     )
                     deliverSpecialistMessage(
+                        runId = runId,
                         message = message,
                         emptyError = "Code Architect returned empty output.",
                         successPrefix = "Code architecture & test plan delivered"
@@ -339,13 +451,14 @@ class AgentRunnerDelegate(
                         null
                     )
                     deliverSpecialistMessage(
+                        runId = runId,
                         message = message,
                         emptyError = "Document Specialist returned empty output.",
                         successPrefix = "Structured document brief delivered"
                     )
                 }
                 AgentToolType.AI_BRIEF -> {
-                    val currentRun = _activeAgentRun.value ?: run
+                    val currentRun = _activeAgentRun.value?.takeIf { it.id == runId } ?: run
                     val handoffContext = NeonAgentPlanner.buildSynthesisContext(currentRun, step.id)
                     val briefInstruction = if (handoffContext.isNotBlank()) {
                         "Create a concise 3-bullet action brief (no fluff) synthesizing these completed agent outputs:\n$handoffContext\n\nOriginal goal:\n${run.goal}"
@@ -354,6 +467,7 @@ class AgentRunnerDelegate(
                     }
                     val message = callbacks.runSpecialistPrompt(briefInstruction, null)
                     deliverSpecialistMessage(
+                        runId = runId,
                         message = message,
                         emptyError = "AI brief returned empty output.",
                         successPrefix = "Action brief delivered to chat via"
@@ -362,56 +476,51 @@ class AgentRunnerDelegate(
             }
         }
 
+        if (!isCurrentRun(runId)) return
         when (executionResult) {
-            is ToolExecutionResult.Succeeded -> _activeAgentRun.update { current ->
-                current?.let {
-                    NeonAgentPlanner.updateStep(it, step.id) { existing ->
-                        existing.copy(
-                            status = AgentStepStatus.SUCCEEDED,
-                            resultSummary = executionResult.summary,
-                            errorMessage = null,
-                            durationMs = executionResult.durationMs,
-                            attempts = executionResult.attempts,
-                            verified = executionResult.verified,
-                            recoveredFromRetry = executionResult.recoveredFromRetry
-                        )
-                    }
+            is ToolExecutionResult.Succeeded -> updateRunIfCurrent(runId) {
+                NeonAgentPlanner.updateStep(it, step.id) { existing ->
+                    existing.copy(
+                        status = AgentStepStatus.SUCCEEDED,
+                        resultSummary = executionResult.summary,
+                        errorMessage = null,
+                        durationMs = executionResult.durationMs,
+                        attempts = executionResult.attempts,
+                        verified = executionResult.verified,
+                        recoveredFromRetry = executionResult.recoveredFromRetry
+                    )
                 }
             }
-            is ToolExecutionResult.NeedsInput -> _activeAgentRun.update { current ->
-                current?.let {
-                    NeonAgentPlanner.updateStep(it, step.id) { existing ->
-                        existing.copy(
-                            status = AgentStepStatus.NEEDS_INPUT,
-                            title = executionResult.title,
-                            description = executionResult.description,
-                            errorMessage = null,
-                            durationMs = executionResult.durationMs,
-                            attempts = executionResult.attempts,
-                            verified = false,
-                            recoveredFromRetry = false
-                        )
-                    }
+            is ToolExecutionResult.NeedsInput -> updateRunIfCurrent(runId) {
+                NeonAgentPlanner.updateStep(it, step.id) { existing ->
+                    existing.copy(
+                        status = AgentStepStatus.NEEDS_INPUT,
+                        title = executionResult.title,
+                        description = executionResult.description,
+                        errorMessage = null,
+                        durationMs = executionResult.durationMs,
+                        attempts = executionResult.attempts,
+                        verified = false,
+                        recoveredFromRetry = false
+                    )
                 }
             }
-            is ToolExecutionResult.Failed -> _activeAgentRun.update { current ->
-                current?.let {
-                    NeonAgentPlanner.updateStep(it, step.id) { existing ->
-                        existing.copy(
-                            status = AgentStepStatus.FAILED,
-                            errorMessage = executionResult.errorMessage,
-                            durationMs = executionResult.durationMs,
-                            attempts = executionResult.attempts,
-                            verified = false,
-                            recoveredFromRetry = false
-                        )
-                    }
+            is ToolExecutionResult.Failed -> updateRunIfCurrent(runId) {
+                NeonAgentPlanner.updateStep(it, step.id) { existing ->
+                    existing.copy(
+                        status = AgentStepStatus.FAILED,
+                        errorMessage = executionResult.errorMessage,
+                        durationMs = executionResult.durationMs,
+                        attempts = executionResult.attempts,
+                        verified = false,
+                        recoveredFromRetry = false
+                    )
                 }
             }
         }
     }
 
-    private fun executeFlightSearch(step: AgentStep): ToolActionOutput {
+    private fun executeFlightSearch(runId: String, step: AgentStep): ToolActionOutput {
         val origin = NeonAgentPlanner.normalizeIata(step.payload["origin"])
         val dest = NeonAgentPlanner.normalizeIata(step.payload["dest"])
         val dateIso = step.payload["dateIso"].orEmpty().ifBlank { defaultDateProvider() }
@@ -438,6 +547,9 @@ class AgentRunnerDelegate(
         if (validationError != null) {
             return ToolActionOutput.Error(validationError, retryable = false)
         }
+        if (!isCurrentRun(runId)) {
+            throw CancellationException("Agent run was replaced or dismissed.")
+        }
         callbacks.openFlightsTab()
         return if (callbacks.isLiveFlightBackendConfigured()) {
             callbacks.startLiveFlightSearch(req)
@@ -447,11 +559,16 @@ class AgentRunnerDelegate(
         }
     }
 
-    private fun deliverSpecialistMessage(
+    private suspend fun deliverSpecialistMessage(
+        runId: String,
         message: AgentGeneratedMessage,
         emptyError: String,
         successPrefix: String
     ): ToolActionOutput {
+        currentCoroutineContext().ensureActive()
+        if (!isCurrentRun(runId)) {
+            throw CancellationException("Agent run was replaced or dismissed.")
+        }
         val reply = message.text.trim()
         if (reply.isEmpty()) {
             return ToolActionOutput.Error(emptyError, retryable = true)

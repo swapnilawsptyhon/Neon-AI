@@ -55,8 +55,8 @@ Run read-only opt-in smoke checks against a deployed HTTPS backend (never prints
 
 ```bash
 NEON_BACKEND_URL=https://<your-host> npm run smoke:live
-# Optional bearer token and Gemini NEEDS_INPUT check:
-NEON_BACKEND_URL=https://<your-host> NEON_CLIENT_TOKEN=<token> SMOKE_TEST_INTENT=1 npm run smoke:live
+# Optional bearer token, auth-401 guard, timeout, and Gemini NEEDS_INPUT check:
+NEON_BACKEND_URL=https://<your-host> NEON_CLIENT_TOKEN=<token> SMOKE_EXPECT_AUTH=1 SMOKE_TEST_INTENT=1 SMOKE_TIMEOUT_MS=10000 npm run smoke:live
 ```
 
 ## Deploy (Cloud Run / Railway / Render / Fly.io)
