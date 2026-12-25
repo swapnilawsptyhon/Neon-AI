@@ -11,11 +11,19 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+data class BackendIntentRouting(
+    val status: String,
+    val missingFields: List<String> = emptyList(),
+    val requiresApproval: Boolean = false,
+    val nextAction: String = "AI_BRIEF"
+)
+
 sealed interface BackendIntentResult {
     data class Success(
         val plan: AgentIntentPlan,
         val model: String,
-        val source: String
+        val source: String,
+        val routing: BackendIntentRouting? = null
     ) : BackendIntentResult
 
     data object NotConfigured : BackendIntentResult
@@ -29,7 +37,7 @@ sealed interface BackendIntentResult {
  *
  * Reuses the exact same hardened HTTPS-only transport (no redirects, 1 MB cap,
  * public-host validation) as FlightBookingClient and AiCouncilClient.
- * Never fabricates plans or defaults missing flight airports.
+ * Never fabricates plans or defaults missing flight airports or departure dates.
  */
 class AgentIntentClient(
     rawBaseUrl: String = BuildConfig.FLIGHT_BACKEND_BASE_URL,
@@ -78,10 +86,29 @@ class AgentIntentClient(
                 val intentObj = root.optJSONObject("intent")
                     ?: return@withContext BackendIntentResult.Failure("Backend intent response missing structured intent object.")
                 val plan = NeonAiEngine.parseAgentIntentJson(intentObj.toString())
+                val routingObj = root.optJSONObject("routing")
+                val routing = routingObj?.let { r ->
+                    val fieldsArray = r.optJSONArray("missingFields")
+                    val missingFields = buildList {
+                        if (fieldsArray != null) {
+                            for (i in 0 until fieldsArray.length()) {
+                                val f = fieldsArray.optString(i).trim()
+                                if (f.isNotEmpty()) add(f)
+                            }
+                        }
+                    }
+                    BackendIntentRouting(
+                        status = r.optString("status", "READY").trim().ifBlank { "READY" },
+                        missingFields = missingFields,
+                        requiresApproval = r.optBoolean("requiresApproval", false),
+                        nextAction = r.optString("nextAction", "AI_BRIEF").trim().ifBlank { "AI_BRIEF" }
+                    )
+                }
                 BackendIntentResult.Success(
                     plan = plan,
                     model = root.optString("model", "gemini").trim().ifBlank { "gemini" },
-                    source = root.optString("source", "backend_gemini").trim().ifBlank { "backend_gemini" }
+                    source = root.optString("source", "backend_gemini").trim().ifBlank { "backend_gemini" },
+                    routing = routing
                 )
             }.getOrElse { ex ->
                 BackendIntentResult.Failure(

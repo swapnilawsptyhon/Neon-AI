@@ -399,4 +399,88 @@ class NeonAgentPlannerTest {
             Dispatchers.resetMain()
         }
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun bookFlightToLondon_routesThroughNeedsInputThenApprovalBeforeCheckout() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val client = AgentIntentClient(
+                rawBaseUrl = "https://api.neonai.example",
+                transport = FlightHttpTransport { _, _, _, _ ->
+                    FlightHttpResponse(
+                        statusCode = 200,
+                        body = """
+                            {
+                              "source": "backend_gemini",
+                              "model": "gemini-2.5-flash",
+                              "intent": {
+                                "summary": "User wants to book a flight to London.",
+                                "wantsFlight": true,
+                                "flightOriginCode": null,
+                                "flightDestCode": "LHR",
+                                "flightDateIso": null,
+                                "wantsCheckout": true,
+                                "wantsPlannerTask": false,
+                                "plannerCategory": "Travel",
+                                "wantsFootballKingdom": false,
+                                "footballTab": "HOME",
+                                "wantsSaveMemory": false,
+                                "wantsResearch": false,
+                                "missingInfoPrompt": null
+                              },
+                              "routing": {
+                                "status": "NEEDS_INPUT",
+                                "missingFields": ["origin", "departureDate"],
+                                "requiresApproval": true,
+                                "nextAction": "REQUEST_MISSING_FLIGHT_DETAILS"
+                              }
+                            }
+                        """.trimIndent()
+                    )
+                },
+                ioDispatcher = dispatcher
+            )
+            val vm = NeonViewModel(
+                engine = NeonAiEngine(logWarn = { _, _ -> }),
+                agentIntentClient = client
+            )
+
+            // 1. User says "Book me a flight to London."
+            vm.startAgentTask("Book me a flight to London.")
+            advanceUntilIdle()
+
+            val needsInputRun = vm.activeAgentRun.value!!
+            assertEquals(AgentRunStatus.NEEDS_INPUT, needsInputRun.status)
+            val ctxStep = needsInputRun.steps.first { it.toolType == AgentToolType.ANALYZE_CONTEXT }
+            assertTrue(ctxStep.resultSummary.orEmpty().contains("NEEDS_INPUT"))
+
+            val flightStep = needsInputRun.steps.first { it.toolType == AgentToolType.SEARCH_FLIGHTS }
+            assertEquals(AgentStepStatus.NEEDS_INPUT, flightStep.status)
+            assertNull(flightStep.payload["origin"])
+            assertEquals("LHR", flightStep.payload["dest"])
+            assertNull(flightStep.payload["dateIso"])
+            assertEquals("origin,departureDate", flightStep.payload["missingFields"])
+            assertTrue(flightStep.description.contains("departure city/airport"))
+            assertTrue(flightStep.description.contains("departure date"))
+            assertTrue(needsInputRun.steps.none { it.toolType == AgentToolType.OPEN_FLIGHT_CHECKOUT })
+
+            // 2. User provides missing departure city & future date -> search runs, checkout stops at WAITING_APPROVAL
+            val futureDate = FlightBookingValidator.defaultDepartureDate(14)
+            val err = vm.submitAgentFlightRoute(flightStep.id, "aus", "LHR", futureDate)
+            assertNull(err)
+            advanceUntilIdle()
+
+            val pausedRun = vm.activeAgentRun.value!!
+            assertEquals(AgentRunStatus.PAUSED_FOR_APPROVAL, pausedRun.status)
+            val searchAfter = pausedRun.steps.first { it.toolType == AgentToolType.SEARCH_FLIGHTS }
+            assertEquals(AgentStepStatus.SUCCEEDED, searchAfter.status)
+            val checkoutStep = pausedRun.steps.first { it.toolType == AgentToolType.OPEN_FLIGHT_CHECKOUT }
+            assertTrue(checkoutStep.requiresApproval)
+            assertEquals(AgentStepStatus.WAITING_APPROVAL, checkoutStep.status)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
 }

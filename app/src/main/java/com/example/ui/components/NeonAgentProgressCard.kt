@@ -353,8 +353,8 @@ private fun AgentStepRow(
                 var originInput by remember(step.id) { mutableStateOf(step.payload["origin"].orEmpty()) }
                 var destInput by remember(step.id) { mutableStateOf(step.payload["dest"].orEmpty()) }
                 var dateInput by remember(step.id) { mutableStateOf(step.payload["dateIso"].orEmpty()) }
-                var returnDate by remember(step.id) { mutableStateOf(step.payload["returnDateIso"].orEmpty()) }
-                var adults by remember(step.id) { mutableStateOf(step.payload["adults"].orEmpty()) }
+                var returnDateInput by remember(step.id) { mutableStateOf(step.payload["returnDate"].orEmpty()) }
+                var adultsInput by remember(step.id) { mutableStateOf(step.payload["adults"].orEmpty().ifBlank { "1" }) }
                 var inputError by remember(step.id) { mutableStateOf<String?>(null) }
 
                 Row(
@@ -395,25 +395,50 @@ private fun AgentStepRow(
                         inputError = null
                     },
                     label = { Text("Departure Date (YYYY-MM-DD)") },
+                    placeholder = { Text("2027-01-15") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("agent_flight_date_input")
                 )
-                OutlinedTextField(
-                    value = returnDate,
-                    onValueChange = { returnDate = it.filter { ch -> ch.isDigit() || ch == '-' }.take(10); inputError = null },
-                    label = { Text(if (step.payload["roundTrip"].toBoolean()) "Return date (YYYY-MM-DD)" else "Return date (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = adults,
-                    onValueChange = { adults = it.filter(Char::isDigit).take(1); inputError = null },
-                    label = { Text("Adults (1–6)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = returnDateInput,
+                        onValueChange = {
+                            returnDateInput = it.filter { ch -> ch.isDigit() || ch == '-' }.take(10)
+                            inputError = null
+                        },
+                        label = { Text("Return (optional)") },
+                        placeholder = { Text("YYYY-MM-DD") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .testTag("agent_flight_return_date_input")
+                    )
+                    OutlinedTextField(
+                        value = adultsInput,
+                        onValueChange = {
+                            adultsInput = it.filter { ch -> ch.isDigit() }.take(1)
+                            inputError = null
+                        },
+                        label = { Text("Adults") },
+                        placeholder = { Text("1") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(0.6f)
+                            .testTag("agent_flight_adults_input")
+                    )
+                }
+                if (step.payload["wantsCheckout"].toBoolean()) {
+                    Text(
+                        text = "Next: you'll review and explicitly approve before any booking or payment.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textSecondary
+                    )
+                }
                 if (!inputError.isNullOrBlank()) {
                     Text(
                         text = inputError.orEmpty(),
@@ -437,7 +462,7 @@ private fun AgentStepRow(
                     }
                     Button(
                         onClick = {
-                            inputError = onSubmitFlightRoute(originInput, destInput, dateInput, returnDate, adults)
+                            inputError = onSubmitFlightRoute(originInput, destInput, dateInput, returnDateInput, adultsInput)
                         },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = NeonAmber,

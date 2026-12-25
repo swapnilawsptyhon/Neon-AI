@@ -178,8 +178,8 @@ class FlightBookingClientTest {
 
     @Test
     fun `full live flow searches offers launches checkout and saves verified live receipt on ticketed status`() = runTest {
+        val futureDepartureDate = FlightBookingValidator.defaultDepartureDate(7)
         var step = 0
-        val departureDate = FlightBookingValidator.defaultDepartureDate(7)
         val client = FlightBookingClient(
             rawBaseUrl = "https://flights.neonexample.com",
             ioDispatcher = testDispatcher,
@@ -197,7 +197,7 @@ class FlightBookingClientTest {
                             "flightNumber": "NH 7",
                             "originCode": "SFO",
                             "destCode": "HND",
-                            "departureDate": "$departureDate",
+                            "departureDate": "$futureDepartureDate",
                             "departureTime": "11:25",
                             "arrivalTime": "15:40+1",
                             "durationLabel": "11h 15m",
@@ -237,17 +237,17 @@ class FlightBookingClientTest {
                           "flightNumber": "NH 7",
                           "originCode": "SFO",
                           "destCode": "HND",
-                          "departureDate": "$departureDate",
+                          "departureDate": "$futureDepartureDate",
                           "departureTime": "11:25",
                           "arrivalTime": "15:40+1",
                           "cabinClass": "Economy",
                           "passengerName": "Nova Sterling",
                           "amountPaidCents": 74500,
-                          "expectedAmountCents": 74500,
-                          "paymentVerified": true,
-                          "paymentStatus": "paid",
                           "currency": "USD",
                           "paymentMethodSummary": "Google Pay • Visa 4242",
+                          "paymentVerified": true,
+                          "paymentStatus": "paid",
+                          "expectedAmountCents": 74500,
                           "checkInUrl": "https://www.ana.co.jp/en/us/travel-information/check-in/"
                         }
                         """.trimIndent()
@@ -263,7 +263,7 @@ class FlightBookingClientTest {
         )
         assertTrue(vm.isLiveFlightBackendConfigured)
 
-        vm.searchLiveFlights(FlightSearchRequest("SFO", "HND", "$departureDate", "Economy", 1))
+        vm.searchLiveFlights(FlightSearchRequest("SFO", "HND", futureDepartureDate, "Economy", 1))
         advanceUntilIdle()
         val offersState = vm.liveFlightSearchState.value as LiveFlightSearchUiState.OffersLoaded
         assertEquals(1, offersState.offers.size)
@@ -336,7 +336,7 @@ class FlightBookingClientTest {
             // 3) Payment received, issuing ticket hides checkoutUrl so user cannot pay twice
             FlightHttpResponse(200, """{"orderId":"ord_flow_1","status":"PAID_ISSUING","amountPaidCents":64000,"currency":"USD","statusMessage":"Issuing ticket"}"""),
             // 4) Terminal confirmed ticket
-            FlightHttpResponse(200, """{"orderId":"ord_flow_1","status":"TICKETED","pnrCode":"IDM99Z","eTicketNumber":"016-1122334455","carrierCode":"UA","carrierName":"United Airlines","flightNumber":"UA 837","originCode":"SFO","destCode":"HND","departureDate":"2026-12-30","departureTime":"10:00","arrivalTime":"14:15+1","cabinClass":"Economy","passengerName":"Nova Sterling","amountPaidCents":64000,"expectedAmountCents":64000,"paymentVerified":true,"paymentStatus":"paid","currency":"USD","paymentMethodSummary":"Visa 4242"}""")
+            FlightHttpResponse(200, """{"orderId":"ord_flow_1","status":"TICKETED","pnrCode":"IDM99Z","eTicketNumber":"016-1122334455","carrierCode":"UA","carrierName":"United Airlines","flightNumber":"UA 837","originCode":"SFO","destCode":"HND","departureDate":"2026-12-30","departureTime":"10:00","arrivalTime":"14:15+1","cabinClass":"Economy","passengerName":"Nova Sterling","amountPaidCents":64000,"expectedAmountCents":64000,"currency":"USD","paymentVerified":true,"paymentStatus":"paid","paymentMethodSummary":"Visa 4242"}""")
         )
         val client = FlightBookingClient(
             rawBaseUrl = "https://flights.neonexample.com",
