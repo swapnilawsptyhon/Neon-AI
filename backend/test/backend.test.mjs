@@ -8,6 +8,7 @@ import { loadConfig } from '../src/config.mjs';
 import { createSecretStore } from '../src/secretStore.mjs';
 import { createApp } from '../src/server.mjs';
 import { createOrderStore } from '../src/store.mjs';
+import { runLiveSmokeCheck } from '../scripts/smoke-live.mjs';
 import {
   validateCheckoutRequest,
   validatePublicHttpsUrl,
@@ -1398,6 +1399,34 @@ test('GET /v1/status exposes readiness and /v1/football/* enforces auth, allowli
       assert.equal(matches.matches.length, 1);
       assert.equal(matches.matches[0].homeTeam, 'Arsenal');
       assert.equal(upstreamCalls, 2);
+    }
+  );
+});
+
+test('runLiveSmokeCheck enforces HTTPS by default and passes read-only contract checks', async () => {
+  await assert.rejects(
+    () => runLiveSmokeCheck({ baseUrl: 'http://example.com' }),
+    /must use https/
+  );
+  await withServer(
+    {
+      config: makeBaseConfig({
+        BACKEND_CLIENT_TOKEN: 'smoke_tok_123',
+        FOOTBALL_DATA_API_KEY: '',
+        GEMINI_API_KEY: '',
+      }),
+    },
+    async (baseUrl) => {
+      const report = await runLiveSmokeCheck({
+        baseUrl,
+        clientToken: 'smoke_tok_123',
+        testIntent: true,
+        allowInsecureLocalhost: true,
+      });
+      assert.equal(report.ok, true);
+      assert.equal(report.passed, 6);
+      assert.equal(report.total, 6);
+      assert.equal(JSON.stringify(report).includes('smoke_tok_123'), false);
     }
   );
 });

@@ -6,17 +6,11 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.agent.AgentGeneratedMessage
 import com.example.agent.AgentIntentClient
 import com.example.agent.AgentRun
-import com.example.agent.AgentRunStatus
-import com.example.agent.AgentStep
-import com.example.agent.AgentStepStatus
-import com.example.agent.AgentToolType
-import com.example.agent.BackendIntentResult
-import com.example.agent.NeonAgentPlanner
-import com.example.agent.NeonToolRegistry
-import com.example.agent.ToolActionOutput
-import com.example.agent.ToolExecutionResult
+import com.example.agent.AgentRunnerCallbacks
+import com.example.agent.AgentRunnerDelegate
 import com.example.ai.AiCouncilClient
 import com.example.ai.AiCouncilUiState
 import com.example.ai.AttachedDocument
@@ -54,7 +48,7 @@ import com.example.football.FootballDataClient
 import com.example.football.KingdomTab
 import com.example.net.BackendConnectionManager
 import com.example.net.BackendStatusUiState
-import com.example.preferences.NeonMemoryContext
+import com.example.preferences.LocalPreferencesDelegate
 import com.example.preferences.NeonPreferencesStore
 import com.example.travel.AirlineDirectory
 import com.example.travel.FlightBookingClient
@@ -128,40 +122,78 @@ class NeonViewModel(
     val hasBackendSessionToken: StateFlow<Boolean> = backendConnectionManager.hasSessionToken
 
     private var appContext: Context? = null
-    private var prefsStore: NeonPreferencesStore? = null
     private var backgroundObserverJob: Job? = null
+    private val preferencesDelegate = LocalPreferencesDelegate()
 
-    private val _isDarkTheme = MutableStateFlow(true)
-    val isDarkTheme: StateFlow<Boolean> = _isDarkTheme.asStateFlow()
-
-    private val _autoSpeakEnabled = MutableStateFlow(false)
-    val autoSpeakEnabled: StateFlow<Boolean> = _autoSpeakEnabled.asStateFlow()
-
-    private val _memoryEnabled = MutableStateFlow(true)
-    val memoryEnabled: StateFlow<Boolean> = _memoryEnabled.asStateFlow()
-
-    private val _requireActionConfirmation = MutableStateFlow(true)
-    val requireActionConfirmation: StateFlow<Boolean> = _requireActionConfirmation.asStateFlow()
-
-    private val _memories = MutableStateFlow<List<NeonMemoryItem>>(emptyList())
-    val memories: StateFlow<List<NeonMemoryItem>> = _memories.asStateFlow()
-
-    private val _customPersonas = MutableStateFlow<List<CustomPersona>>(emptyList())
-    val customPersonas: StateFlow<List<CustomPersona>> = _customPersonas.asStateFlow()
-
-    private val _activeCustomPersonaId = MutableStateFlow<String?>(null)
-    val activeCustomPersonaId: StateFlow<String?> = _activeCustomPersonaId.asStateFlow()
-
-    private val _plannerTasks = MutableStateFlow<List<PlannerTask>>(emptyList())
-    val plannerTasks: StateFlow<List<PlannerTask>> = _plannerTasks.asStateFlow()
-
-    private val _activeAgentRun = MutableStateFlow<AgentRun?>(null)
-    val activeAgentRun: StateFlow<AgentRun?> = _activeAgentRun.asStateFlow()
+    val isDarkTheme: StateFlow<Boolean> = preferencesDelegate.isDarkTheme
+    val autoSpeakEnabled: StateFlow<Boolean> = preferencesDelegate.autoSpeakEnabled
+    val memoryEnabled: StateFlow<Boolean> = preferencesDelegate.memoryEnabled
+    val requireActionConfirmation: StateFlow<Boolean> = preferencesDelegate.requireActionConfirmation
+    val memories: StateFlow<List<NeonMemoryItem>> = preferencesDelegate.memories
+    val customPersonas: StateFlow<List<CustomPersona>> = preferencesDelegate.customPersonas
+    val activeCustomPersonaId: StateFlow<String?> = preferencesDelegate.activeCustomPersonaId
+    val plannerTasks: StateFlow<List<PlannerTask>> = preferencesDelegate.plannerTasks
 
     private val _openKingdomEvent = MutableStateFlow<KingdomHandoff?>(null)
     val openKingdomEvent: StateFlow<KingdomHandoff?> = _openKingdomEvent.asStateFlow()
 
-    private var agentRunnerJob: Job? = null
+    private val agentRunnerDelegate = AgentRunnerDelegate(
+        scope = viewModelScope,
+        callbacks = AgentRunnerCallbacks(
+            enabledMemoryTexts = preferencesDelegate::enabledMemoryTexts,
+            requireActionConfirmation = { preferencesDelegate.requireActionConfirmation.value },
+            selectedPersona = { _selectedPersona.value },
+            isLiveFlightBackendConfigured = { isLiveFlightBackendConfigured },
+            currentTimestamp = ::currentTimestamp,
+            classifyBackendIntent = { goal, memories, todayIso ->
+                if (this@NeonViewModel.agentIntentClient.isConfigured) {
+                    this@NeonViewModel.agentIntentClient.classifyIntent(goal = goal, enabledMemories = memories, todayIso = todayIso)
+                } else {
+                    null
+                }
+            },
+            classifyLocalIntent = { goal, memories, todayIso ->
+                val result = engine.classifyAgentIntent(
+                    goal = goal,
+                    enabledMemories = memories,
+                    todayIso = todayIso,
+                    routingMode = _routingMode.value
+                )
+                result.value to result.engineUsed.displayName
+            },
+            addMemory = preferencesDelegate::addMemory,
+            addPlannerTask = preferencesDelegate::addPlannerTask,
+            openFlightsTab = { _selectedShopCategory.value = NeonShopCategory.FLIGHTS },
+            startLiveFlightSearch = ::searchLiveFlights,
+            openFlightCheckoutTab = {
+                _selectedShopCategory.value = NeonShopCategory.FLIGHTS
+                _selectedTab.value = StudioTab.SHOP
+            },
+            openFootballKingdom = { tab, coachDraft ->
+                _openKingdomEvent.value = KingdomHandoff(tab = tab, coachDraft = coachDraft)
+            },
+            runResearchCouncil = { topic ->
+                val result = this@NeonViewModel.aiCouncilClient.askAllPlatforms(topic)
+                _aiCouncilState.value = result
+                result
+            },
+            runSpecialistPrompt = ::runAgentSpecialistPrompt,
+            deliverMessage = { message ->
+                _messages.value = _messages.value + ChatMessage(
+                    id = "${message.idPrefix}_${UUID.randomUUID().toString().take(8)}",
+                    isUser = false,
+                    text = message.text,
+                    engineUsed = message.engineUsed,
+                    fallbackTriggered = message.fallbackTriggered,
+                    latencyMs = message.latencyMs,
+                    timestampLabel = currentTimestamp()
+                )
+            },
+            logWarning = { msg -> Log.w(TAG, msg) },
+            logError = { msg, err -> Log.e(TAG, msg, err) }
+        )
+    )
+    val activeAgentRun: StateFlow<AgentRun?> = agentRunnerDelegate.activeAgentRun
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -403,18 +435,8 @@ class NeonViewModel(
             return
         }
         appContext = app
-        if (prefsStore == null) {
-            val store = NeonPreferencesStore(app)
-            prefsStore = store
-            _isDarkTheme.value = store.isDarkTheme()
-            _autoSpeakEnabled.value = store.isAutoSpeakEnabled()
-            _memoryEnabled.value = store.isMemoryEnabled()
-            _requireActionConfirmation.value = store.isActionConfirmationRequired()
-            _memories.value = store.loadMemories()
-            _customPersonas.value = store.loadCustomPersonas()
-            _activeCustomPersonaId.value = store.loadActiveCustomPersonaId()
-            _plannerTasks.value = store.loadPlannerTasks()
-            store.loadBackendBaseUrl()?.let { savedUrl ->
+        if (preferencesDelegate.attachStore(NeonPreferencesStore(app))) {
+            preferencesDelegate.loadBackendBaseUrl()?.let { savedUrl ->
                 backendConnectionManager.setBaseUrl(savedUrl)
             }
             if (backendConnectionManager.isConfigured) {
@@ -437,7 +459,7 @@ class NeonViewModel(
         val error = backendConnectionManager.setBaseUrl(rawUrl)
         if (error != null) return error
         backendConnectionManager.setSessionClientToken(sessionToken)
-        prefsStore?.saveBackendBaseUrl(backendConnectionManager.currentBaseUrl())
+        preferencesDelegate.saveBackendBaseUrl(backendConnectionManager.currentBaseUrl())
         if (backendConnectionManager.isConfigured) {
             refreshBackendStatus()
         }
@@ -446,7 +468,7 @@ class NeonViewModel(
 
     fun disconnectBackend() {
         backendConnectionManager.clearConnection()
-        prefsStore?.saveBackendBaseUrl(null)
+        preferencesDelegate.saveBackendBaseUrl(null)
     }
 
     fun refreshBackendStatus() {
@@ -455,141 +477,29 @@ class NeonViewModel(
         }
     }
 
-    fun setDarkTheme(dark: Boolean) {
-        _isDarkTheme.value = dark
-        prefsStore?.setDarkTheme(dark)
-    }
+    fun setDarkTheme(dark: Boolean) = preferencesDelegate.setDarkTheme(dark)
+    fun setAutoSpeakEnabled(enabled: Boolean) = preferencesDelegate.setAutoSpeakEnabled(enabled)
+    fun setMemoryEnabled(enabled: Boolean) = preferencesDelegate.setMemoryEnabled(enabled)
+    fun setActionConfirmationRequired(required: Boolean) = preferencesDelegate.setActionConfirmationRequired(required)
+    fun relevantMemories(query: String): List<String> = preferencesDelegate.relevantMemories(query)
+    fun addMemory(text: String): String? = preferencesDelegate.addMemory(text)
+    fun updateMemory(id: String, newText: String): String? = preferencesDelegate.updateMemory(id, newText)
+    fun toggleMemoryItem(id: String) = preferencesDelegate.toggleMemoryItem(id)
+    fun deleteMemory(id: String) = preferencesDelegate.deleteMemory(id)
+    fun addCustomPersona(name: String, instruction: String) = preferencesDelegate.addCustomPersona(name, instruction)
+    fun selectCustomPersona(id: String?) = preferencesDelegate.selectCustomPersona(id)
+    fun deleteCustomPersona(id: String) = preferencesDelegate.deleteCustomPersona(id)
 
-    fun setAutoSpeakEnabled(enabled: Boolean) {
-        _autoSpeakEnabled.value = enabled
-        prefsStore?.setAutoSpeakEnabled(enabled)
-    }
+    fun addPlannerTask(title: String, dateIso: String, timeLabel: String, category: String, reminderEnabled: Boolean) =
+        preferencesDelegate.addPlannerTask(title, dateIso, timeLabel, category, reminderEnabled)
 
-    fun setMemoryEnabled(enabled: Boolean) {
-        _memoryEnabled.value = enabled
-        prefsStore?.setMemoryEnabled(enabled)
-    }
-
-    fun setActionConfirmationRequired(required: Boolean) {
-        _requireActionConfirmation.value = required
-        prefsStore?.setActionConfirmationRequired(required)
-    }
-
-    fun relevantMemories(query: String): List<String> =
-        if (_memoryEnabled.value) NeonMemoryContext.select(query, _memories.value) else emptyList()
-
-    fun addMemory(text: String): String? {
-        val clean = text.trim()
-        val error = NeonMemoryContext.validationError(clean)
-        if (error != null) return error
-        if (NeonMemoryContext.isDuplicate(clean, _memories.value)) {
-            return "That preference is already saved in Neon Memory."
-        }
-        val updated = listOf(NeonMemoryItem(id = "mem_${UUID.randomUUID().toString().take(8)}", text = clean)) + _memories.value
-        _memories.value = updated.take(25)
-        prefsStore?.saveMemories(_memories.value)
-        return null
-    }
-
-    fun updateMemory(id: String, newText: String): String? {
-        val clean = newText.trim()
-        val error = NeonMemoryContext.validationError(clean)
-        if (error != null) return error
-        if (_memories.value.none { it.id == id }) return "Memory item not found."
-        if (NeonMemoryContext.isDuplicate(clean, _memories.value, excludeId = id)) {
-            return "Another saved preference already matches that text."
-        }
-        val updated = _memories.value.map { if (it.id == id) it.copy(text = clean) else it }
-        _memories.value = updated
-        prefsStore?.saveMemories(updated)
-        return null
-    }
-
-    fun toggleMemoryItem(id: String) {
-        val updated = _memories.value.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
-        _memories.value = updated
-        prefsStore?.saveMemories(updated)
-    }
-
-    fun deleteMemory(id: String) {
-        val updated = _memories.value.filterNot { it.id == id }
-        _memories.value = updated
-        prefsStore?.saveMemories(updated)
-    }
-
-    fun addCustomPersona(name: String, instruction: String) {
-        val cleanName = name.trim()
-        val cleanInstr = instruction.trim()
-        if (cleanName.isEmpty() || cleanInstr.isEmpty()) return
-        val item = CustomPersona(
-            id = "cp_${UUID.randomUUID().toString().take(8)}",
-            name = cleanName,
-            instruction = cleanInstr
-        )
-        val updated = listOf(item) + _customPersonas.value
-        _customPersonas.value = updated.take(12)
-        _activeCustomPersonaId.value = item.id
-        prefsStore?.saveCustomPersonas(_customPersonas.value)
-        prefsStore?.setActiveCustomPersonaId(item.id)
-    }
-
-    fun selectCustomPersona(id: String?) {
-        _activeCustomPersonaId.value = id
-        prefsStore?.setActiveCustomPersonaId(id)
-    }
-
-    fun deleteCustomPersona(id: String) {
-        val updated = _customPersonas.value.filterNot { it.id == id }
-        _customPersonas.value = updated
-        prefsStore?.saveCustomPersonas(updated)
-        if (_activeCustomPersonaId.value == id) {
-            _activeCustomPersonaId.value = null
-            prefsStore?.setActiveCustomPersonaId(null)
-        }
-    }
-
-    fun addPlannerTask(title: String, dateIso: String, timeLabel: String, category: String, reminderEnabled: Boolean) {
-        val clean = title.trim()
-        if (clean.isEmpty()) return
-        val task = PlannerTask(
-            id = "task_${UUID.randomUUID().toString().take(8)}",
-            title = clean,
-            dateIso = dateIso,
-            timeLabel = timeLabel,
-            category = category,
-            reminderEnabled = reminderEnabled,
-            completed = false
-        )
-        val updated = listOf(task) + _plannerTasks.value
-        _plannerTasks.value = updated.take(50)
-        prefsStore?.savePlannerTasks(_plannerTasks.value)
-    }
-
-    fun togglePlannerTask(id: String) {
-        val updated = _plannerTasks.value.map { if (it.id == id) it.copy(completed = !it.completed) else it }
-        _plannerTasks.value = updated
-        prefsStore?.savePlannerTasks(updated)
-    }
-
-    fun deletePlannerTask(id: String) {
-        val updated = _plannerTasks.value.filterNot { it.id == id }
-        _plannerTasks.value = updated
-        prefsStore?.savePlannerTasks(updated)
-    }
-
-    fun clearAllLocalPreferencesData() {
-        _memories.value = emptyList()
-        _customPersonas.value = emptyList()
-        _activeCustomPersonaId.value = null
-        _plannerTasks.value = emptyList()
-        prefsStore?.clearAllLocalData()
-        prefsStore?.setDarkTheme(_isDarkTheme.value)
-        prefsStore?.setActionConfirmationRequired(_requireActionConfirmation.value)
-    }
+    fun togglePlannerTask(id: String) = preferencesDelegate.togglePlannerTask(id)
+    fun deletePlannerTask(id: String) = preferencesDelegate.deletePlannerTask(id)
+    fun clearAllLocalPreferencesData() = preferencesDelegate.clearAllLocalPreferencesData()
 
     private fun composePromptWithContext(basePrompt: String): String {
         val extra = buildList {
-            val activeCustom = _customPersonas.value.firstOrNull { it.id == _activeCustomPersonaId.value }
+            val activeCustom = preferencesDelegate.activeCustomPersona()
             if (activeCustom != null) {
                 add("Active custom personality '${activeCustom.name}': ${activeCustom.instruction}")
             }
@@ -2008,112 +1918,7 @@ class NeonViewModel(
         _openKingdomEvent.value = null
     }
 
-    fun startAgentTask(rawGoal: String) {
-        val clean = rawGoal.trim()
-        if (clean.isEmpty()) return
-        agentRunnerJob?.cancel()
-        val enabledMemories = if (_memoryEnabled.value) {
-            _memories.value.filter { it.enabled }.map { it.text }
-        } else {
-            emptyList()
-        }
-        val startedAt = currentTimestamp()
-        val analyzingRun = NeonAgentPlanner.buildAnalyzingRun(
-            goal = clean,
-            enabledMemoryCount = enabledMemories.size,
-            nowLabel = startedAt
-        )
-        _activeAgentRun.value = analyzingRun
-
-        agentRunnerJob = viewModelScope.launch {
-            val todayIso = com.example.travel.FlightBookingValidator.todayIsoDate()
-            var backendFailureNote: String? = null
-
-            if (agentIntentClient.isConfigured) {
-                when (
-                    val backendResult = agentIntentClient.classifyIntent(
-                        goal = clean,
-                        enabledMemories = enabledMemories,
-                        todayIso = todayIso
-                    )
-                ) {
-                    is BackendIntentResult.Success -> {
-                        val routingLabel = backendResult.routing?.status
-                            ?.takeIf { it.isNotBlank() && it != "READY" }
-                            ?.let { " • $it" }
-                            .orEmpty()
-                        val plannedRun = NeonAgentPlanner.buildPlanFromIntent(
-                            goal = clean,
-                            intent = backendResult.plan,
-                            enabledMemoryCount = enabledMemories.size,
-                            requireActionConfirmation = _requireActionConfirmation.value,
-                            defaultDateIso = com.example.travel.FlightBookingValidator.defaultDepartureDate(7),
-                            nowLabel = startedAt,
-                            existingRunId = analyzingRun.id,
-                            intentSourceLabel = "Backend Gemini • ${backendResult.model}$routingLabel",
-                            todayIso = todayIso
-                        )
-                        _activeAgentRun.value = plannedRun
-                        runPendingAgentSteps()
-                        return@launch
-                    }
-
-                    is BackendIntentResult.NotConfigured -> {
-                        // Backend does not have GEMINI_API_KEY configured; fall through to keyless Firebase AI Logic.
-                    }
-
-                    is BackendIntentResult.Failure -> {
-                        backendFailureNote = backendResult.message
-                        Log.w(TAG, "Backend intent failed, attempting Firebase AI Logic: ${backendResult.message}")
-                    }
-                }
-            }
-
-            try {
-                val intentResult = engine.classifyAgentIntent(
-                    goal = clean,
-                    enabledMemories = enabledMemories,
-                    todayIso = todayIso,
-                    routingMode = _routingMode.value
-                )
-                val sourceLabel = if (backendFailureNote != null) {
-                    "Firebase AI Logic • backend unavailable"
-                } else {
-                    "Firebase AI Logic • ${intentResult.engineUsed.displayName}"
-                }
-                val plannedRun = NeonAgentPlanner.buildPlanFromIntent(
-                    goal = clean,
-                    intent = intentResult.value,
-                    enabledMemoryCount = enabledMemories.size,
-                    requireActionConfirmation = _requireActionConfirmation.value,
-                    defaultDateIso = com.example.travel.FlightBookingValidator.defaultDepartureDate(7),
-                    nowLabel = startedAt,
-                    existingRunId = analyzingRun.id,
-                    intentSourceLabel = sourceLabel,
-                    todayIso = todayIso
-                )
-                _activeAgentRun.value = plannedRun
-                runPendingAgentSteps()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Agent intent classification failed", e)
-                val localError = e.localizedMessage
-                    ?: "Unable to understand goal with Neon AI. Check connection and retry."
-                val combinedError = if (backendFailureNote != null) {
-                    "Backend: $backendFailureNote | On-device: $localError"
-                } else {
-                    localError
-                }
-                _activeAgentRun.value = NeonAgentPlanner.buildFailedAnalysisRun(
-                    goal = clean,
-                    errorMessage = combinedError,
-                    enabledMemoryCount = enabledMemories.size,
-                    nowLabel = startedAt
-                )
-            }
-        }
-    }
+    fun startAgentTask(rawGoal: String) = agentRunnerDelegate.startAgentTask(rawGoal)
 
     fun submitAgentFlightRoute(
         stepId: String,
@@ -2122,379 +1927,36 @@ class NeonViewModel(
         dateIso: String,
         returnDate: String = "",
         adults: String = ""
-    ): String? {
-        val current = _activeAgentRun.value ?: return "No active agent task."
-        val dateErr = com.example.travel.FlightBookingValidator.validateDepartureDate(dateIso)
-        if (dateErr != null) return dateErr
-        val (updated, routeErr) = NeonAgentPlanner.resolveFlightRoute(
-            run = current,
-            stepId = stepId,
-            rawOrigin = origin,
-            rawDest = dest,
-            rawDateIso = dateIso,
-            rawReturnDateIso = returnDate,
-            rawAdults = adults
+    ): String? = agentRunnerDelegate.submitAgentFlightRoute(stepId, origin, dest, dateIso, returnDate, adults)
+
+    fun approveAgentStep(stepId: String) = agentRunnerDelegate.approveAgentStep(stepId)
+    fun skipAgentStep(stepId: String) = agentRunnerDelegate.skipAgentStep(stepId)
+    fun retryAgentStep(stepId: String) = agentRunnerDelegate.retryAgentStep(stepId)
+    fun dismissAgentRun() = agentRunnerDelegate.dismissAgentRun()
+
+    private suspend fun runAgentSpecialistPrompt(
+        instruction: String,
+        personaOverride: NeonPersona?
+    ): AgentGeneratedMessage {
+        val contextualPrompt = composePromptWithContext(instruction)
+        val result = engine.streamChatTurn(
+            history = emptyList(),
+            userText = contextualPrompt,
+            attachedImage = null,
+            persona = personaOverride ?: _selectedPersona.value,
+            routingMode = _routingMode.value,
+            membershipTier = _membershipTier.value,
+            researchNotes = null,
+            onStatusChange = { _, _, _ -> },
+            onChunkText = { _, _, _, _ -> }
         )
-        if (routeErr != null) return routeErr
-        _activeAgentRun.value = updated
-        advanceAgentRun()
-        return null
-    }
-
-    fun approveAgentStep(stepId: String) {
-        val current = _activeAgentRun.value ?: return
-        val target = current.steps.firstOrNull { it.id == stepId } ?: return
-        if (target.status != AgentStepStatus.WAITING_APPROVAL) return
-        _activeAgentRun.value = NeonAgentPlanner.updateStep(current, stepId) {
-            it.copy(requiresApproval = false, status = AgentStepStatus.PENDING)
-        }
-        advanceAgentRun()
-    }
-
-    fun skipAgentStep(stepId: String) {
-        val current = _activeAgentRun.value ?: return
-        _activeAgentRun.value = NeonAgentPlanner.updateStep(current, stepId) {
-            it.copy(status = AgentStepStatus.SKIPPED, resultSummary = "Skipped by user.")
-        }
-        advanceAgentRun()
-    }
-
-    fun retryAgentStep(stepId: String) {
-        val current = _activeAgentRun.value ?: return
-        val target = current.steps.firstOrNull { it.id == stepId } ?: return
-        if (target.toolType == AgentToolType.ANALYZE_CONTEXT && current.steps.size == 1) {
-            startAgentTask(current.goal)
-            return
-        }
-        _activeAgentRun.value = NeonAgentPlanner.updateStep(current, stepId) {
-            it.copy(status = AgentStepStatus.PENDING, errorMessage = null, resultSummary = null)
-        }
-        advanceAgentRun()
-    }
-
-    fun dismissAgentRun() {
-        agentRunnerJob?.cancel()
-        _activeAgentRun.value = null
-    }
-
-    private fun advanceAgentRun() {
-        if (agentRunnerJob?.isActive == true) return
-        agentRunnerJob = viewModelScope.launch {
-            runPendingAgentSteps()
-        }
-    }
-
-    private suspend fun runPendingAgentSteps() {
-        while (true) {
-            val run = _activeAgentRun.value ?: break
-            val batch = NeonAgentPlanner.parallelBatch(run.steps)
-            if (batch.isEmpty()) break
-            if (batch.size == 1 && batch.first().requiresApproval) {
-                val approvalStep = batch.first()
-                _activeAgentRun.update { current ->
-                    current?.let {
-                        NeonAgentPlanner.updateStep(it, approvalStep.id) { step ->
-                            step.copy(status = AgentStepStatus.WAITING_APPROVAL)
-                        }
-                    }
-                }
-                break
-            }
-            val batchIds = batch.map { it.id }.toSet()
-            _activeAgentRun.update { current ->
-                current?.let { active ->
-                    val updated = active.steps.map { step ->
-                        if (step.id in batchIds) step.copy(status = AgentStepStatus.RUNNING, errorMessage = null) else step
-                    }
-                    active.copy(steps = updated, status = NeonAgentPlanner.deriveRunStatus(updated))
-                }
-            }
-            if (batch.size == 1) {
-                executeAgentStep(batch.first())
-            } else {
-                coroutineScope {
-                    batch.map { step ->
-                        async { executeAgentStep(step) }
-                    }.awaitAll()
-                }
-            }
-        }
-    }
-
-    private suspend fun executeAgentStep(step: AgentStep) {
-        val run = _activeAgentRun.value ?: return
-        val executionResult = NeonToolRegistry.executeWithPolicy(step) {
-            when (step.toolType) {
-                AgentToolType.ANALYZE_CONTEXT -> {
-                    val activeMem = if (_memoryEnabled.value) _memories.value.count { it.enabled } else 0
-                    ToolActionOutput.Success(
-                        "Context ready: ${_selectedPersona.value.title} • $activeMem active memory item(s)."
-                    )
-                }
-                AgentToolType.SAVE_MEMORY -> {
-                    val text = step.payload["memoryText"].orEmpty().trim()
-                    val saveError = addMemory(text)
-                    if (saveError != null) {
-                        ToolActionOutput.Error(saveError, retryable = false)
-                    } else {
-                        ToolActionOutput.Success("Saved locally to Neon Memory: \"$text\"")
-                    }
-                }
-                AgentToolType.ADD_PLANNER_TASK -> {
-                    val title = step.payload["title"].orEmpty().ifBlank { run.goal.take(90) }
-                    val dateIso = step.payload["dateIso"].orEmpty()
-                        .ifBlank { com.example.travel.FlightBookingValidator.todayIsoDate() }
-                    val category = step.payload["category"].orEmpty().ifBlank { "Daily" }
-                    addPlannerTask(title, dateIso, "09:00", category, reminderEnabled = true)
-                    ToolActionOutput.Success("Added \"$title\" to Daily Planner ($category • $dateIso).")
-                }
-                AgentToolType.SEARCH_FLIGHTS -> {
-                    val origin = NeonAgentPlanner.normalizeIata(step.payload["origin"])
-                    val dest = NeonAgentPlanner.normalizeIata(step.payload["dest"])
-                    val dateIso = step.payload["dateIso"].orEmpty()
-                        .ifBlank { com.example.travel.FlightBookingValidator.defaultDepartureDate(7) }
-                    val cabin = step.payload["cabin"].orEmpty().ifBlank { "Economy" }
-                    if (origin == null || dest == null || origin == dest) {
-                        ToolActionOutput.NeedsInput(
-                            title = "Airport route required",
-                            description = "Enter valid 3-letter origin and destination airports (for example, AUS → CDG) to search flights."
-                        )
-                    } else {
-                        val adults = step.payload["adults"]?.toIntOrNull()?.coerceIn(1, 6) ?: 1
-                        val returnDate = (step.payload["returnDateIso"] ?: step.payload["returnDate"])
-                            ?.trim()
-                            ?.takeIf { it.isNotEmpty() }
-                        val req = FlightSearchRequest(
-                            originCode = origin,
-                            destCode = dest,
-                            departureDate = dateIso,
-                            cabinClass = cabin,
-                            adults = adults,
-                            returnDate = returnDate
-                        )
-                        val validationError = com.example.travel.FlightBookingValidator.validateSearchRequest(req)
-                        if (validationError != null) {
-                            ToolActionOutput.Error(validationError, retryable = false)
-                        } else {
-                            _selectedShopCategory.value = NeonShopCategory.FLIGHTS
-                            if (isLiveFlightBackendConfigured) {
-                                searchLiveFlights(req)
-                                ToolActionOutput.Success("Opened Flight Shop & started live fare search for $origin → $dest ($dateIso).")
-                            } else {
-                                ToolActionOutput.Success("Validated $origin → $dest ($dateIso). Connect your backend in Controls → Backend for live offers, or use official airline checkout inside Neon Shop.")
-                            }
-                        }
-                    }
-                }
-                AgentToolType.OPEN_FLIGHT_CHECKOUT -> {
-                    _selectedShopCategory.value = NeonShopCategory.FLIGHTS
-                    _selectedTab.value = StudioTab.SHOP
-                    ToolActionOutput.Success("Handoff approved. Opened Flights tab — no payment has been charged or confirmed yet until the provider verifies the transaction.")
-                }
-                AgentToolType.OPEN_FOOTBALL_KINGDOM -> {
-                    val tabName = step.payload["tab"].orEmpty().uppercase(Locale.US)
-                    val targetTab = KingdomTab.entries.firstOrNull { it.name == tabName } ?: KingdomTab.HOME
-                    val coachDraft = step.payload["coachDraft"]?.takeIf { it.isNotBlank() }
-                    _openKingdomEvent.value = KingdomHandoff(tab = targetTab, coachDraft = coachDraft)
-                    ToolActionOutput.Success("Opened Neon Football Kingdom (${targetTab.name.lowercase(Locale.US).replaceFirstChar(Char::uppercase)}).")
-                }
-                AgentToolType.RESEARCH_COUNCIL -> {
-                    val topic = step.payload["topic"].orEmpty().ifBlank { run.goal }
-                    val councilResult = aiCouncilClient.askAllPlatforms(topic)
-                    _aiCouncilState.value = councilResult
-                    when (councilResult) {
-                        is AiCouncilUiState.Completed ->
-                            ToolActionOutput.Success("${councilResult.result.completedCount}/${councilResult.result.totalRequested} AI research sections ready below.")
-                        is AiCouncilUiState.NotConfigured ->
-                            ToolActionOutput.Success("5-AI backend not configured yet — showing official handoff links.")
-                        is AiCouncilUiState.Error ->
-                            ToolActionOutput.Error(councilResult.message, retryable = true)
-                        else ->
-                            ToolActionOutput.Success("Research council updated.")
-                    }
-                }
-                AgentToolType.CODE_ARCHITECT -> {
-                    val task = step.payload["task"].orEmpty().ifBlank { run.goal }
-                    val codePrompt = composePromptWithContext(
-                        "Act as Neon's Senior Code Architect. For this engineering task:\n$task\n\nProvide:\n1. Architecture & modules\n2. Key edge cases & security checks\n3. Minimal unit test plan."
-                    )
-                    val codeResult = engine.streamChatTurn(
-                        history = emptyList(),
-                        userText = codePrompt,
-                        attachedImage = null,
-                        persona = NeonPersona.ARCHITECT,
-                        routingMode = _routingMode.value,
-                        membershipTier = _membershipTier.value,
-                        researchNotes = null,
-                        onStatusChange = { _, _, _ -> },
-                        onChunkText = { _, _, _, _ -> }
-                    )
-                    val reply = codeResult.value.trim()
-                    if (reply.isNotBlank()) {
-                        _messages.value = _messages.value + ChatMessage(
-                            id = "agent_code_${UUID.randomUUID().toString().take(8)}",
-                            isUser = false,
-                            text = reply,
-                            engineUsed = codeResult.engineUsed,
-                            fallbackTriggered = codeResult.fallbackTriggered,
-                            latencyMs = codeResult.latencyMs,
-                            timestampLabel = currentTimestamp()
-                        )
-                        ToolActionOutput.Success("Code architecture & test plan delivered (${codeResult.engineUsed.displayName}).")
-                    } else {
-                        ToolActionOutput.Error("Code Architect returned empty output.", retryable = true)
-                    }
-                }
-                AgentToolType.DOCUMENT_SYNTHESIS -> {
-                    val topic = step.payload["topic"].orEmpty().ifBlank { run.goal }
-                    val docPrompt = composePromptWithContext(
-                        "Act as Neon's Document Specialist. Produce a crisp, well-structured brief for:\n$topic\n\nInclude: Executive Summary, Key Points, and Next Actions."
-                    )
-                    val docResult = engine.streamChatTurn(
-                        history = emptyList(),
-                        userText = docPrompt,
-                        attachedImage = null,
-                        persona = _selectedPersona.value,
-                        routingMode = _routingMode.value,
-                        membershipTier = _membershipTier.value,
-                        researchNotes = null,
-                        onStatusChange = { _, _, _ -> },
-                        onChunkText = { _, _, _, _ -> }
-                    )
-                    val reply = docResult.value.trim()
-                    if (reply.isNotBlank()) {
-                        _messages.value = _messages.value + ChatMessage(
-                            id = "agent_doc_${UUID.randomUUID().toString().take(8)}",
-                            isUser = false,
-                            text = reply,
-                            engineUsed = docResult.engineUsed,
-                            fallbackTriggered = docResult.fallbackTriggered,
-                            latencyMs = docResult.latencyMs,
-                            timestampLabel = currentTimestamp()
-                        )
-                        ToolActionOutput.Success("Structured document brief delivered (${docResult.engineUsed.displayName}).")
-                    } else {
-                        ToolActionOutput.Error("Document Specialist returned empty output.", retryable = true)
-                    }
-                }
-                AgentToolType.AI_BRIEF -> {
-                    val currentRun = _activeAgentRun.value ?: run
-                    val handoffContext = NeonAgentPlanner.buildSynthesisContext(currentRun, step.id)
-                    val briefInstruction = if (handoffContext.isNotBlank()) {
-                        "Create a concise 3-bullet action brief (no fluff) synthesizing these completed agent outputs:\n$handoffContext\n\nOriginal goal:\n${run.goal}"
-                    } else {
-                        "Create a concise 3-bullet action brief (no fluff) for this goal:\n${run.goal}"
-                    }
-                    val contextualPrompt = composePromptWithContext(briefInstruction)
-                    val briefResult = engine.streamChatTurn(
-                        history = emptyList(),
-                        userText = contextualPrompt,
-                        attachedImage = null,
-                        persona = _selectedPersona.value,
-                        routingMode = _routingMode.value,
-                        membershipTier = _membershipTier.value,
-                        researchNotes = null,
-                        onStatusChange = { _, _, _ -> },
-                        onChunkText = { _, _, _, _ -> }
-                    )
-                    val reply = briefResult.value.trim()
-                    if (reply.isNotBlank()) {
-                        _messages.value = _messages.value + ChatMessage(
-                            id = "agent_brief_${UUID.randomUUID().toString().take(8)}",
-                            isUser = false,
-                            text = reply,
-                            engineUsed = briefResult.engineUsed,
-                            fallbackTriggered = briefResult.fallbackTriggered,
-                            latencyMs = briefResult.latencyMs,
-                            timestampLabel = currentTimestamp()
-                        )
-                        ToolActionOutput.Success("Action brief delivered to chat via ${briefResult.engineUsed.displayName}.")
-                    } else {
-                        ToolActionOutput.Error("AI brief returned empty output.", retryable = true)
-                    }
-                }
-            }
-        }
-
-        when (executionResult) {
-            is ToolExecutionResult.Succeeded -> updateAgentStepSuccess(
-                stepId = step.id,
-                summary = executionResult.summary,
-                durationMs = executionResult.durationMs,
-                attempts = executionResult.attempts,
-                verified = executionResult.verified,
-                recoveredFromRetry = executionResult.recoveredFromRetry
-            )
-            is ToolExecutionResult.NeedsInput -> _activeAgentRun.update { current ->
-                current?.let {
-                    NeonAgentPlanner.updateStep(it, step.id) { existing ->
-                        existing.copy(
-                            status = AgentStepStatus.NEEDS_INPUT,
-                            title = executionResult.title,
-                            description = executionResult.description,
-                            errorMessage = null,
-                            durationMs = executionResult.durationMs,
-                            attempts = executionResult.attempts,
-                            verified = false,
-                            recoveredFromRetry = false
-                        )
-                    }
-                }
-            }
-            is ToolExecutionResult.Failed -> updateAgentStepFailure(
-                stepId = step.id,
-                message = executionResult.errorMessage,
-                durationMs = executionResult.durationMs,
-                attempts = executionResult.attempts
-            )
-        }
-    }
-
-    private fun updateAgentStepSuccess(
-        stepId: String,
-        summary: String,
-        durationMs: Long = 0L,
-        attempts: Int = 1,
-        verified: Boolean = true,
-        recoveredFromRetry: Boolean = false
-    ) {
-        _activeAgentRun.update { current ->
-            current?.let {
-                NeonAgentPlanner.updateStep(it, stepId) { step ->
-                    step.copy(
-                        status = AgentStepStatus.SUCCEEDED,
-                        resultSummary = summary,
-                        errorMessage = null,
-                        durationMs = durationMs,
-                        attempts = attempts,
-                        verified = verified,
-                        recoveredFromRetry = recoveredFromRetry
-                    )
-                }
-            }
-        }
-    }
-
-    private fun updateAgentStepFailure(
-        stepId: String,
-        message: String,
-        durationMs: Long = 0L,
-        attempts: Int = 1
-    ) {
-        _activeAgentRun.update { current ->
-            current?.let {
-                NeonAgentPlanner.updateStep(it, stepId) { step ->
-                    step.copy(
-                        status = AgentStepStatus.FAILED,
-                        errorMessage = message,
-                        durationMs = durationMs,
-                        attempts = attempts,
-                        verified = false,
-                        recoveredFromRetry = false
-                    )
-                }
-            }
-        }
+        return AgentGeneratedMessage(
+            idPrefix = if (personaOverride == NeonPersona.ARCHITECT) "agent_code" else "agent_out",
+            text = result.value,
+            engineUsed = result.engineUsed,
+            fallbackTriggered = result.fallbackTriggered,
+            latencyMs = result.latencyMs
+        )
     }
 
     private fun currentTimestamp(): String = timeFormat.format(Date())

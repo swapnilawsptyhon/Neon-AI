@@ -11,6 +11,7 @@
     "start": "node src/server.mjs",
     "dev": "node --watch src/server.mjs",
     "setup": "node src/setupCli.mjs",
-    "test": "node --test"
+    "test": "node --test",
+    "smoke:live": "node scripts/smoke-live.mjs"
   }
 }

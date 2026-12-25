@@ -51,6 +51,14 @@ cd backend
 npm test
 ```
 
+Run read-only opt-in smoke checks against a deployed HTTPS backend (never prints tokens or mutates orders):
+
+```bash
+NEON_BACKEND_URL=https://<your-host> npm run smoke:live
+# Optional bearer token and Gemini NEEDS_INPUT check:
+NEON_BACKEND_URL=https://<your-host> NEON_CLIENT_TOKEN=<token> SMOKE_TEST_INTENT=1 npm run smoke:live
+```
+
 ## Deploy (Cloud Run / Railway / Render / Fly.io)
 
 1. Build & run `backend/Dockerfile` on any HTTPS-terminating host.
