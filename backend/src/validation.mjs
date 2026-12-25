@@ -118,6 +118,16 @@ function isDisallowedHost(host) {
   return false;
 }
 
+export function validateTravelDate(date, todayIso, label = 'Departure date') {
+  if (!isValidIsoDate(date)) return `${label} must be a valid YYYY-MM-DD date.`;
+  if (date < todayIso) return `${label} cannot be in the past. Choose ${todayIso} or later.`;
+  const maxDateIso = addDaysIso(todayIso, MAX_ADVANCE_BOOKING_DAYS);
+  if (date > maxDateIso) {
+    return `${label} must be within the next ${MAX_ADVANCE_BOOKING_DAYS} days (on or before ${maxDateIso}).`;
+  }
+  return null;
+}
+
 export function validateSearchRequest(body, { todayIso = getUtcTodayIso() } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { error: 'Request body must be a JSON object.' };
@@ -125,9 +135,10 @@ export function validateSearchRequest(body, { todayIso = getUtcTodayIso() } = {}
   const originCode = String(body.originCode || '').trim().toUpperCase();
   const destCode = String(body.destCode || '').trim().toUpperCase();
   const departureDate = String(body.departureDate || '').trim();
+  const returnDate = String(body.returnDate ?? '').trim();
   const cabinRaw = String(body.cabinClass || 'Economy').trim();
   const cabinKey = cabinRaw.toLowerCase();
-  const duffelCabin = CABIN_CLASS_MAP[cabinKey];
+  const duffelCabin = Object.hasOwn(CABIN_CLASS_MAP, cabinKey) ? CABIN_CLASS_MAP[cabinKey] : null;
   const adults = Number(body.adults ?? 1);
   const preferredCarrierRaw = body.preferredCarrierCode
     ? String(body.preferredCarrierCode).trim().toUpperCase()
@@ -139,15 +150,12 @@ export function validateSearchRequest(body, { todayIso = getUtcTodayIso() } = {}
   if (originCode === destCode) {
     return { error: 'Origin and destination airports must be different.' };
   }
-  if (!isValidIsoDate(departureDate)) {
-    return { error: 'Enter a valid departure date in YYYY-MM-DD format.' };
-  }
-  if (departureDate < todayIso) {
-    return { error: `Departure date cannot be in the past. Choose ${todayIso} or later.` };
-  }
-  const maxDateIso = addDaysIso(todayIso, MAX_ADVANCE_BOOKING_DAYS);
-  if (departureDate > maxDateIso) {
-    return { error: `Departure date must be within the next ${MAX_ADVANCE_BOOKING_DAYS} days (on or before ${maxDateIso}).` };
+  const departureError = validateTravelDate(departureDate, todayIso);
+  if (departureError) return { error: departureError };
+  if (returnDate) {
+    const returnError = validateTravelDate(returnDate, todayIso, 'Return date');
+    if (returnError) return { error: returnError };
+    if (returnDate < departureDate) return { error: 'Return date cannot be before departure.' };
   }
   if (!duffelCabin) {
     return { error: 'Cabin class must be Economy, Premium Economy, Business, or First.' };
@@ -164,6 +172,7 @@ export function validateSearchRequest(body, { todayIso = getUtcTodayIso() } = {}
       originCode,
       destCode,
       departureDate,
+      returnDate: returnDate || null,
       cabinClass: formatCabinDisplay(duffelCabin),
       duffelCabin,
       adults,
@@ -232,6 +241,13 @@ export function validateCheckoutRequest(body, idempotencyKeyHeader, { todayIso =
     return { error: 'Traveler gender must be m or f.' };
   }
 
+  const reviewedFare = body.reviewedFare;
+  if (reviewedFare !== undefined &&
+      (!reviewedFare || !Number.isSafeInteger(reviewedFare.amountCents) || reviewedFare.amountCents <= 0 ||
+        typeof reviewedFare.currency !== 'string' || !/^[A-Z]{3}$/.test(reviewedFare.currency))) {
+    return { error: 'The reviewed fare must include a valid amount and currency.' };
+  }
+
   let idempotencyKey = '';
   if (typeof idempotencyKeyHeader === 'string' && idempotencyKeyHeader.trim()) {
     const trimmed = idempotencyKeyHeader.trim();
@@ -245,6 +261,7 @@ export function validateCheckoutRequest(body, idempotencyKeyHeader, { todayIso =
     value: {
       offerId,
       idempotencyKey,
+      reviewedFare,
       traveler: {
         firstName,
         lastName,

@@ -55,6 +55,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -97,7 +98,7 @@ fun NeonControlsHubScreen(
     onToggleAutoSpeak: (Boolean) -> Unit,
     onToggleMemory: (Boolean) -> Unit,
     onToggleActionConfirmation: (Boolean) -> Unit,
-    onAddMemory: (String) -> Unit,
+    onAddMemory: (String) -> String?,
     onToggleMemoryItem: (String) -> Unit,
     onDeleteMemory: (String) -> Unit,
     onAddCustomPersona: (String, String) -> Unit,
@@ -477,13 +478,14 @@ private fun MemorySectionContent(
     memoryEnabled: Boolean,
     memories: List<NeonMemoryItem>,
     onToggleMemory: (Boolean) -> Unit,
-    onAddMemory: (String) -> Unit,
+    onAddMemory: (String) -> String?,
     onToggleItem: (String) -> Unit,
     onDeleteItem: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalNeonPalette.current
-    var draft by rememberSaveable { mutableStateOf("") }
+    var draft by remember { mutableStateOf("") }
+    var memoryError by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
@@ -520,7 +522,7 @@ private fun MemorySectionContent(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Stored locally only. You decide every item Neon remembers.",
+                                text = "Manage what Neon saves on this device. Relevant enabled preferences may be sent to the AI provider with your request.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.textSecondary
                             )
@@ -538,7 +540,7 @@ private fun MemorySectionContent(
             ) {
                 OutlinedTextField(
                     value = draft,
-                    onValueChange = { draft = it },
+                    onValueChange = { draft = it; memoryError = null },
                     label = { Text("Add preference (e.g., I love concise answers)") },
                     singleLine = true,
                     modifier = Modifier
@@ -548,8 +550,9 @@ private fun MemorySectionContent(
                 Button(
                     onClick = {
                         if (draft.isNotBlank()) {
-                            onAddMemory(draft.trim())
-                            draft = ""
+                            val error = onAddMemory(draft.trim())
+                            memoryError = error
+                            if (error == null) draft = ""
                         }
                     },
                     enabled = draft.isNotBlank(),
@@ -560,6 +563,9 @@ private fun MemorySectionContent(
                     Text("Save")
                 }
             }
+        }
+        memoryError?.let { error ->
+            item { Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         }
         if (memories.isEmpty()) {
             item {

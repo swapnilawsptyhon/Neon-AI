@@ -181,10 +181,11 @@ class FootballKingdomViewModel(
         persistAndEmit(updated, message = note)
     }
 
-    fun startNewQuiz() {
+    fun startNewQuiz(difficulty: QuizDifficulty = QuizDifficulty.MIXED) {
         val current = _uiState.value as? FootballKingdomUiState.Ready ?: return
         val nextSession = QuizSessionState(
-            questions = FootballKingdomCatalog.quizQuestions.shuffled().take(5)
+            questions = FootballKingdomCatalog.questionsForQuiz(difficulty),
+            difficulty = difficulty
         )
         _uiState.value = current.copy(quizSession = nextSession, statusMessage = null)
     }
@@ -194,6 +195,7 @@ class FootballKingdomViewModel(
         val session = current.quizSession
         if (session.isFinished || session.selectedOptionIndex != null) return
         val activeQuestion = session.questions.getOrNull(session.currentIndex) ?: return
+        if (optionIndex !in activeQuestion.options.indices) return
         val isCorrect = optionIndex == activeQuestion.correctIndex
         _uiState.value = current.copy(
             quizSession = session.copy(
@@ -257,7 +259,11 @@ class FootballKingdomViewModel(
         }
     }
 
-    fun askCoach(question: String, membershipTier: NeonMembershipTier = NeonMembershipTier.FREE) {
+    fun askCoach(
+        question: String,
+        membershipTier: NeonMembershipTier = NeonMembershipTier.FREE,
+        preferences: List<String> = emptyList()
+    ) {
         val clean = question.trim()
         if (clean.isEmpty() || _coachState.value is CoachUiState.Thinking) return
         val progress = (_uiState.value as? FootballKingdomUiState.Ready)?.progress
@@ -273,7 +279,7 @@ class FootballKingdomViewModel(
 
         viewModelScope.launch {
             try {
-                val prompt = FootballKingdomEngine.buildCoachContextPrompt(progress, clean)
+                val prompt = FootballKingdomEngine.buildCoachContextPrompt(progress, clean, preferences)
                 val result = aiEngine.streamChatTurn(
                     history = emptyList(),
                     userText = prompt,

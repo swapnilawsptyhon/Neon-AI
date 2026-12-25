@@ -145,13 +145,18 @@ data class UnlockableTitle(
     val isUnlocked: Boolean
 )
 
+enum class QuizDifficulty(val label: String) {
+    MIXED("Mixed"), FOUNDATIONS("Foundations"), ADVANCED("Advanced")
+}
+
 data class QuizQuestion(
     val id: String,
     val category: String,
     val prompt: String,
     val options: List<String>,
     val correctIndex: Int,
-    val explanation: String
+    val explanation: String,
+    val difficulty: QuizDifficulty = QuizDifficulty.FOUNDATIONS
 )
 
 data class ProgressHistoryEntry(
@@ -223,7 +228,8 @@ data class QuizSessionState(
     val selectedOptionIndex: Int? = null,
     val correctCount: Int = 0,
     val isFinished: Boolean = false,
-    val earnedXp: Int = 0
+    val earnedXp: Int = 0,
+    val difficulty: QuizDifficulty = QuizDifficulty.MIXED
 )
 
 sealed interface FootballKingdomUiState {

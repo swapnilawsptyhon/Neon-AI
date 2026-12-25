@@ -98,7 +98,8 @@ data class DemoFlightTicket(
     val cabinClass: String,
     val isBookedConfirmation: Boolean = false,
     val isLiveVerified: Boolean = false,
-    val officialCheckInUrl: String? = null
+    val officialCheckInUrl: String? = null,
+    val isManuallySaved: Boolean = false
 )
 
 data class NeonProduct(

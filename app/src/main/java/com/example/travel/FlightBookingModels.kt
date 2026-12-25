@@ -16,7 +16,8 @@ data class FlightSearchRequest(
     val departureDate: String,
     val cabinClass: String,
     val adults: Int = 1,
-    val preferredCarrierCode: String? = null
+    val preferredCarrierCode: String? = null,
+    val returnDate: String? = null
 )
 
 data class LiveFlightOffer(
@@ -36,7 +37,10 @@ data class LiveFlightOffer(
     val currency: String,
     val baggageSummary: String = "Check fare rules",
     val expiresAtIso: String = "",
-    val checkoutSupported: Boolean = true
+    val checkoutSupported: Boolean = true,
+    val returnDate: String = "",
+    val returnDepartureTime: String = "",
+    val returnArrivalTime: String = ""
 )
 
 data class TravelerDetails(

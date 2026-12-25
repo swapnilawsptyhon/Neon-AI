@@ -316,9 +316,14 @@ object FootballKingdomCatalog {
         Triple("title_monarch", "Neon Football King", "Reach Football King rank")
     )
 
+    fun questionsForQuiz(difficulty: QuizDifficulty): List<QuizQuestion> =
+        quizQuestions.filter { difficulty == QuizDifficulty.MIXED || it.difficulty == difficulty }
+            .shuffled().take(5)
+
     val quizQuestions: List<QuizQuestion> = listOf(
         QuizQuestion(
             id = "q_offside",
+            difficulty = QuizDifficulty.ADVANCED,
             category = "Rules",
             prompt = "When is an attacking player judged to be in an offside position?",
             options = listOf(
@@ -371,6 +376,7 @@ object FootballKingdomCatalog {
         ),
         QuizQuestion(
             id = "q_cover_shadow",
+            difficulty = QuizDifficulty.ADVANCED,
             category = "Tactics",
             prompt = "What does a 'cover shadow' achieve when pressing an opponent?",
             options = listOf(
@@ -384,6 +390,7 @@ object FootballKingdomCatalog {
         ),
         QuizQuestion(
             id = "q_backpass",
+            difficulty = QuizDifficulty.ADVANCED,
             category = "Rules",
             prompt = "What happens if a goalkeeper picks up a deliberate foot pass back from a teammate?",
             options = listOf(
@@ -410,6 +417,7 @@ object FootballKingdomCatalog {
         ),
         QuizQuestion(
             id = "q_transition",
+            difficulty = QuizDifficulty.ADVANCED,
             category = "Tactics",
             prompt = "What is the main advantage of counter-pressing immediately after losing possession?",
             options = listOf(
@@ -436,6 +444,7 @@ object FootballKingdomCatalog {
         ),
         QuizQuestion(
             id = "q_penalty_rebound",
+            difficulty = QuizDifficulty.ADVANCED,
             category = "Rules",
             prompt = "Can a penalty taker tap the ball again if it hits the goalpost directly without anyone else touching it?",
             options = listOf(

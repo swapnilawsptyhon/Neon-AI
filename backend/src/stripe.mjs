@@ -87,7 +87,7 @@ export function createStripeClient({ config, fetchImpl = globalThis.fetch, timeo
     );
     params.set(
       'line_items[0][price_data][product_data][description]',
-      `${offer.departureDate} • ${offer.cabinClass} • ${traveler.firstName} ${traveler.lastName}`
+      `${offer.departureDate}${offer.returnDate ? ` • Return ${offer.returnDate}` : ''} • ${offer.cabinClass}`
     );
     params.set('metadata[order_id]', orderId);
     params.set('metadata[offer_id]', offer.offerId);
@@ -108,8 +108,8 @@ export function createStripeClient({ config, fetchImpl = globalThis.fetch, timeo
     );
 
     const safeCheckoutUrl = validateTrustedCheckoutUrl(session?.url);
-    if (!safeCheckoutUrl) {
-      const err = new Error('Stripe returned an untrusted or non-HTTPS checkout URL.');
+    if (!safeCheckoutUrl || typeof session?.id !== 'string' || !session.id.trim()) {
+      const err = new Error('Stripe did not return a valid checkout session.');
       err.statusCode = 502;
       throw err;
     }

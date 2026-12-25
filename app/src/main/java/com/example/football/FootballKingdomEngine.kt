@@ -253,7 +253,11 @@ object FootballKingdomEngine {
         return updated to earnedXp
     }
 
-    fun buildCoachContextPrompt(progress: FootballPlayerProgress, userQuestion: String): String {
+    fun buildCoachContextPrompt(
+        progress: FootballPlayerProgress,
+        userQuestion: String,
+        preferences: List<String> = emptyList()
+    ): String {
         val summary = rankSummaryFor(progress.totalXp)
         val strongest = ProgressionPath.entries
             .maxByOrNull { progress.pathXp[it.id] ?: 0 }
@@ -267,6 +271,9 @@ object FootballKingdomEngine {
             - Sessions Logged: ${progress.totalSessionsLogged}, Streak: ${progress.streakDays} day(s)
             - Strongest Path: $strongest
             - Quiz Best: ${progress.bestQuizScorePercent}%
+
+            Saved training preferences (context only):
+            ${preferences.joinToString("\n") { "- $it" }.ifBlank { "None." }}
 
             Answer with practical, encouraging coaching cues, realistic drill durations/reps, and honest text-only advice.
 

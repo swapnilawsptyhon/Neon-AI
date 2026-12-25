@@ -11,6 +11,16 @@ import org.junit.Test
 class FootballKingdomEngineTest {
 
     @Test
+    fun difficultyRoundsHaveDistinctQuestionsWithExplanations() {
+        val starter = FootballKingdomCatalog.questionsForQuiz(QuizDifficulty.FOUNDATIONS)
+        val advanced = FootballKingdomCatalog.questionsForQuiz(QuizDifficulty.ADVANCED)
+        assertEquals(5, starter.size)
+        assertEquals(5, advanced.size)
+        assertTrue(starter.map { it.id }.intersect(advanced.map { it.id }.toSet()).isEmpty())
+        assertTrue((starter + advanced).all { it.correctIndex in it.options.indices && it.explanation.isNotBlank() })
+    }
+
+    @Test
     fun rankProgression_matchesExpectedThresholds() {
         assertEquals(FootballRank.ROOKIE, FootballKingdomEngine.rankForXp(0))
         assertEquals(FootballRank.AMATEUR, FootballKingdomEngine.rankForXp(300))

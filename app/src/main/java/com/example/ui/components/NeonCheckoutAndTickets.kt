@@ -488,12 +488,12 @@ fun DemoBoardingPassCard(
     val context = LocalContext.current
     val badgeColor = when {
         ticket.isLiveVerified -> NeonMint
-        ticket.isBookedConfirmation -> NeonCyan
+        ticket.isBookedConfirmation || ticket.isManuallySaved -> NeonCyan
         else -> NeonAmber
     }
     val badgeText = when {
         ticket.isLiveVerified -> "LIVE VERIFIED TICKET"
-        ticket.isBookedConfirmation -> "BOOKED PNR PASS"
+        ticket.isBookedConfirmation || ticket.isManuallySaved -> "SAVED PNR • NOT VERIFIED"
         else -> "DEMO E-TICKET"
     }
 
@@ -636,13 +636,14 @@ fun DemoBoardingPassCard(
                 PassMetaCell(label = "BOARDING", value = ticket.boardingTime)
             }
 
-            BoardingPassBarcode(seed = ticket.ticketNumber)
+            if (!ticket.isManuallySaved) BoardingPassBarcode(seed = ticket.ticketNumber)
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = when {
                         ticket.isLiveVerified -> "${ticket.ticketNumber} • Live verified airline ticket"
-                        ticket.isBookedConfirmation -> "${ticket.ticketNumber} • Saved airline booking (verify gate with carrier)"
+                        ticket.isBookedConfirmation || ticket.isManuallySaved ->
+                            "${ticket.ticketNumber} • Saved reference. Confirm your booking and get your boarding pass from the airline."
                         else -> "${ticket.ticketNumber} • Sample pass (book on airline website for real ticket)"
                     },
                     style = MaterialTheme.typography.labelSmall,

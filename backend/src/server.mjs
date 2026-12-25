@@ -60,6 +60,9 @@ export function verifyStripeSessionPayment(stripeSession, order) {
   if (!stripeSession || typeof stripeSession !== 'object') {
     return { verified: false, outcome: 'PENDING', reason: 'Empty payment provider response.' };
   }
+  if (order.stripeSessionId && stripeSession.id !== order.stripeSessionId) {
+    return { verified: false, outcome: 'PENDING', reason: 'Payment provider returned a different checkout session.' };
+  }
   const sessionStatus = String(stripeSession.status || '').trim().toLowerCase();
   const paymentStatus = String(stripeSession.payment_status || '').trim().toLowerCase();
   const paymentIntent = stripeSession.payment_intent;
@@ -320,6 +323,7 @@ export function createApp({
   const allowRate = createRateLimiter({ limitPerMinute: initialConfig.rateLimitPerMinute, now });
   const allowAuthRate = createRateLimiter({ limitPerMinute: 10, now });
   const inFlightIssuance = new Set();
+  const inFlightCheckoutKeys = new Set();
 
   function buildServices(activeConfig) {
     return {
@@ -429,6 +433,9 @@ export function createApp({
     } catch {
       return order;
     }
+    const current = activeStore.getOrder(order.orderId);
+    if (current?.status !== 'PENDING_PAYMENT') return current || order;
+    order = current;
     const result = verifyStripeSessionPayment(session, order);
     if (result.outcome === 'PAID') {
       const paidOrder = activeStore.saveOrder({
@@ -517,6 +524,18 @@ export function createApp({
       return sendJson(res, 200, { received: true, ignored: true });
     }
 
+    if (!sessionId || order.stripeSessionId !== sessionId) {
+      // A provider event may arrive while a session is being saved. Let Stripe retry.
+      if (order.status === 'CHECKOUT_CREATING') {
+        return sendJson(res, 503, { error: 'Checkout session is being saved; retry webhook.' });
+      }
+      return sendJson(res, 400, { error: 'Stripe session does not match this order.' });
+    }
+    if (order.paymentVerified || order.status === 'TICKETED' || order.status === 'CANCELLED') {
+      activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, { received: true, status: order.status });
+    }
+
     if (eventType === 'checkout.session.completed' || eventType === 'checkout.session.async_payment_succeeded') {
       if (obj.payment_status !== 'paid') {
         activeStore.saveOrder({
@@ -556,65 +575,65 @@ export function createApp({
         });
       }
 
-      let verifiedResult = verifyStripeSessionPayment(obj, order);
-      if (services.stripe.isConfigured && sessionId) {
-        let providerSession;
-        try {
-          providerSession = await services.stripe.retrieveCheckoutSession(sessionId);
-        } catch {
-          // Do not mark paid or issue a ticket without verifying directly with the payment provider.
-          activeStore.saveOrder({
-            ...order,
-            status: 'PENDING_PAYMENT',
-            paymentVerified: false,
-            paymentStatus: 'verification_unavailable',
-            statusMessage: 'Could not verify transaction with Stripe right now; awaiting provider retry.',
-          });
-          return sendJson(res, 502, { error: 'Unable to verify payment session with Stripe; retry webhook.' });
-        }
-        verifiedResult = verifyStripeSessionPayment(providerSession, order);
-        if (verifiedResult.outcome === 'AMOUNT_MISMATCH') {
-          const flagged = activeStore.saveOrder({
-            ...order,
-            status: 'PAID_ISSUING',
-            paymentVerified: false,
-            paymentStatus: 'amount_mismatch',
-            paymentTransactionId: verifiedResult.transactionId,
-            amountPaidCents: verifiedResult.amountPaidCents || 0,
-            paymentMethodSummary: verifiedResult.paymentMethodSummary,
-            statusMessage: verifiedResult.reason,
-          });
-          activeStore.markEventProcessed(eventId);
-          return sendJson(res, 200, {
-            received: true,
-            orderId: flagged.orderId,
-            status: flagged.status,
-            flagged: true,
-          });
-        }
-        if (!verifiedResult.verified) {
-          const nextStatus =
-            verifiedResult.outcome === 'EXPIRED'
-              ? 'EXPIRED'
-              : verifiedResult.outcome === 'FAILED'
-                ? 'FAILED'
-                : 'PENDING_PAYMENT';
-          activeStore.saveOrder({
-            ...order,
-            status: nextStatus,
-            paymentVerified: false,
-            paymentStatus: verifiedResult.paymentStatus,
-            paymentTransactionId: verifiedResult.transactionId,
-            statusMessage: verifiedResult.reason,
-          });
-          activeStore.markEventProcessed(eventId);
-          return sendJson(res, 200, {
-            received: true,
-            orderId: order.orderId,
-            status: nextStatus,
-            verified: false,
-          });
-        }
+      if (!services.stripe.isConfigured) {
+        return sendJson(res, 503, { error: 'Stripe verification is unavailable. Retry webhook after configuration is restored.' });
+      }
+      let providerSession;
+      try {
+        providerSession = await services.stripe.retrieveCheckoutSession(sessionId);
+      } catch {
+        return sendJson(res, 502, { error: 'Unable to verify payment session with Stripe; retry webhook.' });
+      }
+      const current = activeStore.getOrder(order.orderId);
+      if (current?.paymentVerified || current?.status === 'TICKETED' || current?.status === 'CANCELLED') {
+        activeStore.markEventProcessed(eventId);
+        return sendJson(res, 200, { received: true, status: current.status });
+      }
+      if (providerSession?.id !== sessionId) {
+        return sendJson(res, 502, { error: 'Stripe returned a different checkout session; retry webhook.' });
+      }
+      const verifiedResult = verifyStripeSessionPayment(providerSession, order);
+      if (verifiedResult.outcome === 'AMOUNT_MISMATCH') {
+        const flagged = activeStore.saveOrder({
+          ...order,
+          status: 'PAID_ISSUING',
+          paymentVerified: false,
+          paymentStatus: 'amount_mismatch',
+          paymentTransactionId: verifiedResult.transactionId,
+          amountPaidCents: verifiedResult.amountPaidCents || 0,
+          paymentMethodSummary: verifiedResult.paymentMethodSummary,
+          statusMessage: verifiedResult.reason,
+        });
+        activeStore.markEventProcessed(eventId);
+        return sendJson(res, 200, {
+          received: true,
+          orderId: flagged.orderId,
+          status: flagged.status,
+          flagged: true,
+        });
+      }
+      if (!verifiedResult.verified) {
+        const nextStatus =
+          verifiedResult.outcome === 'EXPIRED'
+            ? 'EXPIRED'
+            : verifiedResult.outcome === 'FAILED'
+              ? 'FAILED'
+              : 'PENDING_PAYMENT';
+        activeStore.saveOrder({
+          ...order,
+          status: nextStatus,
+          paymentVerified: false,
+          paymentStatus: verifiedResult.paymentStatus,
+          paymentTransactionId: verifiedResult.transactionId,
+          statusMessage: verifiedResult.reason,
+        });
+        activeStore.markEventProcessed(eventId);
+        return sendJson(res, 200, {
+          received: true,
+          orderId: order.orderId,
+          status: nextStatus,
+          verified: false,
+        });
       }
 
       order = activeStore.saveOrder({
@@ -883,8 +902,8 @@ export function createApp({
           res,
           200,
           renderCheckoutResultPage({
-            title: 'Checkout Cancelled',
-            subtitle: 'No charge was completed. You can return to Neon AI to pick another fare or retry payment.',
+            title: 'Checkout Closed',
+            subtitle: 'This page does not verify whether payment completed. Check your order in Neon AI before trying to pay again.',
             badgeText: 'CHECKOUT PAUSED',
             accent: '#FFB347',
             orderId,
@@ -932,67 +951,92 @@ export function createApp({
         });
         if (error) return sendJson(res, 400, { error });
 
-        if (value.idempotencyKey) {
-          const existing = activeStore.getOrderByIdempotencyKey(value.idempotencyKey);
-          if (existing && existing.checkoutUrl) {
-            return sendJson(res, 200, {
-              orderId: existing.orderId,
-              offerId: existing.offerId,
-              checkoutUrl: existing.checkoutUrl,
-              amountCents: existing.amountCents,
-              currency: existing.currency,
-              expiresAtIso: existing.expiresAtIso || '',
-              status: existing.status,
+        const key = value.idempotencyKey;
+        if (key && inFlightCheckoutKeys.has(key)) {
+          return sendJson(res, 409, { error: 'Checkout is still being prepared. Retry this same request shortly.' });
+        }
+        if (key) inFlightCheckoutKeys.add(key);
+
+        try {
+          let order = key ? activeStore.getOrderByIdempotencyKey(key) : null;
+          if (order && (order.offerId !== value.offerId ||
+              Object.keys({ ...order.traveler, ...value.traveler }).some((field) =>
+                order.traveler?.[field] !== value.traveler[field]))) {
+            return sendJson(res, 409, { error: 'This checkout key was already used with different booking details.' });
+          }
+          const offer = order?.offer || activeStore.getCachedOffer(value.offerId) ||
+            await services.duffel.getOffer(value.offerId);
+          if (offer.offerId !== value.offerId || !offer.checkoutSupported) {
+            return sendJson(res, 422, { error: 'This fare cannot be booked through Neon. Check the fare directly with the airline.' });
+          }
+          if (value.reviewedFare && (value.reviewedFare.amountCents !== offer.totalAmountCents ||
+              value.reviewedFare.currency !== offer.currency)) {
+            return sendJson(res, 409, { error: 'The fare changed. Search again and review the updated price.' });
+          }
+          function reply(statusCode, booking) {
+            return sendJson(res, statusCode, {
+              orderId: booking.orderId,
+              offerId: booking.offerId,
+              checkoutUrl: booking.checkoutUrl,
+              amountCents: booking.amountCents,
+              currency: booking.currency,
+              expiresAtIso: booking.expiresAtIso || '',
+              status: booking.status,
             });
           }
+          if (order?.checkoutUrl) return reply(200, order);
+          if (!services.stripe.isConfigured || !services.duffel.isConfigured ||
+              !validatePublicHttpsUrl(order?.checkoutBaseUrl ?? activeConfig.publicBaseUrl)) {
+            return sendJson(res, 503, { error: 'Secure airline checkout is not configured.' });
+          }
+          if (offer.expiresAtIso && Date.parse(offer.expiresAtIso) <= now()) {
+            return sendJson(res, 409, { error: 'The fare expired. Search again and review a new fare.' });
+          }
+          // Stay within Stripe's idempotency key retention window when recovering a lost response.
+          if (order && now() - Date.parse(order.createdAtIso) >= 23 * 60 * 60 * 1000) {
+            return sendJson(res, 409, { error: 'Could not recover this checkout. Contact support before starting another payment.' });
+          }
+          if (!order) {
+            order = {
+              orderId: generateOrderId(),
+              offerId: offer.offerId,
+              idempotencyKey: key || '',
+              status: 'CHECKOUT_CREATING',
+              amountCents: offer.totalAmountCents,
+              amountPaidCents: 0,
+              currency: offer.currency,
+              offer,
+              traveler: value.traveler,
+              checkoutBaseUrl: activeConfig.publicBaseUrl,
+              paymentMethodSummary: 'Stripe Hosted Checkout',
+              pnrCode: '',
+              eTicketNumber: '',
+              checkInUrl: offer.checkInUrl || getCarrierCheckInUrl(offer.carrierCode),
+              statusMessage: 'Preparing secure checkout.',
+              createdAtIso: new Date(now()).toISOString(),
+            };
+            // Persist the order reference before Stripe sees it, so a retry sends the same payload.
+            if (key) order = activeStore.saveOrder(order);
+          }
+          const session = await services.stripe.createCheckoutSession({
+            orderId: order.orderId,
+            offer,
+            traveler: order.traveler,
+            publicBaseUrl: order.checkoutBaseUrl,
+            idempotencyKey: key || `checkout_${order.orderId}`,
+          });
+          const ready = activeStore.saveOrder({
+            ...order,
+            status: 'PENDING_PAYMENT',
+            stripeSessionId: session.sessionId,
+            checkoutUrl: session.checkoutUrl,
+            expiresAtIso: session.expiresAtIso,
+            statusMessage: 'Complete payment in the secure Stripe Checkout window.',
+          });
+          return reply(201, ready);
+        } finally {
+          if (key) inFlightCheckoutKeys.delete(key);
         }
-
-        // Always fetch authoritative offer price from Duffel (or validated short-lived cache).
-        let offer = activeStore.getCachedOffer(value.offerId);
-        if (!offer) {
-          offer = await services.duffel.getOffer(value.offerId);
-          activeStore.cacheOffer(offer);
-        }
-
-        const orderId = generateOrderId();
-        const session = await services.stripe.createCheckoutSession({
-          orderId,
-          offer,
-          traveler: value.traveler,
-          publicBaseUrl: activeConfig.publicBaseUrl,
-          idempotencyKey: value.idempotencyKey || `checkout_${orderId}`,
-        });
-
-        const order = activeStore.saveOrder({
-          orderId,
-          offerId: offer.offerId,
-          idempotencyKey: value.idempotencyKey || '',
-          status: 'PENDING_PAYMENT',
-          amountCents: offer.totalAmountCents,
-          amountPaidCents: 0,
-          currency: offer.currency,
-          stripeSessionId: session.sessionId,
-          checkoutUrl: session.checkoutUrl,
-          expiresAtIso: session.expiresAtIso,
-          offer,
-          traveler: value.traveler,
-          paymentMethodSummary: 'Stripe Hosted Checkout',
-          pnrCode: '',
-          eTicketNumber: '',
-          checkInUrl: offer.checkInUrl || getCarrierCheckInUrl(offer.carrierCode),
-          statusMessage: 'Complete payment in the secure Stripe Checkout window.',
-          createdAtIso: new Date(now()).toISOString(),
-        });
-
-        return sendJson(res, 201, {
-          orderId: order.orderId,
-          offerId: order.offerId,
-          checkoutUrl: order.checkoutUrl,
-          amountCents: order.amountCents,
-          currency: order.currency,
-          expiresAtIso: order.expiresAtIso,
-          status: order.status,
-        });
       }
 
       // 3) Admin retry issuance for paid orders where carrier ticketing failed transiently

@@ -68,6 +68,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.firebase.configureAppCheck
 import com.example.model.StudioTab
+import com.example.football.KingdomTab
 import com.example.football.ui.FootballKingdomScreen
 import com.example.ui.NeonViewModel
 import com.example.ui.NeonVoiceController
@@ -290,12 +291,16 @@ fun NeonAiApp(
     var activeWebTarget by remember { mutableStateOf<ExternalAiWebTarget?>(null) }
     var isMuseOpen by remember { mutableStateOf(false) }
     var isFootballKingdomOpen by rememberSaveable { mutableStateOf(false) }
+    var kingdomInitialTab by rememberSaveable { mutableStateOf<KingdomTab?>(null) }
+    var kingdomCoachDraft by remember { mutableStateOf<String?>(null) }
     var isControlsHubOpen by rememberSaveable { mutableStateOf(false) }
     var pendingCouncilTopic by remember { mutableStateOf<String?>(null) }
     val palette = LocalNeonPalette.current
 
     LaunchedEffect(openKingdomEvent) {
-        if (openKingdomEvent) {
+        openKingdomEvent?.let { handoff ->
+            kingdomInitialTab = handoff.tab
+            kingdomCoachDraft = handoff.coachDraft
             isFootballKingdomOpen = true
             viewModel.consumeOpenKingdomEvent()
         }
@@ -595,8 +600,15 @@ fun NeonAiApp(
 
     if (isFootballKingdomOpen) {
         FootballKingdomScreen(
-            onClose = { isFootballKingdomOpen = false },
+            onClose = {
+                isFootballKingdomOpen = false
+                kingdomInitialTab = null
+                kingdomCoachDraft = null
+            },
             membershipTier = membershipTier,
+            initialTab = kingdomInitialTab,
+            coachDraft = kingdomCoachDraft,
+            relevantMemories = viewModel::relevantMemories,
             modifier = Modifier.fillMaxSize()
         )
     }
