@@ -270,10 +270,36 @@ object NeonAgentPlanner {
             )
         }
 
+        val codingIntent = intent.coding
+        if (codingIntent != null && codingIntent.task.isNotBlank()) {
+            val task = codingIntent.task.trim().take(240)
+            steps += AgentStep(
+                id = newStepId("cod"),
+                title = "Draft code architecture & plan",
+                description = "Generates a structured implementation breakdown and test checklist for: \"$task\"",
+                toolType = AgentToolType.CODE_ARCHITECT,
+                requiresApproval = false,
+                payload = mapOf("task" to task)
+            )
+        }
+
+        val documentIntent = intent.document
+        if (documentIntent != null && documentIntent.topic.isNotBlank()) {
+            val topic = documentIntent.topic.trim().take(240)
+            steps += AgentStep(
+                id = newStepId("doc"),
+                title = "Prepare structured document brief",
+                description = "Drafts a clean outline, key takeaways, and action items for: \"$topic\"",
+                toolType = AgentToolType.DOCUMENT_SYNTHESIS,
+                requiresApproval = false,
+                payload = mapOf("topic" to topic)
+            )
+        }
+
         steps += AgentStep(
             id = newStepId("brf"),
             title = "Generate action brief with Neon AI",
-            description = "Synthesizes a concise, keyless Gemini summary with clear next steps.",
+            description = "Synthesizes a concise, keyless Gemini summary with completed agent handoffs and next steps.",
             toolType = AgentToolType.AI_BRIEF,
             requiresApproval = false,
             payload = mapOf("goal" to cleanGoal)
@@ -427,6 +453,22 @@ object NeonAgentPlanner {
         if (parts.size == 1) return "Please provide your ${parts[0]}$destSuffix."
         val last = parts.removeAt(parts.lastIndex)
         return "Please provide your ${parts.joinToString(", ")} and $last$destSuffix."
+    }
+
+    /**
+     * Collects completed upstream agent step results so downstream synthesis agents can
+     * collaborate using actual validated tool outputs rather than only the initial prompt.
+     */
+    fun buildSynthesisContext(run: AgentRun, excludeStepId: String): String {
+        val completed = run.steps.filter {
+            it.id != excludeStepId &&
+                it.status == AgentStepStatus.SUCCEEDED &&
+                !it.resultSummary.isNullOrBlank()
+        }
+        if (completed.isEmpty()) return ""
+        return completed.joinToString("\n") { step ->
+            "- [${step.toolType.label}] ${step.title}: ${step.resultSummary!!.trim()}"
+        }
     }
 
     private fun newStepId(prefix: String): String =

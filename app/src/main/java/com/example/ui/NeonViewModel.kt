@@ -510,14 +510,44 @@ class NeonViewModel(
             if (activeCustom != null) {
                 add("Active custom personality '${activeCustom.name}': ${activeCustom.instruction}")
             }
-            if (_memoryEnabled.value) {
-                val enabledMemories = _memories.value.filter { it.enabled }.map { it.text }
-                if (enabledMemories.isNotEmpty()) {
-                    add("User preferences/memory:\n" + enabledMemories.joinToString("\n") { "- $it" })
-                }
+            val relevant = relevantMemories(basePrompt)
+            if (relevant.isNotEmpty()) {
+                add("User preferences/memory:\n" + relevant.joinToString("\n") { "- $it" })
             }
         }
-        return if (extra.isEmpty()) basePrompt else "${extra.joinToString("\n\n")}\n\nUSER MESSAGE:\n$basePrompt"
+        return if (extra.isEmpty()) {
+            basePrompt
+        } else {
+            extra.joinToString("\n\n") + "\n\n$CONTEXT_BOUNDARY_MARKER\n$basePrompt"
+        }
+    }
+
+    private fun stripInjectedContextHeader(prompt: String): String {
+        val idx = prompt.indexOf("\n$CONTEXT_BOUNDARY_MARKER\n")
+        return if (idx >= 0) prompt.substring(idx + CONTEXT_BOUNDARY_MARKER.length + 2).trim() else prompt
+    }
+
+    private fun appendConversationTurn(
+        userText: String,
+        modelText: String,
+        imageBitmap: Bitmap? = null
+    ) {
+        val cleanUser = stripInjectedContextHeader(userText)
+        modelHistory.add(
+            content("user") {
+                if (imageBitmap != null) image(imageBitmap)
+                text(cleanUser)
+            }
+        )
+        modelHistory.add(content("model") { text(modelText) })
+        chatHistoryTurns.add(BackgroundHistoryTurn("user", cleanUser))
+        chatHistoryTurns.add(BackgroundHistoryTurn("model", modelText))
+        while (modelHistory.size > MAX_CHAT_HISTORY_ENTRIES) {
+            modelHistory.removeAt(0)
+        }
+        while (chatHistoryTurns.size > MAX_CHAT_HISTORY_ENTRIES) {
+            chatHistoryTurns.removeAt(0)
+        }
     }
 
     internal fun detachBackgroundObserver() {
@@ -607,21 +637,19 @@ class NeonViewModel(
             .forEach { task ->
                 when (task.type) {
                     BackgroundTaskType.CHAT -> {
+                        val cleanTaskPrompt = stripInjectedContextHeader(task.prompt)
                         if (_messages.value.none { it.id == "user_${task.id}" }) {
                             _messages.value = _messages.value + ChatMessage(
                                 id = "user_${task.id}",
                                 isUser = true,
-                                text = task.prompt,
+                                text = cleanTaskPrompt,
                                 timestampLabel = currentTimestamp()
                             )
                         }
                         if (task.status == BackgroundTaskStatus.COMPLETED) {
                             val replyText = task.resultText.orEmpty()
                             if (replyText.isNotBlank() && _messages.value.none { it.id == "assistant_${task.id}" }) {
-                                modelHistory.add(content("user") { text(task.prompt) })
-                                modelHistory.add(content("model") { text(replyText) })
-                                chatHistoryTurns.add(BackgroundHistoryTurn("user", task.prompt))
-                                chatHistoryTurns.add(BackgroundHistoryTurn("model", replyText))
+                                appendConversationTurn(userText = cleanTaskPrompt, modelText = replyText)
 
                                 val assistantMessage = ChatMessage(
                                     id = "assistant_${task.id}",
@@ -919,16 +947,12 @@ class NeonViewModel(
                     return@launch
                 }
 
-                // Append turn to multi-turn history after successful completion
-                modelHistory.add(
-                    content("user") {
-                        if (imageBitmap != null) image(imageBitmap)
-                        text(effectivePrompt)
-                    }
+                // Append clean turn to bounded multi-turn history after successful completion
+                appendConversationTurn(
+                    userText = effectivePrompt,
+                    modelText = replyText,
+                    imageBitmap = imageBitmap
                 )
-                modelHistory.add(content("model") { text(replyText) })
-                chatHistoryTurns.add(BackgroundHistoryTurn("user", effectivePrompt))
-                chatHistoryTurns.add(BackgroundHistoryTurn("model", replyText))
 
                 val assistantMessage = ChatMessage(
                     id = UUID.randomUUID().toString(),
@@ -2157,10 +2181,79 @@ class NeonViewModel(
                             updateAgentStepSuccess(step.id, "Research council updated.")
                     }
                 }
-                AgentToolType.AI_BRIEF -> {
-                    val contextualPrompt = composePromptWithContext(
-                        "Create a concise 3-bullet action brief (no fluff) for this goal:\n${run.goal}"
+                AgentToolType.CODE_ARCHITECT -> {
+                    val task = step.payload["task"].orEmpty().ifBlank { run.goal }
+                    val codePrompt = composePromptWithContext(
+                        "Act as Neon's Senior Code Architect. For this engineering task:\n$task\n\nProvide:\n1. Architecture & modules\n2. Key edge cases & security checks\n3. Minimal unit test plan."
                     )
+                    val codeResult = engine.streamChatTurn(
+                        history = emptyList(),
+                        userText = codePrompt,
+                        attachedImage = null,
+                        persona = NeonPersona.ARCHITECT,
+                        routingMode = _routingMode.value,
+                        membershipTier = _membershipTier.value,
+                        researchNotes = null,
+                        onStatusChange = { _, _, _ -> },
+                        onChunkText = { _, _, _, _ -> }
+                    )
+                    val reply = codeResult.value.trim()
+                    if (reply.isNotBlank()) {
+                        _messages.value = _messages.value + ChatMessage(
+                            id = "agent_code_${UUID.randomUUID().toString().take(8)}",
+                            isUser = false,
+                            text = reply,
+                            engineUsed = codeResult.engineUsed,
+                            fallbackTriggered = codeResult.fallbackTriggered,
+                            latencyMs = codeResult.latencyMs,
+                            timestampLabel = currentTimestamp()
+                        )
+                        updateAgentStepSuccess(step.id, "Code architecture & test plan delivered (${codeResult.engineUsed.displayName}).")
+                    } else {
+                        updateAgentStepFailure(step.id, "Code Architect returned empty output.")
+                    }
+                }
+                AgentToolType.DOCUMENT_SYNTHESIS -> {
+                    val topic = step.payload["topic"].orEmpty().ifBlank { run.goal }
+                    val docPrompt = composePromptWithContext(
+                        "Act as Neon's Document Specialist. Produce a crisp, well-structured brief for:\n$topic\n\nInclude: Executive Summary, Key Points, and Next Actions."
+                    )
+                    val docResult = engine.streamChatTurn(
+                        history = emptyList(),
+                        userText = docPrompt,
+                        attachedImage = null,
+                        persona = _selectedPersona.value,
+                        routingMode = _routingMode.value,
+                        membershipTier = _membershipTier.value,
+                        researchNotes = null,
+                        onStatusChange = { _, _, _ -> },
+                        onChunkText = { _, _, _, _ -> }
+                    )
+                    val reply = docResult.value.trim()
+                    if (reply.isNotBlank()) {
+                        _messages.value = _messages.value + ChatMessage(
+                            id = "agent_doc_${UUID.randomUUID().toString().take(8)}",
+                            isUser = false,
+                            text = reply,
+                            engineUsed = docResult.engineUsed,
+                            fallbackTriggered = docResult.fallbackTriggered,
+                            latencyMs = docResult.latencyMs,
+                            timestampLabel = currentTimestamp()
+                        )
+                        updateAgentStepSuccess(step.id, "Structured document brief delivered (${docResult.engineUsed.displayName}).")
+                    } else {
+                        updateAgentStepFailure(step.id, "Document Specialist returned empty output.")
+                    }
+                }
+                AgentToolType.AI_BRIEF -> {
+                    val currentRun = _activeAgentRun.value ?: run
+                    val handoffContext = NeonAgentPlanner.buildSynthesisContext(currentRun, step.id)
+                    val briefInstruction = if (handoffContext.isNotBlank()) {
+                        "Create a concise 3-bullet action brief (no fluff) synthesizing these completed agent outputs:\n$handoffContext\n\nOriginal goal:\n${run.goal}"
+                    } else {
+                        "Create a concise 3-bullet action brief (no fluff) for this goal:\n${run.goal}"
+                    }
+                    val contextualPrompt = composePromptWithContext(briefInstruction)
                     val briefResult = engine.streamChatTurn(
                         history = emptyList(),
                         userText = contextualPrompt,
@@ -2211,4 +2304,9 @@ class NeonViewModel(
     }
 
     private fun currentTimestamp(): String = timeFormat.format(Date())
+
+    companion object {
+        private const val MAX_CHAT_HISTORY_ENTRIES = 24
+        private const val CONTEXT_BOUNDARY_MARKER = "USER MESSAGE:"
+    }
 }

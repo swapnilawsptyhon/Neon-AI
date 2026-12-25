@@ -2,6 +2,8 @@ package com.example.ai
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.agent.AgentCodingIntent
+import com.example.agent.AgentDocumentIntent
 import com.example.agent.AgentFlightIntent
 import com.example.agent.AgentFootballIntent
 import com.example.agent.AgentIntentPlan
@@ -193,6 +195,10 @@ class NeonAiEngine(
                 "memoryText" to Schema.string(description = "Clean factual preference text to store when wantsSaveMemory is true", nullable = true),
                 "wantsResearch" to Schema.boolean(description = "True if the user wants current web/multi-AI research, news, or comparisons with multiple perspectives"),
                 "researchTopic" to Schema.string(description = "Focused research topic when wantsResearch is true", nullable = true),
+                "wantsCoding" to Schema.boolean(description = "True if the user wants code architecture, debugging help, implementation plans, or software engineering guidance"),
+                "codingTask" to Schema.string(description = "Concise engineering task when wantsCoding is true", nullable = true),
+                "wantsDocument" to Schema.boolean(description = "True if the user wants a structured report, memo, outline, email draft, or document summary"),
+                "documentTopic" to Schema.string(description = "Concise document topic when wantsDocument is true", nullable = true),
                 "missingInfoPrompt" to Schema.string(description = "Clear prompt asking for missing required details (for example, departure or arrival airport codes); null if nothing is missing.", nullable = true)
             ),
             optionalProperties = listOf(
@@ -206,6 +212,10 @@ class NeonAiEngine(
                 "plannerDateIso",
                 "memoryText",
                 "researchTopic",
+                "wantsCoding",
+                "codingTask",
+                "wantsDocument",
+                "documentTopic",
                 "missingInfoPrompt"
             )
         )
@@ -852,6 +862,20 @@ class NeonAiEngine(
                 null
             }
 
+            val coding = if (json.opt("wantsCoding") == true) {
+                val task = json.optNullableString("codingTask").orEmpty()
+                if (task.isNotBlank()) AgentCodingIntent(task = task) else null
+            } else {
+                null
+            }
+
+            val document = if (json.opt("wantsDocument") == true) {
+                val topic = json.optNullableString("documentTopic").orEmpty()
+                if (topic.isNotBlank()) AgentDocumentIntent(topic = topic) else null
+            } else {
+                null
+            }
+
             return AgentIntentPlan(
                 summary = summary.ifBlank { "Intent understood via Neon AI." },
                 flight = flight,
@@ -859,6 +883,8 @@ class NeonAiEngine(
                 football = football,
                 memory = memory,
                 research = research,
+                coding = coding,
+                document = document,
                 missingInfoPrompt = missingInfoPrompt
             )
         }

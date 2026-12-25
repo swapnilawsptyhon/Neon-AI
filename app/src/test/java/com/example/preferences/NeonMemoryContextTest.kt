@@ -19,4 +19,21 @@ class NeonMemoryContextTest {
         assertEquals(emptyList<String>(), NeonMemoryContext.select("Explain rainbows", memories))
         assertNotNull(NeonMemoryContext.validationError(memories.last().text))
     }
+
+    @Test
+    fun codingAndDocumentMemorySelection_matchesOnlyRelevantDomains() {
+        val memories = listOf(
+            NeonMemoryItem("1", "Prefer Kotlin coroutines and concise unit tests"),
+            NeonMemoryItem("2", "Format executive report briefs as bullet lists"),
+            NeonMemoryItem("3", "Prefer aisle seats on long flights")
+        )
+        assertEquals(
+            listOf("Prefer Kotlin coroutines and concise unit tests"),
+            NeonMemoryContext.select("Refactor my Android backend api", memories)
+        )
+        assertEquals(
+            listOf("Format executive report briefs as bullet lists"),
+            NeonMemoryContext.select("Draft a summary memo document", memories)
+        )
+    }
 }

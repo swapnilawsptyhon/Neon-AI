@@ -122,4 +122,18 @@ class FootballKingdomEngineTest {
         assertEquals("2", FlightBookingValidator.sortOffers(offers, FlightSortOption.FASTEST).first().offerId)
         assertEquals("3", FlightBookingValidator.sortOffers(offers, FlightSortOption.BEST).first().offerId)
     }
+
+    @Test
+    fun buildCoachHistory_skipsWelcomeAndCapsWindow() {
+        val messages = buildList {
+            add(CoachChatMessage(id = "coach_welcome", isUser = false, text = "Welcome!"))
+            repeat(14) { i ->
+                add(CoachChatMessage(id = "m_$i", isUser = i % 2 == 0, text = "Turn $i"))
+            }
+        }
+        val history = FootballKingdomViewModel.buildCoachHistory(messages)
+        assertEquals(10, history.size)
+        assertEquals("user", history.first().role)
+        assertEquals("model", history.last().role)
+    }
 }

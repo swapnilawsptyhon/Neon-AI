@@ -11,8 +11,13 @@ object NeonMemoryContext {
         "when", "where", "which", "with", "would", "your")
     private val travel = setOf("airline", "airlines", "airport", "airports", "flight", "flights", "flying",
         "cabin", "layover", "aisle", "travel", "trip", "roundtrip")
-    private val football = setOf("football", "soccer", "drill", "drills", "dribbling", "shooting", "passing",
-        "goalkeeper", "winger", "defender", "midfielder", "striker", "pitch")
+    private val football = setOf("football", "soccer", "drill", "drills", "dribbling", "shooting",
+        "passing", "goalkeeper", "winger", "defender", "midfielder", "striker", "pitch")
+    private val coding = setOf("code", "coding", "kotlin", "compose", "android", "backend", "node",
+        "javascript", "typescript", "python", "api", "bug", "debug", "refactor", "test", "tests",
+        "architecture", "gradle", "server", "database")
+    private val document = setOf("document", "documents", "pdf", "report", "summary", "summarize",
+        "notes", "brief", "outline", "write", "draft", "essay", "memo", "email")
     private val sensitiveLabel = Regex(
         """\b(password|passphrase|api[ _-]?key|access[ _-]?token|secret[ _-]?key|cvc|cvv|card number|passport number|social security|date of birth|ssn)\b""",
         RegexOption.IGNORE_CASE
@@ -39,7 +44,9 @@ object NeonMemoryContext {
                 val domainMatch = (flightContext && (memoryTerms.any { it in travel } ||
                     ("window" in memoryTerms && "seat" in memoryTerms) ||
                     ("business" in memoryTerms && "class" in memoryTerms))) ||
-                    sharesDomain(terms, memoryTerms, football)
+                    sharesDomain(terms, memoryTerms, football) ||
+                    sharesDomain(terms, memoryTerms, coding) ||
+                    sharesDomain(terms, memoryTerms, document)
                 item.text to (terms.intersect(memoryTerms).size * 2 + if (domainMatch) 1 else 0)
             }
             .filter { it.second > 0 }

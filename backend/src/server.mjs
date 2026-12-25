@@ -142,7 +142,7 @@ export function verifyStripeSessionPayment(stripeSession, order) {
   };
 }
 
-function createRateLimiter({ limitPerMinute, now }) {
+function createRateLimiter({ limitPerMinute, now, maxKeys = 10_000 }) {
   const buckets = new Map();
   let lastSweep = now();
   return function check(ip) {
@@ -156,11 +156,37 @@ function createRateLimiter({ limitPerMinute, now }) {
     const key = ip || 'unknown';
     const entry = buckets.get(key);
     if (!entry || current - entry.windowStart >= 60_000) {
+      if (buckets.size >= maxKeys) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey !== undefined) buckets.delete(oldestKey);
+      }
       buckets.set(key, { windowStart: current, count: 1 });
       return true;
     }
     entry.count += 1;
     return entry.count <= limitPerMinute;
+  };
+}
+
+function createShortTtlSearchCache({ ttlMs = 30_000, maxEntries = 100, now }) {
+  const cache = new Map();
+  return {
+    get(key) {
+      const entry = cache.get(key);
+      if (!entry) return null;
+      if (now() - entry.cachedAtMs >= ttlMs) {
+        cache.delete(key);
+        return null;
+      }
+      return entry.offers;
+    },
+    set(key, offers) {
+      if (cache.size >= maxEntries) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+      }
+      cache.set(key, { cachedAtMs: now(), offers });
+    },
   };
 }
 
@@ -209,6 +235,8 @@ function parseJsonBody(rawBuffer) {
 
 function applySecurityAndCorsHeaders(req, res, config) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   res.setHeader('Cache-Control', 'no-store');
@@ -322,6 +350,9 @@ export function createApp({
 
   const allowRate = createRateLimiter({ limitPerMinute: initialConfig.rateLimitPerMinute, now });
   const allowAuthRate = createRateLimiter({ limitPerMinute: 10, now });
+  const allowAiRate = createRateLimiter({ limitPerMinute: Math.min(initialConfig.rateLimitPerMinute, 30), now });
+  const allowCheckoutRate = createRateLimiter({ limitPerMinute: Math.min(initialConfig.rateLimitPerMinute, 15), now });
+  const searchCache = createShortTtlSearchCache({ ttlMs: 30_000, maxEntries: 100, now });
   const inFlightIssuance = new Set();
   const inFlightCheckoutKeys = new Set();
 
@@ -922,27 +953,46 @@ export function createApp({
 
       // Rate limit API endpoints
       if (!allowRate(clientIp)) {
+        res.setHeader('Retry-After', '60');
         return sendJson(res, 429, { error: 'Too many requests. Please slow down and try again.' });
       }
 
-      // 1) Live flight offer search
+      // 1) Live flight offer search (short-TTL cache reduces duplicate upstream calls)
       if (req.method === 'POST' && pathname === '/v1/flights/offers/search') {
         if (!requireClientAuth(req, res, activeConfig)) return;
         const body = parseJsonBody(await readBoundedBody(req));
         const { value, error } = validateSearchRequest(body, { todayIso: getUtcTodayIso(now()) });
         if (error) return sendJson(res, 400, { error });
 
-        const offers = await services.duffel.searchOffers(value);
+        const cacheKey = JSON.stringify([
+          value.originCode,
+          value.destCode,
+          value.departureDate,
+          value.returnDate || '',
+          value.cabinClass,
+          value.adults,
+          value.preferredCarrierCode || '',
+        ]);
+        const cachedOffers = searchCache.get(cacheKey);
+        const offers = cachedOffers || (await services.duffel.searchOffers(value));
+        if (!cachedOffers) {
+          searchCache.set(cacheKey, offers);
+        }
         for (const offer of offers) {
           activeStore.cacheOffer(offer);
         }
         return sendJson(res, 200, {
           offers: offers.map(toPublicOffer),
+          cached: Boolean(cachedOffers),
         });
       }
 
       // 2) Create hosted Stripe Checkout session (authoritative Duffel fare only)
       if (req.method === 'POST' && pathname === '/v1/flights/checkout') {
+        if (!allowCheckoutRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many checkout requests. Please wait a minute before retrying.' });
+        }
         if (!requireClientAuth(req, res, activeConfig)) return;
         const body = parseJsonBody(await readBoundedBody(req));
         const idempotencyHeader = req.headers['idempotency-key'];
@@ -1077,6 +1127,10 @@ export function createApp({
 
       // 5) Optional 5-platform AI Council backend endpoint
       if (req.method === 'POST' && pathname === '/v1/ai/council') {
+        if (!allowAiRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many AI research requests. Please wait a minute.' });
+        }
         if (!requireClientAuth(req, res, activeConfig)) return;
         const body = parseJsonBody(await readBoundedBody(req));
         const { value, error } = validateAiCouncilRequest(body);
@@ -1087,6 +1141,10 @@ export function createApp({
 
       // 6) Backend Gemini structured JSON intent classification endpoint
       if (req.method === 'POST' && pathname === '/v1/ai/intent') {
+        if (!allowAiRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many AI intent requests. Please wait a minute.' });
+        }
         if (!requireClientAuth(req, res, activeConfig)) return;
         const body = parseJsonBody(await readBoundedBody(req));
         const { value, error } = validateAgentIntentRequest(body, { todayIso: getUtcTodayIso(now()) });

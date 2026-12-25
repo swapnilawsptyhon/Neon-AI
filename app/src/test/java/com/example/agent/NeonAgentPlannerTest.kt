@@ -483,4 +483,40 @@ class NeonAgentPlannerTest {
             Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun specializedAgents_planAndBuildSynthesisContextForCollaboration() {
+        val parsed = NeonAiEngine.parseAgentIntentJson(
+            """
+            {
+              "summary": "Architect API and draft stakeholder memo.",
+              "wantsCoding": true,
+              "codingTask": "Design idempotent Stripe webhook handler",
+              "wantsDocument": true,
+              "documentTopic": "Q1 rollout memo"
+            }
+            """.trimIndent()
+        )
+        assertEquals("Design idempotent Stripe webhook handler", parsed.coding?.task)
+        assertEquals("Q1 rollout memo", parsed.document?.topic)
+
+        val run = NeonAgentPlanner.buildPlanFromIntent(
+            goal = "Design webhook handler and write Q1 memo",
+            intent = parsed,
+            enabledMemoryCount = 0,
+            requireActionConfirmation = true,
+            defaultDateIso = "2027-01-10"
+        )
+        assertTrue(run.steps.any { it.toolType == AgentToolType.CODE_ARCHITECT })
+        assertTrue(run.steps.any { it.toolType == AgentToolType.DOCUMENT_SYNTHESIS })
+
+        val codeStep = run.steps.first { it.toolType == AgentToolType.CODE_ARCHITECT }
+        val briefStep = run.steps.first { it.toolType == AgentToolType.AI_BRIEF }
+        val updated = NeonAgentPlanner.updateStep(run, codeStep.id) {
+            it.copy(status = AgentStepStatus.SUCCEEDED, resultSummary = "Architecture uses atomic event ledger.")
+        }
+        val handoff = NeonAgentPlanner.buildSynthesisContext(updated, excludeStepId = briefStep.id)
+        assertTrue(handoff.contains("Code Architect"))
+        assertTrue(handoff.contains("atomic event ledger"))
+    }
 }

@@ -269,6 +269,7 @@ class FootballKingdomViewModel(
         val progress = (_uiState.value as? FootballKingdomUiState.Ready)?.progress
             ?: FootballPlayerProgress()
 
+        val priorHistory = buildCoachHistory(_coachMessages.value)
         val userMsg = CoachChatMessage(
             id = "u_${UUID.randomUUID().toString().take(8)}",
             isUser = true,
@@ -281,7 +282,7 @@ class FootballKingdomViewModel(
             try {
                 val prompt = FootballKingdomEngine.buildCoachContextPrompt(progress, clean, preferences)
                 val result = aiEngine.streamChatTurn(
-                    history = emptyList(),
+                    history = priorHistory,
                     userText = prompt,
                     attachedImage = null,
                     persona = NeonPersona.SOCCER,
@@ -315,9 +316,38 @@ class FootballKingdomViewModel(
         }
     }
 
+    fun clearCoachHistory() {
+        _coachMessages.value = listOf(WELCOME_MESSAGE)
+        _coachState.value = CoachUiState.Idle
+    }
+
     fun clearCoachError() {
         if (_coachState.value is CoachUiState.Error) {
             _coachState.value = CoachUiState.Idle
         }
+    }
+
+    companion object {
+        private const val WELCOME_ID = "coach_welcome"
+        private const val MAX_COACH_HISTORY_TURNS = 10
+        private val WELCOME_MESSAGE = CoachChatMessage(
+            id = WELCOME_ID,
+            isUser = false,
+            text = "Welcome to Neon Football Kingdom. I'm your text-based AI Football Coach powered by Neon AI. Ask me for a personalized drill plan, weak-foot workout, tactical advice, or rules breakdown. Note: I provide text coaching only and cannot analyze video clips."
+        )
+
+        internal fun buildCoachHistory(
+            messages: List<CoachChatMessage>
+        ): List<com.google.firebase.ai.type.Content> =
+            messages
+                .asSequence()
+                .filter { it.id != WELCOME_ID && it.text.isNotBlank() }
+                .toList()
+                .takeLast(MAX_COACH_HISTORY_TURNS)
+                .map { msg ->
+                    com.google.firebase.ai.type.content(if (msg.isUser) "user" else "model") {
+                        text(msg.text)
+                    }
+                }
     }
 }

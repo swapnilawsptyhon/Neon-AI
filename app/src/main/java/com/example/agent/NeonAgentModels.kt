@@ -11,7 +11,9 @@ enum class AgentToolType(val label: String, val isSensitiveDefault: Boolean) {
     SAVE_MEMORY("Save Memory", true),
     SEARCH_FLIGHTS("Flight Search", false),
     OPEN_FLIGHT_CHECKOUT("Payment Auth", true),
-    OPEN_FOOTBALL_KINGDOM("Football Kingdom", false)
+    OPEN_FOOTBALL_KINGDOM("Football Kingdom", false),
+    CODE_ARCHITECT("Code Architect", false),
+    DOCUMENT_SYNTHESIS("Document Brief", false)
 }
 
 enum class AgentStepStatus {
@@ -103,6 +105,14 @@ data class AgentResearchIntent(
     val topic: String
 )
 
+data class AgentCodingIntent(
+    val task: String
+)
+
+data class AgentDocumentIntent(
+    val topic: String
+)
+
 data class AgentIntentPlan(
     val summary: String,
     val flight: AgentFlightIntent? = null,
@@ -110,5 +120,7 @@ data class AgentIntentPlan(
     val football: AgentFootballIntent? = null,
     val memory: AgentMemoryIntent? = null,
     val research: AgentResearchIntent? = null,
+    val coding: AgentCodingIntent? = null,
+    val document: AgentDocumentIntent? = null,
     val missingInfoPrompt: String? = null
 )

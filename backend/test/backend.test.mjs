@@ -1058,4 +1058,97 @@ test('POST /v1/ai/intent routes "Book me a flight to London." to NEEDS_INPUT for
   });
 });
 
+test('security headers, rate-limit Retry-After, and short-TTL offer search cache protect backend', async () => {
+  let duffelSearchCalls = 0;
+  const mockFetch = async (url) => {
+    if (String(url).includes('/air/offer_requests')) {
+      duffelSearchCalls += 1;
+      return new Response(
+        JSON.stringify({
+          data: {
+            offers: [
+              {
+                id: 'off_cache_1',
+                owner: { iata_code: 'BA', name: 'British Airways' },
+                total_amount: '710.00',
+                total_currency: 'USD',
+                expires_at: '2099-01-01T00:00:00Z',
+                passenger_identity_documents_required: false,
+                passengers: [{ id: 'pas_1', type: 'adult' }],
+                slices: [
+                  {
+                    duration: 'PT9H30M',
+                    origin: { iata_code: 'AUS' },
+                    destination: { iata_code: 'LHR' },
+                    segments: [
+                      {
+                        origin: { iata_code: 'AUS' },
+                        destination: { iata_code: 'LHR' },
+                        departing_at: '2027-02-10T18:00:00Z',
+                        arriving_at: '2027-02-11T09:30:00Z',
+                        marketing_carrier: { iata_code: 'BA', name: 'British Airways' },
+                        marketing_carrier_flight_number: '190',
+                        passengers: [{ cabin_class: 'economy', baggages: [] }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 });
+  };
+
+  await withServer(
+    {
+      config: makeBaseConfig({ RATE_LIMIT_PER_MINUTE: '2' }),
+      fetchImpl: mockFetch,
+    },
+    async (baseUrl) => {
+      const payload = JSON.stringify({
+        originCode: 'AUS',
+        destCode: 'LHR',
+        departureDate: '2027-02-10',
+        cabinClass: 'Economy',
+        adults: 1,
+      });
+
+      const first = await fetch(`${baseUrl}/v1/flights/offers/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+      });
+      assert.equal(first.status, 200);
+      assert.equal(first.headers.get('x-frame-options'), 'DENY');
+      assert.equal(first.headers.get('x-content-type-options'), 'nosniff');
+      assert.ok(first.headers.get('permissions-policy'));
+      const firstBody = await first.json();
+      assert.equal(firstBody.cached, false);
+      assert.equal(firstBody.offers.length, 1);
+
+      const second = await fetch(`${baseUrl}/v1/flights/offers/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+      });
+      assert.equal(second.status, 200);
+      const secondBody = await second.json();
+      assert.equal(secondBody.cached, true);
+      assert.equal(duffelSearchCalls, 1);
+
+      const third = await fetch(`${baseUrl}/v1/flights/offers/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+      });
+      assert.equal(third.status, 429);
+      assert.equal(third.headers.get('retry-after'), '60');
+    }
+  );
+});
+
 
