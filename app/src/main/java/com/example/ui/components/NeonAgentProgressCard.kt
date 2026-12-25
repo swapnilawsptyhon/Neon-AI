@@ -311,6 +311,44 @@ private fun AgentStepRow(
                         style = MaterialTheme.typography.bodySmall,
                         color = if (step.status == AgentStepStatus.FAILED) NeonCoral else palette.textSecondary
                     )
+                    if (
+                        (step.status == AgentStepStatus.SUCCEEDED && (step.verified || step.recoveredFromRetry || step.durationMs > 0L)) ||
+                        (step.status == AgentStepStatus.FAILED && (step.attempts > 0 || step.durationMs > 0L))
+                    ) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (step.status == AgentStepStatus.SUCCEEDED && step.verified) {
+                                TracePill(
+                                    label = "Verified",
+                                    tint = NeonMint,
+                                    testTag = "agent_step_verified_badge"
+                                )
+                            }
+                            if (step.recoveredFromRetry && step.attempts > 1) {
+                                TracePill(
+                                    label = "Recovered (${step.attempts}×)",
+                                    tint = NeonAmber,
+                                    testTag = "agent_step_recovered_badge"
+                                )
+                            } else if (step.status == AgentStepStatus.FAILED && step.attempts > 1) {
+                                TracePill(
+                                    label = "${step.attempts} attempts",
+                                    tint = NeonCoral,
+                                    testTag = "agent_step_attempts_badge"
+                                )
+                            }
+                            if (step.durationMs > 0L) {
+                                TracePill(
+                                    label = "${step.durationMs} ms",
+                                    tint = palette.textSecondary,
+                                    testTag = "agent_step_latency_badge"
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -499,6 +537,27 @@ private fun AgentStepRow(
     }
 }
 
+@Composable
+private fun TracePill(
+    label: String,
+    tint: androidx.compose.ui.graphics.Color,
+    testTag: String
+) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = tint.copy(alpha = 0.14f),
+        modifier = Modifier.testTag(testTag)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+        )
+    }
+}
+
 @Preview(showBackground = true)
 @Composable
 private fun PreviewAgentProgressCard() {
@@ -509,8 +568,8 @@ private fun PreviewAgentProgressCard() {
                 goal = "Plan a flight AUS to CDG and add a reminder",
                 status = AgentRunStatus.PAUSED_FOR_APPROVAL,
                 steps = listOf(
-                    AgentStep("1", "Understand intent & context", "Read 2 memories", AgentToolType.ANALYZE_CONTEXT, false, AgentStepStatus.SUCCEEDED, "Flight search and reminder identified."),
-                    AgentStep("2", "Prepare flight search", "AUS → CDG", AgentToolType.SEARCH_FLIGHTS, false, AgentStepStatus.SUCCEEDED, "Opened Flight Comparison."),
+                    AgentStep("1", "Understand intent & context", "Read 2 memories", AgentToolType.ANALYZE_CONTEXT, false, AgentStepStatus.SUCCEEDED, "Flight search and reminder identified.", durationMs = 12L, attempts = 1, verified = true),
+                    AgentStep("2", "Prepare flight search", "AUS → CDG", AgentToolType.SEARCH_FLIGHTS, false, AgentStepStatus.SUCCEEDED, "Opened Flight Comparison.", durationMs = 84L, attempts = 2, verified = true, recoveredFromRetry = true),
                     AgentStep("3", "Authorize payment & checkout", "Wait for user approval", AgentToolType.OPEN_FLIGHT_CHECKOUT, true, AgentStepStatus.WAITING_APPROVAL)
                 )
             ),

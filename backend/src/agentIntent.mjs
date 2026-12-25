@@ -2,7 +2,7 @@ import { getUtcTodayIso, isValidIsoDate } from './validation.mjs';
 
 const IATA_REGEX = /^[A-Z]{3}$/;
 const ALLOWED_PLANNER_CATEGORIES = new Set(['Daily', 'Study', 'Soccer', 'Travel']);
-const ALLOWED_FOOTBALL_TABS = new Set(['HOME', 'CHALLENGES', 'SKILLS', 'QUIZ', 'BADGES', 'COACH']);
+const ALLOWED_FOOTBALL_TABS = new Set(['HOME', 'MATCHES', 'CHALLENGES', 'SKILLS', 'QUIZ', 'BADGES', 'COACH']);
 const ALLOWED_CABINS = new Set(['Economy', 'Premium Economy', 'Business', 'First']);
 
 export const AGENT_INTENT_RESPONSE_SCHEMA = Object.freeze({
@@ -56,7 +56,7 @@ export const AGENT_INTENT_RESPONSE_SCHEMA = Object.freeze({
     plannerDateIso: { type: 'STRING', nullable: true },
     plannerCategory: { type: 'STRING', enum: ['Daily', 'Study', 'Soccer', 'Travel'] },
     wantsFootballKingdom: { type: 'BOOLEAN' },
-    footballTab: { type: 'STRING', enum: ['HOME', 'CHALLENGES', 'SKILLS', 'QUIZ', 'BADGES', 'COACH'] },
+    footballTab: { type: 'STRING', enum: ['HOME', 'MATCHES', 'CHALLENGES', 'SKILLS', 'QUIZ', 'BADGES', 'COACH'] },
     wantsSaveMemory: { type: 'BOOLEAN' },
     memoryText: { type: 'STRING', nullable: true },
     wantsResearch: { type: 'BOOLEAN' },

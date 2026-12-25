@@ -244,7 +244,7 @@ object NeonAgentPlanner {
 
         val footballIntent = intent.football
         if (footballIntent != null) {
-            val allowedTabs = setOf("HOME", "CHALLENGES", "SKILLS", "QUIZ", "BADGES", "COACH")
+            val allowedTabs = setOf("HOME", "MATCHES", "CHALLENGES", "SKILLS", "QUIZ", "BADGES", "COACH")
             val targetTab = footballIntent.targetTab.trim().uppercase(Locale.US)
                 .takeIf { it in allowedTabs } ?: "HOME"
             steps += AgentStep(
@@ -467,7 +467,9 @@ object NeonAgentPlanner {
         }
         if (completed.isEmpty()) return ""
         return completed.joinToString("\n") { step ->
-            "- [${step.toolType.label}] ${step.title}: ${step.resultSummary!!.trim()}"
+            val safeTitle = NeonToolRegistry.sanitizeForSynthesis(step.title, maxChars = 120)
+            val safeSummary = NeonToolRegistry.sanitizeForSynthesis(step.resultSummary.orEmpty(), maxChars = 360)
+            "- [${step.toolType.label}] $safeTitle: $safeSummary"
         }
     }
 

@@ -29,9 +29,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.NotificationsActive
@@ -119,6 +122,7 @@ fun NeonControlsHubScreen(
     onConnectBackend: (String, String?) -> String? = { _, _ -> null },
     onDisconnectBackend: () -> Unit = {},
     onRefreshBackendStatus: () -> Unit = {},
+    onUpdateMemory: (String, String) -> String? = { _, _ -> null },
     modifier: Modifier = Modifier
 ) {
     val palette = LocalNeonPalette.current
@@ -235,6 +239,7 @@ fun NeonControlsHubScreen(
                     memories = memories,
                     onToggleMemory = onToggleMemory,
                     onAddMemory = onAddMemory,
+                    onUpdateMemory = onUpdateMemory,
                     onToggleItem = onToggleMemoryItem,
                     onDeleteItem = onDeleteMemory,
                     modifier = Modifier.weight(1f)
@@ -500,6 +505,7 @@ private fun MemorySectionContent(
     memories: List<NeonMemoryItem>,
     onToggleMemory: (Boolean) -> Unit,
     onAddMemory: (String) -> String?,
+    onUpdateMemory: (String, String) -> String?,
     onToggleItem: (String) -> Unit,
     onDeleteItem: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -507,6 +513,9 @@ private fun MemorySectionContent(
     val palette = LocalNeonPalette.current
     var draft by remember { mutableStateOf("") }
     var memoryError by remember { mutableStateOf<String?>(null) }
+    var editingId by remember { mutableStateOf<String?>(null) }
+    var editDraft by remember { mutableStateOf("") }
+    var editError by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
@@ -599,30 +608,126 @@ private fun MemorySectionContent(
             }
         } else {
             items(memories, key = { it.id }) { item ->
+                val isEditing = editingId == item.id
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = palette.surfaceElevated,
-                    border = BorderStroke(1.dp, palette.outline),
+                    border = BorderStroke(1.dp, if (isEditing) palette.accentBlue else palette.outline),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Switch(checked = item.enabled, onCheckedChange = { onToggleItem(item.id) })
-                        Text(
-                            text = item.text,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.textPrimary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(onClick = { onDeleteItem(item.id) }) {
-                            Icon(
-                                imageVector = Icons.Outlined.DeleteOutline,
-                                contentDescription = "Delete memory",
-                                tint = NeonCoral
+                    if (isEditing) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = editDraft,
+                                onValueChange = { editDraft = it; editError = null },
+                                label = { Text("Edit preference") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("memory_edit_input")
                             )
+                            editError?.let { err ->
+                                Text(
+                                    text = err,
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        editingId = null
+                                        editDraft = ""
+                                        editError = null
+                                    },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("memory_edit_cancel_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Cancel")
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Button(
+                                    onClick = {
+                                        val err = onUpdateMemory(item.id, editDraft.trim())
+                                        editError = err
+                                        if (err == null) {
+                                            editingId = null
+                                            editDraft = ""
+                                        }
+                                    },
+                                    enabled = editDraft.isNotBlank(),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("memory_edit_save_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Save")
+                                }
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Switch(checked = item.enabled, onCheckedChange = { onToggleItem(item.id) })
+                            Text(
+                                text = item.text,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = {
+                                    editingId = item.id
+                                    editDraft = item.text
+                                    editError = null
+                                },
+                                modifier = Modifier.testTag("memory_edit_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Edit,
+                                    contentDescription = "Edit memory",
+                                    tint = palette.accentBlue
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (editingId == item.id) {
+                                        editingId = null
+                                        editDraft = ""
+                                        editError = null
+                                    }
+                                    onDeleteItem(item.id)
+                                },
+                                modifier = Modifier.testTag("memory_delete_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DeleteOutline,
+                                    contentDescription = "Delete memory",
+                                    tint = NeonCoral
+                                )
+                            }
                         }
                     }
                 }

@@ -650,6 +650,7 @@ fun NeonAiApp(
             onToggleMemory = viewModel::setMemoryEnabled,
             onToggleActionConfirmation = viewModel::setActionConfirmationRequired,
             onAddMemory = viewModel::addMemory,
+            onUpdateMemory = viewModel::updateMemory,
             onToggleMemoryItem = viewModel::toggleMemoryItem,
             onDeleteMemory = viewModel::deleteMemory,
             onAddCustomPersona = viewModel::addCustomPersona,

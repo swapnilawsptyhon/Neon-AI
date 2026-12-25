@@ -1239,6 +1239,25 @@ test('POST /v1/ai/intent enforces round-trip returnDate, adult bounds, and route
       ).json();
       assert.equal(docRes.intent.wantsDocument, true);
       assert.equal(docRes.routing.nextAction, 'DRAFT_DOCUMENT');
+
+      // Football Kingdom MATCHES tab routing
+      mockGeminiPayload = {
+        ...mockGeminiPayload,
+        wantsDocument: false,
+        documentTopic: null,
+        wantsFootballKingdom: true,
+        footballTab: 'matches',
+      };
+      const matchesRes = await (
+        await fetch(`${baseUrl}/v1/ai/intent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ goal: 'Show live football matches and standings', todayIso: '2026-12-25' }),
+        })
+      ).json();
+      assert.equal(matchesRes.intent.wantsFootballKingdom, true);
+      assert.equal(matchesRes.intent.footballTab, 'MATCHES');
+      assert.equal(matchesRes.routing.nextAction, 'OPEN_FOOTBALL_KINGDOM');
     }
   );
 });

@@ -14,6 +14,9 @@ import com.example.agent.AgentStepStatus
 import com.example.agent.AgentToolType
 import com.example.agent.BackendIntentResult
 import com.example.agent.NeonAgentPlanner
+import com.example.agent.NeonToolRegistry
+import com.example.agent.ToolActionOutput
+import com.example.agent.ToolExecutionResult
 import com.example.ai.AiCouncilClient
 import com.example.ai.AiCouncilUiState
 import com.example.ai.AttachedDocument
@@ -479,9 +482,26 @@ class NeonViewModel(
         val clean = text.trim()
         val error = NeonMemoryContext.validationError(clean)
         if (error != null) return error
+        if (NeonMemoryContext.isDuplicate(clean, _memories.value)) {
+            return "That preference is already saved in Neon Memory."
+        }
         val updated = listOf(NeonMemoryItem(id = "mem_${UUID.randomUUID().toString().take(8)}", text = clean)) + _memories.value
         _memories.value = updated.take(25)
         prefsStore?.saveMemories(_memories.value)
+        return null
+    }
+
+    fun updateMemory(id: String, newText: String): String? {
+        val clean = newText.trim()
+        val error = NeonMemoryContext.validationError(clean)
+        if (error != null) return error
+        if (_memories.value.none { it.id == id }) return "Memory item not found."
+        if (NeonMemoryContext.isDuplicate(clean, _memories.value, excludeId = id)) {
+            return "Another saved preference already matches that text."
+        }
+        val updated = _memories.value.map { if (it.id == id) it.copy(text = clean) else it }
+        _memories.value = updated
+        prefsStore?.saveMemories(updated)
         return null
     }
 
@@ -2203,24 +2223,21 @@ class NeonViewModel(
 
     private suspend fun executeAgentStep(step: AgentStep) {
         val run = _activeAgentRun.value ?: return
-        try {
+        val executionResult = NeonToolRegistry.executeWithPolicy(step) {
             when (step.toolType) {
                 AgentToolType.ANALYZE_CONTEXT -> {
                     val activeMem = if (_memoryEnabled.value) _memories.value.count { it.enabled } else 0
-                    val summary = "Context ready: ${_selectedPersona.value.title} • $activeMem active memory item(s)."
-                    updateAgentStepSuccess(step.id, summary)
+                    ToolActionOutput.Success(
+                        "Context ready: ${_selectedPersona.value.title} • $activeMem active memory item(s)."
+                    )
                 }
                 AgentToolType.SAVE_MEMORY -> {
                     val text = step.payload["memoryText"].orEmpty().trim()
-                    if (text.isEmpty()) {
-                        updateAgentStepFailure(step.id, "No preference text provided to save.")
+                    val saveError = addMemory(text)
+                    if (saveError != null) {
+                        ToolActionOutput.Error(saveError, retryable = false)
                     } else {
-                        val saveError = addMemory(text)
-                        if (saveError != null) {
-                            updateAgentStepFailure(step.id, saveError)
-                        } else {
-                            updateAgentStepSuccess(step.id, "Saved locally to Neon Memory: \"$text\"")
-                        }
+                        ToolActionOutput.Success("Saved locally to Neon Memory: \"$text\"")
                     }
                 }
                 AgentToolType.ADD_PLANNER_TASK -> {
@@ -2229,7 +2246,7 @@ class NeonViewModel(
                         .ifBlank { com.example.travel.FlightBookingValidator.todayIsoDate() }
                     val category = step.payload["category"].orEmpty().ifBlank { "Daily" }
                     addPlannerTask(title, dateIso, "09:00", category, reminderEnabled = true)
-                    updateAgentStepSuccess(step.id, "Added \"$title\" to Daily Planner ($category • $dateIso).")
+                    ToolActionOutput.Success("Added \"$title\" to Daily Planner ($category • $dateIso).")
                 }
                 AgentToolType.SEARCH_FLIGHTS -> {
                     val origin = NeonAgentPlanner.normalizeIata(step.payload["origin"])
@@ -2238,53 +2255,48 @@ class NeonViewModel(
                         .ifBlank { com.example.travel.FlightBookingValidator.defaultDepartureDate(7) }
                     val cabin = step.payload["cabin"].orEmpty().ifBlank { "Economy" }
                     if (origin == null || dest == null || origin == dest) {
-                        val current = _activeAgentRun.value ?: return
-                        _activeAgentRun.value = NeonAgentPlanner.updateStep(current, step.id) {
-                            it.copy(
-                                status = AgentStepStatus.NEEDS_INPUT,
-                                title = "Airport route required",
-                                description = "Enter valid 3-letter origin and destination airports (for example, AUS → CDG) to search flights.",
-                                errorMessage = null
-                            )
-                        }
-                        return
-                    }
-                    val adults = step.payload["adults"]?.toIntOrNull()?.coerceIn(1, 6) ?: 1
-                    val returnDate = (step.payload["returnDateIso"] ?: step.payload["returnDate"])
-                        ?.trim()
-                        ?.takeIf { it.isNotEmpty() }
-                    val req = FlightSearchRequest(
-                        originCode = origin,
-                        destCode = dest,
-                        departureDate = dateIso,
-                        cabinClass = cabin,
-                        adults = adults,
-                        returnDate = returnDate
-                    )
-                    val validationError = com.example.travel.FlightBookingValidator.validateSearchRequest(req)
-                    if (validationError != null) {
-                        updateAgentStepFailure(step.id, validationError)
+                        ToolActionOutput.NeedsInput(
+                            title = "Airport route required",
+                            description = "Enter valid 3-letter origin and destination airports (for example, AUS → CDG) to search flights."
+                        )
                     } else {
-                        _selectedShopCategory.value = NeonShopCategory.FLIGHTS
-                        if (isLiveFlightBackendConfigured) {
-                            searchLiveFlights(req)
-                            updateAgentStepSuccess(step.id, "Opened Flight Shop & started live fare search for $origin → $dest ($dateIso).")
+                        val adults = step.payload["adults"]?.toIntOrNull()?.coerceIn(1, 6) ?: 1
+                        val returnDate = (step.payload["returnDateIso"] ?: step.payload["returnDate"])
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                        val req = FlightSearchRequest(
+                            originCode = origin,
+                            destCode = dest,
+                            departureDate = dateIso,
+                            cabinClass = cabin,
+                            adults = adults,
+                            returnDate = returnDate
+                        )
+                        val validationError = com.example.travel.FlightBookingValidator.validateSearchRequest(req)
+                        if (validationError != null) {
+                            ToolActionOutput.Error(validationError, retryable = false)
                         } else {
-                            updateAgentStepSuccess(step.id, "Validated $origin → $dest ($dateIso). Connect your backend in Controls → Backend for live offers, or use official airline checkout inside Neon Shop.")
+                            _selectedShopCategory.value = NeonShopCategory.FLIGHTS
+                            if (isLiveFlightBackendConfigured) {
+                                searchLiveFlights(req)
+                                ToolActionOutput.Success("Opened Flight Shop & started live fare search for $origin → $dest ($dateIso).")
+                            } else {
+                                ToolActionOutput.Success("Validated $origin → $dest ($dateIso). Connect your backend in Controls → Backend for live offers, or use official airline checkout inside Neon Shop.")
+                            }
                         }
                     }
                 }
                 AgentToolType.OPEN_FLIGHT_CHECKOUT -> {
                     _selectedShopCategory.value = NeonShopCategory.FLIGHTS
                     _selectedTab.value = StudioTab.SHOP
-                    updateAgentStepSuccess(step.id, "Handoff approved. Opened Flights tab — no payment has been charged or confirmed yet until the provider verifies the transaction.")
+                    ToolActionOutput.Success("Handoff approved. Opened Flights tab — no payment has been charged or confirmed yet until the provider verifies the transaction.")
                 }
                 AgentToolType.OPEN_FOOTBALL_KINGDOM -> {
                     val tabName = step.payload["tab"].orEmpty().uppercase(Locale.US)
                     val targetTab = KingdomTab.entries.firstOrNull { it.name == tabName } ?: KingdomTab.HOME
                     val coachDraft = step.payload["coachDraft"]?.takeIf { it.isNotBlank() }
                     _openKingdomEvent.value = KingdomHandoff(tab = targetTab, coachDraft = coachDraft)
-                    updateAgentStepSuccess(step.id, "Opened Neon Football Kingdom (${targetTab.name.lowercase(Locale.US).replaceFirstChar(Char::uppercase)}).")
+                    ToolActionOutput.Success("Opened Neon Football Kingdom (${targetTab.name.lowercase(Locale.US).replaceFirstChar(Char::uppercase)}).")
                 }
                 AgentToolType.RESEARCH_COUNCIL -> {
                     val topic = step.payload["topic"].orEmpty().ifBlank { run.goal }
@@ -2292,13 +2304,13 @@ class NeonViewModel(
                     _aiCouncilState.value = councilResult
                     when (councilResult) {
                         is AiCouncilUiState.Completed ->
-                            updateAgentStepSuccess(step.id, "${councilResult.result.completedCount}/${councilResult.result.totalRequested} AI research sections ready below.")
+                            ToolActionOutput.Success("${councilResult.result.completedCount}/${councilResult.result.totalRequested} AI research sections ready below.")
                         is AiCouncilUiState.NotConfigured ->
-                            updateAgentStepSuccess(step.id, "5-AI backend not configured yet — showing official handoff links.")
+                            ToolActionOutput.Success("5-AI backend not configured yet — showing official handoff links.")
                         is AiCouncilUiState.Error ->
-                            updateAgentStepFailure(step.id, councilResult.message)
+                            ToolActionOutput.Error(councilResult.message, retryable = true)
                         else ->
-                            updateAgentStepSuccess(step.id, "Research council updated.")
+                            ToolActionOutput.Success("Research council updated.")
                     }
                 }
                 AgentToolType.CODE_ARCHITECT -> {
@@ -2328,9 +2340,9 @@ class NeonViewModel(
                             latencyMs = codeResult.latencyMs,
                             timestampLabel = currentTimestamp()
                         )
-                        updateAgentStepSuccess(step.id, "Code architecture & test plan delivered (${codeResult.engineUsed.displayName}).")
+                        ToolActionOutput.Success("Code architecture & test plan delivered (${codeResult.engineUsed.displayName}).")
                     } else {
-                        updateAgentStepFailure(step.id, "Code Architect returned empty output.")
+                        ToolActionOutput.Error("Code Architect returned empty output.", retryable = true)
                     }
                 }
                 AgentToolType.DOCUMENT_SYNTHESIS -> {
@@ -2360,9 +2372,9 @@ class NeonViewModel(
                             latencyMs = docResult.latencyMs,
                             timestampLabel = currentTimestamp()
                         )
-                        updateAgentStepSuccess(step.id, "Structured document brief delivered (${docResult.engineUsed.displayName}).")
+                        ToolActionOutput.Success("Structured document brief delivered (${docResult.engineUsed.displayName}).")
                     } else {
-                        updateAgentStepFailure(step.id, "Document Specialist returned empty output.")
+                        ToolActionOutput.Error("Document Specialist returned empty output.", retryable = true)
                     }
                 }
                 AgentToolType.AI_BRIEF -> {
@@ -2396,34 +2408,90 @@ class NeonViewModel(
                             latencyMs = briefResult.latencyMs,
                             timestampLabel = currentTimestamp()
                         )
-                        updateAgentStepSuccess(step.id, "Action brief delivered to chat via ${briefResult.engineUsed.displayName}.")
+                        ToolActionOutput.Success("Action brief delivered to chat via ${briefResult.engineUsed.displayName}.")
                     } else {
-                        updateAgentStepFailure(step.id, "AI brief returned empty output.")
+                        ToolActionOutput.Error("AI brief returned empty output.", retryable = true)
                     }
                 }
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            updateAgentStepFailure(step.id, e.localizedMessage ?: "Step failed unexpectedly.")
+        }
+
+        when (executionResult) {
+            is ToolExecutionResult.Succeeded -> updateAgentStepSuccess(
+                stepId = step.id,
+                summary = executionResult.summary,
+                durationMs = executionResult.durationMs,
+                attempts = executionResult.attempts,
+                verified = executionResult.verified,
+                recoveredFromRetry = executionResult.recoveredFromRetry
+            )
+            is ToolExecutionResult.NeedsInput -> _activeAgentRun.update { current ->
+                current?.let {
+                    NeonAgentPlanner.updateStep(it, step.id) { existing ->
+                        existing.copy(
+                            status = AgentStepStatus.NEEDS_INPUT,
+                            title = executionResult.title,
+                            description = executionResult.description,
+                            errorMessage = null,
+                            durationMs = executionResult.durationMs,
+                            attempts = executionResult.attempts,
+                            verified = false,
+                            recoveredFromRetry = false
+                        )
+                    }
+                }
+            }
+            is ToolExecutionResult.Failed -> updateAgentStepFailure(
+                stepId = step.id,
+                message = executionResult.errorMessage,
+                durationMs = executionResult.durationMs,
+                attempts = executionResult.attempts
+            )
         }
     }
 
-    private fun updateAgentStepSuccess(stepId: String, summary: String) {
+    private fun updateAgentStepSuccess(
+        stepId: String,
+        summary: String,
+        durationMs: Long = 0L,
+        attempts: Int = 1,
+        verified: Boolean = true,
+        recoveredFromRetry: Boolean = false
+    ) {
         _activeAgentRun.update { current ->
             current?.let {
                 NeonAgentPlanner.updateStep(it, stepId) { step ->
-                    step.copy(status = AgentStepStatus.SUCCEEDED, resultSummary = summary, errorMessage = null)
+                    step.copy(
+                        status = AgentStepStatus.SUCCEEDED,
+                        resultSummary = summary,
+                        errorMessage = null,
+                        durationMs = durationMs,
+                        attempts = attempts,
+                        verified = verified,
+                        recoveredFromRetry = recoveredFromRetry
+                    )
                 }
             }
         }
     }
 
-    private fun updateAgentStepFailure(stepId: String, message: String) {
+    private fun updateAgentStepFailure(
+        stepId: String,
+        message: String,
+        durationMs: Long = 0L,
+        attempts: Int = 1
+    ) {
         _activeAgentRun.update { current ->
             current?.let {
                 NeonAgentPlanner.updateStep(it, stepId) { step ->
-                    step.copy(status = AgentStepStatus.FAILED, errorMessage = message)
+                    step.copy(
+                        status = AgentStepStatus.FAILED,
+                        errorMessage = message,
+                        durationMs = durationMs,
+                        attempts = attempts,
+                        verified = false,
+                        recoveredFromRetry = false
+                    )
                 }
             }
         }

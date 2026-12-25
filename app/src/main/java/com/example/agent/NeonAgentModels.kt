@@ -35,7 +35,11 @@ data class AgentStep(
     val status: AgentStepStatus = AgentStepStatus.PENDING,
     val resultSummary: String? = null,
     val errorMessage: String? = null,
-    val payload: Map<String, String> = emptyMap()
+    val payload: Map<String, String> = emptyMap(),
+    val durationMs: Long = 0L,
+    val attempts: Int = 0,
+    val verified: Boolean = false,
+    val recoveredFromRetry: Boolean = false
 )
 
 enum class AgentRunStatus {

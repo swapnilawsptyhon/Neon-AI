@@ -33,6 +33,17 @@ object NeonMemoryContext {
         else -> null
     }
 
+    fun normalizeForDedup(text: String): String =
+        text.trim().lowercase(Locale.ROOT).replace(Regex("""\s+"""), " ")
+
+    fun isDuplicate(candidate: String, existing: List<NeonMemoryItem>, excludeId: String? = null): Boolean {
+        val target = normalizeForDedup(candidate)
+        if (target.isEmpty()) return false
+        return existing.any { item ->
+            item.id != excludeId && normalizeForDedup(item.text) == target
+        }
+    }
+
     fun select(query: String, memories: List<NeonMemoryItem>): List<String> {
         val terms = keywords(query)
         if (terms.isEmpty()) return emptyList()
