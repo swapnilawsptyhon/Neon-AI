@@ -1461,6 +1461,36 @@ test('runLiveSmokeCheck enforces HTTPS/timeout bounds, checks auth & validation,
   assert.ok(failingReport.failed >= 1);
   assert.equal(failingReport.unavailable, 2);
   assert.equal(JSON.stringify(failingReport).includes('super_secret_smoke_tok'), false);
+
+  // Broadened secret-prefix scan flags leaks in JSON payloads and redacts secrets in error strings
+  const fakeGeminiKey = 'AIza' + 'SyFakeKeyForRedactionTest12345';
+  const fakeBearer = 'Bearer ' + 'eyFakeJwtTokenValue_1234567890';
+  const fakeRestrictedKey = 'rk_live_' + '999999999999';
+  const leakReport = await runLiveSmokeCheck({
+    baseUrl: 'https://api.example.com',
+    clientToken: 'tok_check',
+    timeoutMs: 2_000,
+    fetchImpl: async (url) => {
+      if (String(url).includes('/health')) {
+        return new Response(JSON.stringify({ ok: true, leaked: fakeGeminiKey }), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'x-content-type-options': 'nosniff',
+            'x-frame-options': 'DENY',
+          },
+        });
+      }
+      throw new Error(`leaked ${fakeBearer} and ${fakeRestrictedKey}`);
+    },
+  });
+  assert.equal(leakReport.ok, false);
+  const serializedLeak = JSON.stringify(leakReport);
+  assert.equal(serializedLeak.includes(fakeGeminiKey), false);
+  assert.equal(serializedLeak.includes(fakeBearer), false);
+  assert.equal(serializedLeak.includes(fakeRestrictedKey), false);
+  assert.ok(serializedLeak.includes('[REDACTED_SECRET]'));
+  assert.equal(leakReport.checks.find((c) => c.name === 'health_and_security_headers')?.detail.includes('secretLeak=true'), true);
 });
 
 

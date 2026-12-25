@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { pathToFileURL } from 'node:url';
 
-const SECRET_PREFIX_REGEX = /\b(?:sk_live_|sk_test_|duffel_live_|duffel_test_|whsec_|xai-)[A-Za-z0-9_-]{8,}/;
+const SECRET_PREFIX_PATTERN = '(?:sk_live_|sk_test_|rk_live_|rk_test_|duffel_live_|duffel_test_|whsec_|xai-|AIza|sk-|ghp_|gsk_)[A-Za-z0-9_-]{8,}|Bearer\\s+[A-Za-z0-9._-]{16,}';
+const SECRET_PREFIX_TEST_REGEX = new RegExp(SECRET_PREFIX_PATTERN);
+const SECRET_PREFIX_REPLACE_REGEX = new RegExp(SECRET_PREFIX_PATTERN, 'g');
 
 function normalizeBaseUrl(rawUrl, { allowInsecureLocalhost = false } = {}) {
   const clean = String(rawUrl || '').trim().replace(/\/+$/, '');
@@ -38,7 +40,7 @@ function redactSecret(text, clientToken) {
   if (trimmedToken) {
     output = output.split(trimmedToken).join('[REDACTED]');
   }
-  return output.replace(SECRET_PREFIX_REGEX, '[REDACTED_SECRET]');
+  return output.replace(SECRET_PREFIX_REPLACE_REGEX, '[REDACTED_SECRET]');
 }
 
 function hasSecretLeak(payload, clientToken) {
@@ -46,7 +48,7 @@ function hasSecretLeak(payload, clientToken) {
   const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
   const trimmedToken = clientToken.trim();
   if (trimmedToken && serialized.includes(trimmedToken)) return true;
-  return SECRET_PREFIX_REGEX.test(serialized);
+  return SECRET_PREFIX_TEST_REGEX.test(serialized);
 }
 
 async function fetchJsonWithTimeout(fetchImpl, url, { method = 'GET', headers = {}, body, timeoutMs = 10_000 } = {}) {
