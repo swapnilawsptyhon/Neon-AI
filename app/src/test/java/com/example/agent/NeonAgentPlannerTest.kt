@@ -116,6 +116,31 @@ class NeonAgentPlannerTest {
     }
 
     @Test
+    fun roundTripWaitsForReturnDateAndPreservesAdultCount() {
+        val run = NeonAgentPlanner.buildPlanFromIntent(
+            goal = "Find round-trip flights for three adults from AUS to CDG",
+            intent = AgentIntentPlan(
+                summary = "Round trip",
+                flight = AgentFlightIntent("AUS", "CDG", "2027-01-02", "Business", true,
+                    wantsRoundTrip = true, adults = 3)
+            ),
+            enabledMemoryCount = 0,
+            requireActionConfirmation = false,
+            defaultDateIso = "2026-12-31",
+            todayIso = "2026-12-25"
+        )
+        assertEquals(AgentRunStatus.NEEDS_INPUT, run.status)
+        val search = run.steps.first { it.toolType == AgentToolType.SEARCH_FLIGHTS }
+        val (_, error) = NeonAgentPlanner.resolveFlightRoute(run, search.id, "AUS", "CDG", "2027-01-02", "2027-01-01")
+        assertNotNull(error)
+        val (ready, valid) = NeonAgentPlanner.resolveFlightRoute(run, search.id, "AUS", "CDG", "2027-01-02", "2027-01-16")
+        assertNull(valid)
+        assertEquals("3", ready.steps.first { it.id == search.id }.payload["adults"])
+        assertEquals("2027-01-16", ready.steps.first { it.id == search.id }.payload["returnDateIso"])
+        assertTrue(ready.steps.first { it.toolType == AgentToolType.OPEN_FLIGHT_CHECKOUT }.requiresApproval)
+    }
+
+    @Test
     fun parseAgentIntentJson_keepsMissingAirportsNullAndExtractsStructuredIntents() {
         val engine = NeonAiEngine(logWarn = { _, _ -> })
         val plan = engine.parseAgentIntentJson(
@@ -227,6 +252,7 @@ class NeonAgentPlannerTest {
 
         assertNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder, session))
         assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(paymentVerified = false), session))
+        assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(paymentVerified = null), session))
         assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(paymentStatus = "processing"), session))
         assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(amountPaidCents = 0), session))
         assertNotNull(FlightBookingValidator.verifyOrderPaymentIntegrity(validOrder.copy(amountPaidCents = 50000), session))

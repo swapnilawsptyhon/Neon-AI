@@ -509,15 +509,15 @@ fun NeonFlightBuilderCard(
                             from == to ->
                                 errorMessage = "Origin and destination codes must differ."
                             pnrCode.length < 4 ->
-                                errorMessage = "Enter your airline confirmation PNR (4–8 chars) to save a booked ticket."
+                                errorMessage = "Enter your airline booking reference (4–8 characters) to save it for lookup."
                             else -> {
                                 onSaveBookedTicket(
                                     passengerName.trim().ifEmpty { "Passenger" },
                                     selectedCarrier.code,
-                                    "${selectedCarrier.code} 101",
+                                    "",
                                     from,
                                     to,
-                                    departureDate.trim().ifEmpty { "2026-12-24" },
+                                    departureDate.trim(),
                                     pnrCode,
                                     seatCode,
                                     selectedCabin
@@ -535,7 +535,7 @@ fun NeonFlightBuilderCard(
                         .height(48.dp)
                         .testTag("save_booked_pnr_button")
                 ) {
-                    Text("Save PNR Pass")
+                    Text("Save PNR Reference")
                 }
 
                 OutlinedButton(
@@ -552,7 +552,7 @@ fun NeonFlightBuilderCard(
                                     passengerName.trim().ifEmpty { "Neon Traveler" },
                                     from,
                                     to,
-                                    departureDate.trim().ifEmpty { "2026-12-24" },
+                                    departureDate.trim(),
                                     selectedCabin,
                                     58000,
                                     selectedCarrier.code

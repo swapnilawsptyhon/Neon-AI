@@ -61,6 +61,7 @@ import com.example.football.FootballKingdomUiState
 import com.example.football.FootballKingdomViewModel
 import com.example.football.FootballPlayerProgress
 import com.example.football.KingdomTab
+import com.example.football.QuizDifficulty
 import com.example.football.ProgressionPath
 import com.example.model.NeonMembershipTier
 
@@ -69,11 +70,15 @@ fun FootballKingdomScreen(
     onClose: () -> Unit,
     membershipTier: NeonMembershipTier = NeonMembershipTier.FREE,
     modifier: Modifier = Modifier,
-    viewModel: FootballKingdomViewModel = viewModel()
+    viewModel: FootballKingdomViewModel = viewModel(),
+    initialTab: KingdomTab? = null,
+    coachDraft: String? = null,
+    relevantMemories: (String) -> List<String> = { emptyList() }
 ) {
     val context = LocalContext.current
-    LaunchedEffect(context) {
+    LaunchedEffect(context, initialTab) {
         viewModel.attachStorage(context)
+        initialTab?.let { viewModel.selectTab(it) }
     }
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -98,9 +103,10 @@ fun FootballKingdomScreen(
         onEquipTitle = viewModel::equipTitle,
         onUpdateProfile = viewModel::updateProfile,
         onResetProgress = viewModel::resetAllProgress,
-        onAskCoach = { question -> viewModel.askCoach(question, membershipTier) },
+        onAskCoach = { question -> viewModel.askCoach(question, membershipTier, relevantMemories(question)) },
         onDismissCoachError = viewModel::clearCoachError,
         onDismissStatus = viewModel::clearStatusMessage,
+        coachDraft = coachDraft,
         modifier = modifier
     )
 }
@@ -118,14 +124,15 @@ fun FootballKingdomContent(
     onClaimChallenge: (com.example.football.DailyChallenge) -> Unit,
     onSelectQuizOption: (Int) -> Unit,
     onNextQuiz: () -> Unit,
-    onStartNewQuiz: () -> Unit,
+    onStartNewQuiz: (QuizDifficulty) -> Unit,
     onEquipTitle: (String) -> Unit,
     onUpdateProfile: (String, String, String) -> Unit,
     onResetProgress: () -> Unit,
     onAskCoach: (String) -> Unit,
     onDismissCoachError: () -> Unit,
     onDismissStatus: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    coachDraft: String? = null
 ) {
     var showProfileDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
@@ -309,6 +316,7 @@ fun FootballKingdomContent(
                                 coachState = coachState,
                                 onAskCoach = onAskCoach,
                                 onDismissError = onDismissCoachError,
+                                initialDraft = coachDraft,
                                 modifier = Modifier.fillMaxSize()
                             )
                             KingdomTab.BADGES -> KingdomBadgesSection(

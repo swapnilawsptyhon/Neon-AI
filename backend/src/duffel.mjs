@@ -1,5 +1,9 @@
 import { formatCabinDisplay, parseDecimalToCents, validatePublicHttpsUrl } from './validation.mjs';
 
+const TWO_DECIMAL_CURRENCIES = new Set(Intl.supportedValuesOf('currency').filter((currency) =>
+  new Intl.NumberFormat('en', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits === 2
+));
+
 const CARRIER_CHECK_IN_URLS = Object.freeze({
   UA: 'https://www.united.com/en/us/checkin',
   DL: 'https://www.delta.com/PCCO/checkIn',
@@ -54,7 +58,7 @@ export function normalizeDuffelOffer(rawOffer, fallbackCabin = 'Economy') {
   const firstSeg = segments[0];
   const lastSeg = segments[segments.length - 1] || firstSeg;
   const totalAmountCents = parseDecimalToCents(rawOffer?.total_amount);
-  const currency = String(rawOffer?.total_currency || 'USD').trim().toUpperCase().slice(0, 3);
+  const currency = String(rawOffer?.total_currency || '').trim().toUpperCase();
 
   const originCode = String(firstSeg?.origin?.iata_code || firstSlice?.origin?.iata_code || '')
     .trim()
@@ -63,7 +67,7 @@ export function normalizeDuffelOffer(rawOffer, fallbackCabin = 'Economy') {
     .trim()
     .toUpperCase();
 
-  if (!offerId || originCode.length !== 3 || destCode.length !== 3 || !totalAmountCents) {
+  if (!offerId || originCode.length !== 3 || destCode.length !== 3 || !totalAmountCents || !/^[A-Z]{3}$/.test(currency)) {
     return null;
   }
 
@@ -92,6 +96,10 @@ export function normalizeDuffelOffer(rawOffer, fallbackCabin = 'Economy') {
     ? rawOffer.passengers.map((p) => String(p?.id || '')).filter(Boolean)
     : [];
 
+  const returnSegments = rawOffer.slices?.[1]?.segments;
+  const returnDeparture = String(returnSegments?.[0]?.departing_at || '');
+  const returnArrival = String(returnSegments?.at(-1)?.arriving_at || '');
+  const requiresIdentityDocuments = rawOffer.passenger_identity_documents_required === true;
   const publicOffer = {
     offerId,
     carrierCode,
@@ -109,14 +117,17 @@ export function normalizeDuffelOffer(rawOffer, fallbackCabin = 'Economy') {
     currency,
     baggageSummary: formatBaggageSummary(rawOffer),
     expiresAtIso: String(rawOffer?.expires_at || ''),
-    checkoutSupported: true,
+    returnDate: returnDeparture.slice(0, 10),
+    returnDepartureTime: formatTimePart(returnDeparture),
+    returnArrivalTime: formatTimePart(returnArrival),
+    checkoutSupported: duffelPassengerIds.length === 1 && !requiresIdentityDocuments && TWO_DECIMAL_CURRENCIES.has(currency),
   };
 
   return {
     ...publicOffer,
     rawTotalAmount: String(rawOffer.total_amount).trim(),
     duffelPassengerIds,
-    requiresIdentityDocuments: Boolean(rawOffer?.passenger_identity_documents_required),
+    requiresIdentityDocuments,
     checkInUrl: getCarrierCheckInUrl(carrierCode),
   };
 }
@@ -139,6 +150,9 @@ export function toPublicOffer(internalOffer) {
     currency: internalOffer.currency,
     baggageSummary: internalOffer.baggageSummary,
     expiresAtIso: internalOffer.expiresAtIso,
+    returnDate: internalOffer.returnDate || '',
+    returnDepartureTime: internalOffer.returnDepartureTime || '',
+    returnArrivalTime: internalOffer.returnArrivalTime || '',
     checkoutSupported: Boolean(internalOffer.checkoutSupported),
   };
 }
@@ -201,15 +215,25 @@ export function createDuffelClient({ config, fetchImpl = globalThis.fetch, timeo
             destination: searchReq.destCode,
             departure_date: searchReq.departureDate,
           },
+          ...(searchReq.returnDate ? [{
+            origin: searchReq.destCode,
+            destination: searchReq.originCode,
+            departure_date: searchReq.returnDate,
+          }] : []),
         ],
         passengers,
         cabin_class: searchReq.duffelCabin,
       },
     });
-    const rawOffers = Array.isArray(data?.data?.offers) ? data.data.offers : [];
+    if (!Array.isArray(data?.data?.offers)) {
+      const err = new Error('Duffel did not return a valid fare search response.');
+      err.statusCode = 502;
+      throw err;
+    }
+    const rawOffers = data.data.offers;
     const normalized = rawOffers
       .map((item) => normalizeDuffelOffer(item, searchReq.cabinClass))
-      .filter(Boolean);
+      .filter((offer) => offer && (!searchReq.returnDate || offer.returnDate));
 
     normalized.sort((a, b) => {
       if (searchReq.preferredCarrierCode) {
@@ -277,6 +301,10 @@ export function createDuffelClient({ config, fetchImpl = globalThis.fetch, timeo
 
     const orderData = data?.data || {};
     const bookingReference = String(orderData.booking_reference || '').trim().toUpperCase();
+    const duffelOrderId = String(orderData.id || '').trim();
+    if (!duffelOrderId || !bookingReference) {
+      throw new Error('Duffel did not return an order ID and booking reference.');
+    }
     const firstDoc = Array.isArray(orderData.documents) ? orderData.documents[0] : null;
     const eTicketNumber = String(firstDoc?.unique_identifier || '').trim();
     const carrierCheckInRaw =
@@ -286,7 +314,7 @@ export function createDuffelClient({ config, fetchImpl = globalThis.fetch, timeo
     const checkInUrl = validatePublicHttpsUrl(carrierCheckInRaw);
 
     return {
-      duffelOrderId: String(orderData.id || '').trim(),
+      duffelOrderId,
       pnrCode: bookingReference,
       eTicketNumber,
       checkInUrl,

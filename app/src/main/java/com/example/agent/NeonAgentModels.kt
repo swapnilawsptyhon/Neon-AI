@@ -79,7 +79,10 @@ data class AgentFlightIntent(
     val destCode: String? = null,
     val departureDateIso: String? = null,
     val cabinClass: String? = null,
-    val wantsCheckout: Boolean = false
+    val wantsCheckout: Boolean = false,
+    val returnDateIso: String? = null,
+    val wantsRoundTrip: Boolean = false,
+    val adults: Int? = null
 )
 
 data class AgentPlannerIntent(

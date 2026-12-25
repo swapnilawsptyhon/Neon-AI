@@ -70,7 +70,7 @@ fun NeonAgentProgressCard(
     onRetryStep: (String) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-    onSubmitFlightRoute: (stepId: String, origin: String, dest: String, dateIso: String) -> String? = { _, _, _, _ -> null }
+    onSubmitFlightRoute: (stepId: String, origin: String, dest: String, dateIso: String, returnDate: String, adults: String) -> String? = { _, _, _, _, _, _ -> null }
 ) {
     val palette = LocalNeonPalette.current
     val animatedProgress by animateFloatAsState(
@@ -192,8 +192,8 @@ fun NeonAgentProgressCard(
                     onApprove = { onApproveStep(step.id) },
                     onSkip = { onSkipStep(step.id) },
                     onRetry = { onRetryStep(step.id) },
-                    onSubmitFlightRoute = { origin, dest, dateIso ->
-                        onSubmitFlightRoute(step.id, origin, dest, dateIso)
+                    onSubmitFlightRoute = { origin, dest, dateIso, returnDate, adults ->
+                        onSubmitFlightRoute(step.id, origin, dest, dateIso, returnDate, adults)
                     }
                 )
             }
@@ -207,7 +207,7 @@ private fun AgentStepRow(
     onApprove: () -> Unit,
     onSkip: () -> Unit,
     onRetry: () -> Unit,
-    onSubmitFlightRoute: (origin: String, dest: String, dateIso: String) -> String?
+    onSubmitFlightRoute: (origin: String, dest: String, dateIso: String, returnDate: String, adults: String) -> String?
 ) {
     val palette = LocalNeonPalette.current
     val accent = when (step.status) {
@@ -353,6 +353,8 @@ private fun AgentStepRow(
                 var originInput by remember(step.id) { mutableStateOf(step.payload["origin"].orEmpty()) }
                 var destInput by remember(step.id) { mutableStateOf(step.payload["dest"].orEmpty()) }
                 var dateInput by remember(step.id) { mutableStateOf(step.payload["dateIso"].orEmpty()) }
+                var returnDate by remember(step.id) { mutableStateOf(step.payload["returnDateIso"].orEmpty()) }
+                var adults by remember(step.id) { mutableStateOf(step.payload["adults"].orEmpty()) }
                 var inputError by remember(step.id) { mutableStateOf<String?>(null) }
 
                 Row(
@@ -398,6 +400,20 @@ private fun AgentStepRow(
                         .fillMaxWidth()
                         .testTag("agent_flight_date_input")
                 )
+                OutlinedTextField(
+                    value = returnDate,
+                    onValueChange = { returnDate = it.filter { ch -> ch.isDigit() || ch == '-' }.take(10); inputError = null },
+                    label = { Text(if (step.payload["roundTrip"].toBoolean()) "Return date (YYYY-MM-DD)" else "Return date (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = adults,
+                    onValueChange = { adults = it.filter(Char::isDigit).take(1); inputError = null },
+                    label = { Text("Adults (1–6)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 if (!inputError.isNullOrBlank()) {
                     Text(
                         text = inputError.orEmpty(),
@@ -421,7 +437,7 @@ private fun AgentStepRow(
                     }
                     Button(
                         onClick = {
-                            inputError = onSubmitFlightRoute(originInput, destInput, dateInput)
+                            inputError = onSubmitFlightRoute(originInput, destInput, dateInput, returnDate, adults)
                         },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = NeonAmber,

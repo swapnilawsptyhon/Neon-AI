@@ -310,6 +310,11 @@ object FlightBookingValidator {
             return "Origin and destination airports must be different."
         }
         validateDepartureDate(request.departureDate, todayIso)?.let { return it }
+        request.returnDate?.takeIf { it.isNotBlank() }?.trim()?.let { date ->
+            if (validateDepartureDate(date, todayIso) != null || date < request.departureDate.trim()) {
+                return "Enter a valid return date on or after departure and within the next year."
+            }
+        }
         if (request.adults !in 1..6) {
             return "Passengers must be between 1 and 6."
         }
@@ -352,11 +357,11 @@ object FlightBookingValidator {
         expectedSession: HostedCheckoutSession? = null
     ): String? {
         if (order.status != LiveFlightOrderStatus.TICKETED) return null
-        if (order.paymentVerified == false) {
+        if (order.paymentVerified != true) {
             return "Payment provider has not verified this transaction yet. Do not treat this booking as confirmed."
         }
         val normalizedPayStatus = order.paymentStatus.trim().lowercase(Locale.US)
-        if (normalizedPayStatus.isNotEmpty() && normalizedPayStatus !in PAID_PROVIDER_STATUSES) {
+        if (normalizedPayStatus !in PAID_PROVIDER_STATUSES) {
             return "Payment provider reports status '${order.paymentStatus}' rather than paid."
         }
         if (order.amountPaidCents <= 0) {
@@ -437,6 +442,7 @@ class FlightBookingClient(
             put("departureDate", request.departureDate.trim())
             put("cabinClass", request.cabinClass.trim())
             put("adults", request.adults)
+            request.returnDate?.trim()?.takeIf { it.isNotEmpty() }?.let { put("returnDate", it) }
             request.preferredCarrierCode?.trim()?.uppercase(Locale.US)
                 ?.takeIf { it.isNotEmpty() }
                 ?.let { put("preferredCarrierCode", it) }
@@ -465,7 +471,8 @@ class FlightBookingClient(
     suspend fun createCheckoutSession(
         offerId: String,
         traveler: TravelerDetails,
-        idempotencyKey: String = UUID.randomUUID().toString()
+        idempotencyKey: String = UUID.randomUUID().toString(),
+        reviewedFare: LiveFlightOffer? = null
     ): LiveFlightResult<HostedCheckoutSession> {
         val activeBase = baseUrl ?: return LiveFlightResult.NotConfigured(NOT_CONFIGURED_MESSAGE)
         val cleanOfferId = offerId.trim()
@@ -476,9 +483,15 @@ class FlightBookingClient(
             return LiveFlightResult.Failure(error)
         }
 
-        // Price/currency are intentionally omitted so the backend enforces the verified offer fare.
+        // The reviewed fare is a guard against changes. The backend sets the actual amount from Duffel.
         val payload = JSONObject().apply {
             put("offerId", cleanOfferId)
+            reviewedFare?.let { offer ->
+                put("reviewedFare", JSONObject().apply {
+                    put("amountCents", offer.totalAmountCents)
+                    put("currency", offer.currency)
+                })
+            }
             put("traveler", JSONObject().apply {
                 put("firstName", traveler.firstName.trim())
                 put("lastName", traveler.lastName.trim())
@@ -505,6 +518,12 @@ class FlightBookingClient(
                     ?: return@withContext LiveFlightResult.Failure(
                         "Blocked untrusted checkout URL. Only verified payment-processor and airline HTTPS domains are allowed."
                     )
+                if (session.offerId != cleanOfferId || reviewedFare?.let {
+                        it.totalAmountCents != session.amountCents || !it.currency.equals(session.currency, ignoreCase = true)
+                    } == true
+                ) {
+                    return@withContext LiveFlightResult.Failure("Checkout does not match the reviewed fare. Search again before paying.")
+                }
                 LiveFlightResult.Success(session)
             }.getOrElse { ex ->
                 LiveFlightResult.Failure(ex.localizedMessage ?: "Unable to start secure payment checkout.")
@@ -543,7 +562,7 @@ class FlightBookingClient(
 
     private fun parseOffersResponse(rawJson: String): List<LiveFlightOffer> {
         val root = JSONObject(rawJson)
-        val array: JSONArray = root.optJSONArray("offers") ?: return emptyList()
+        val array: JSONArray = root.getJSONArray("offers")
         return buildList {
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i) ?: continue
@@ -570,7 +589,10 @@ class FlightBookingClient(
                         currency = obj.optString("currency", "USD").trim().uppercase(Locale.US).take(3),
                         baggageSummary = obj.optString("baggageSummary", "Check fare rules").trim(),
                         expiresAtIso = obj.optString("expiresAtIso", "").trim(),
-                        checkoutSupported = obj.optBoolean("checkoutSupported", true)
+                        checkoutSupported = obj.optBoolean("checkoutSupported", true),
+                        returnDate = obj.optString("returnDate").trim(),
+                        returnDepartureTime = obj.optString("returnDepartureTime").trim(),
+                        returnArrivalTime = obj.optString("returnArrivalTime").trim()
                     )
                 )
             }

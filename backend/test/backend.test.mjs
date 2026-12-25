@@ -982,6 +982,127 @@ test('POST /v1/ai/intent uses Gemini structured JSON schema and never defaults m
     ).json();
     assert.equal(validRes.intent.flightOriginCode, 'AUS');
     assert.equal(validRes.intent.flightDestCode, 'CDG');
+
+    mockGeminiPayload = {
+      ...mockGeminiPayload,
+      wantsRoundTrip: true,
+      flightReturnDateIso: '2027-01-25',
+      flightAdults: 3,
+    };
+    const classify = () => fetch(`${baseUrl}/v1/ai/intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ goal: 'Find round-trip flights for three adults', todayIso: '2026-12-23' }),
+    });
+    const roundTrip = (await (await classify()).json()).intent;
+    assert.equal(roundTrip.flightReturnDateIso, '2027-01-25');
+    assert.equal(roundTrip.flightAdults, 3);
+
+    mockGeminiPayload.flightReturnDateIso = '2027-01-10';
+    const missingReturn = (await (await classify()).json()).intent;
+    assert.equal(missingReturn.flightReturnDateIso, null);
+    assert.match(missingReturn.missingInfoPrompt, /return date/);
+
+    mockGeminiPayload.wantsSaveMemory = 'false';
+    assert.equal((await classify()).status, 502);
   });
 });
 
+
+test('round-trip offers retain the return leg and group fares cannot initiate payment', async () => {
+  const trip = makeDuffelOfferFixture();
+  trip.slices.push({
+    segments: [{
+      origin: { iata_code: 'HND' },
+      destination: { iata_code: 'SFO' },
+      departing_at: '2026-12-31T12:30:00',
+      arriving_at: '2026-12-31T07:15:00',
+    }],
+  });
+  trip.passengers.push({ id: 'pas_test_002', type: 'adult' });
+  const yenFare = makeDuffelOfferFixture({ id: 'off_test_jpy', total_currency: 'JPY', slices: trip.slices });
+  let stripeCalls = 0;
+  const stubFetch = async (url, init) => {
+    if (url.includes('/air/offer_requests')) {
+      const request = JSON.parse(init.body).data;
+      assert.deepEqual(request.slices, [
+        { origin: 'SFO', destination: 'HND', departure_date: '2026-12-24' },
+        { origin: 'HND', destination: 'SFO', departure_date: '2026-12-31' },
+      ]);
+      assert.equal(request.passengers.length, 2);
+      return Response.json({ data: { offers: [trip, yenFare] } });
+    }
+    if (url.includes('/v1/checkout/sessions')) stripeCalls++;
+    throw new Error('Unexpected upstream request');
+  };
+  await withServer({ config: makeBaseConfig(), fetchImpl: stubFetch }, async (baseUrl) => {
+    const post = (route, body) => fetch(`${baseUrl}/v1/flights/${route}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const search = {
+      originCode: 'SFO', destCode: 'HND', departureDate: '2026-12-24', returnDate: '2026-12-31', adults: 2,
+    };
+    assert.equal((await post('offers/search', { ...search, returnDate: '2026-12-23' })).status, 400);
+    const { offers } = await (await post('offers/search', search)).json();
+    assert.equal(offers.length, 2);
+    for (const offer of offers) {
+      assert.equal(offer.checkoutSupported, false);
+      assert.equal(offer.returnDate, '2026-12-31');
+      assert.equal(offer.returnDepartureTime, '12:30');
+      const attempt = await post('checkout', {
+        offerId: offer.offerId,
+        traveler: { firstName: 'Ada', lastName: 'Lovelace', dateOfBirth: '1992-05-14', email: 'ada@example.com', phone: '+14155550199' },
+      });
+      assert.equal(attempt.status, 422);
+    }
+    assert.equal(stripeCalls, 0);
+  });
+});
+
+test('checkout reuses its provider request after a lost response and rejects conflicting reviews', async () => {
+  const requests = [];
+  let release;
+  const waitForDuplicate = new Promise((resolve) => { release = resolve; });
+  let requestStarted;
+  const started = new Promise((resolve) => { requestStarted = resolve; });
+  const stubFetch = async (url, init) => {
+    if (url.includes('/air/offers/')) return Response.json({ data: makeDuffelOfferFixture() });
+    if (url.includes('/v1/checkout/sessions')) {
+      requests.push([init.headers['Idempotency-Key'], init.body]);
+      if (requests.length === 1) {
+        requestStarted();
+        await waitForDuplicate;
+        throw new Error('Simulated checkout response loss');
+      }
+      return Response.json({ id: 'cs_retry_01', url: 'https://checkout.stripe.com/c/pay/cs_retry_01' });
+    }
+    throw new Error('Unexpected upstream request');
+  };
+  await withServer({ config: makeBaseConfig(), fetchImpl: stubFetch }, async (baseUrl) => {
+    const payload = {
+      offerId: 'off_test_sfo_hnd_001',
+      reviewedFare: { amountCents: 89050, currency: 'USD' },
+      traveler: { firstName: 'Ada', lastName: 'Lovelace', dateOfBirth: '1992-05-14', email: 'ada@example.com', phone: '+14155550199' },
+    };
+    const post = (body = payload) => fetch(`${baseUrl}/v1/flights/checkout`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'retry-lost-response' },
+      body: JSON.stringify(body),
+    });
+    assert.equal((await post({ ...payload, reviewedFare: { amountCents: 1, currency: 'USD' } })).status, 409);
+    const first = post();
+    await started;
+    try {
+      assert.equal((await post()).status, 409);
+    } finally {
+      release();
+    }
+    assert.equal((await first).status, 500);
+    assert.equal(requests.length, 1);
+    assert.equal((await post({ ...payload, traveler: { ...payload.traveler, firstName: 'Grace' } })).status, 409);
+    const retry = await post();
+    assert.equal(retry.status, 201);
+    assert.deepEqual(requests[1], requests[0]);
+    assert.equal((await post()).status, 200);
+    assert.equal(requests.length, 2);
+  });
+});

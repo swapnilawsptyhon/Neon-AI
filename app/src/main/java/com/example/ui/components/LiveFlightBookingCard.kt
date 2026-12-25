@@ -34,6 +34,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -96,16 +97,17 @@ fun LiveFlightBookingCard(
     var origin by rememberSaveable { mutableStateOf("") }
     var dest by rememberSaveable { mutableStateOf("") }
     var departureDate by rememberSaveable { mutableStateOf(FlightBookingValidator.defaultDepartureDate(7)) }
+    var returnDate by rememberSaveable { mutableStateOf("") }
     var cabin by rememberSaveable { mutableStateOf("Economy") }
     var adults by rememberSaveable { mutableIntStateOf(1) }
     var selectedCarrierCode by rememberSaveable { mutableStateOf("UA") }
     var localError by remember { mutableStateOf<String?>(null) }
 
-    var firstName by rememberSaveable { mutableStateOf("") }
-    var lastName by rememberSaveable { mutableStateOf("") }
-    var dateOfBirth by rememberSaveable { mutableStateOf("") }
-    var email by rememberSaveable { mutableStateOf("") }
-    var phone by rememberSaveable { mutableStateOf("") }
+    var firstName by remember { mutableStateOf("") }
+    var lastName by remember { mutableStateOf("") }
+    var dateOfBirth by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf("") }
+    var phone by remember { mutableStateOf("") }
 
     val selectedCarrier = AirlineDirectory.findByCode(selectedCarrierCode)
 
@@ -256,7 +258,7 @@ fun LiveFlightBookingCard(
                         val parsed = raw.filter { it.isDigit() }.toIntOrNull()
                         if (parsed != null) adults = parsed.coerceIn(1, 6)
                     },
-                    label = { Text("Travelers") },
+                    label = { Text("Adults") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     colors = liveFlightFieldColors(),
@@ -264,6 +266,23 @@ fun LiveFlightBookingCard(
                         .weight(0.8f)
                         .testTag("live_flight_adults_input")
                 )
+            }
+
+            if (isBackendConfigured) {
+                FlightDatePickerField(
+                    value = returnDate,
+                    label = "Return date (optional)",
+                    onDateSelected = { returnDate = it; localError = null },
+                    minDateIso = departureDate,
+                    maxDateIso = FlightBookingValidator.defaultDepartureDate(365),
+                    isError = localError?.contains("return date", ignoreCase = true) == true,
+                    colors = liveFlightFieldColors(),
+                    fieldTestTag = "live_flight_return_date_input",
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (returnDate.isNotBlank()) {
+                    TextButton(onClick = { returnDate = ""; localError = null }) { Text("Make this one way") }
+                }
             }
 
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -325,7 +344,8 @@ fun LiveFlightBookingCard(
                             departureDate = departureDate,
                             cabinClass = cabin,
                             adults = adults,
-                            preferredCarrierCode = selectedCarrierCode
+                            preferredCarrierCode = selectedCarrierCode,
+                            returnDate = returnDate.takeIf { it.isNotBlank() }
                         )
                         val err = FlightBookingValidator.validateSearchRequest(req)
                         if (err != null) {
@@ -363,7 +383,7 @@ fun LiveFlightBookingCard(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Search Live Bookable Fares", fontWeight = FontWeight.Bold)
+                        Text("Search Live Fares", fontWeight = FontWeight.Bold)
                     }
                 }
             } else {
@@ -525,12 +545,44 @@ fun LiveFlightBookingCard(
             }
 
             // Traveler details & real hosted checkout launcher
-            if (selectedOffer != null && checkoutState !is LiveFlightCheckoutUiState.Confirmed) {
+            val checkoutInProgress = checkoutState is LiveFlightCheckoutUiState.ReadyToVerify ||
+                checkoutState is LiveFlightCheckoutUiState.Pending ||
+                checkoutState is LiveFlightCheckoutUiState.VerifyingOrder ||
+                (checkoutState is LiveFlightCheckoutUiState.Error && checkoutState.canRetryVerification)
+            if (selectedOffer != null && !selectedOffer.checkoutSupported) {
+                Text(
+                    text = "This fare is for comparison. Check booking availability directly with the airline.",
+                    color = MistSlate,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                AirlineDirectory.carriers.firstOrNull { it.code == selectedOffer.carrierCode }?.let { carrier ->
+                    TextButton(onClick = {
+                        if (!ExternalAiHandoff.launchTrustedCheckoutUrl(context, carrier.bookingUrl)) {
+                            localError = "Unable to open the airline site."
+                        }
+                    }) { Text("Open airline site") }
+                }
+            }
+            if (selectedOffer != null && selectedOffer.checkoutSupported && !checkoutInProgress &&
+                checkoutState !is LiveFlightCheckoutUiState.Confirmed
+            ) {
                 HorizontalDivider(color = SubtleOutline)
                 Text(
-                    text = "TRAVELER DETAILS FOR ${selectedOffer.carrierCode} ${selectedOffer.flightNumber}",
+                    text = "REVIEW ${selectedOffer.carrierCode} ${selectedOffer.flightNumber}",
                     style = MaterialTheme.typography.labelMedium,
                     color = NeonCyan
+                )
+                Text(
+                    text = "${selectedOffer.originCode} → ${selectedOffer.destCode} • ${selectedOffer.departureDate}" +
+                        selectedOffer.returnDate.takeIf { it.isNotBlank() }?.let { " • Return $it" }.orEmpty() +
+                        " • ${formatCurrencyAmount(selectedOffer.totalAmountCents, selectedOffer.currency)} total",
+                    color = StarlightWhite,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    text = "Enter the traveler’s details, then review and confirm payment on Stripe.",
+                    color = MistSlate,
+                    style = MaterialTheme.typography.bodySmall
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -656,7 +708,7 @@ fun LiveFlightBookingCard(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Pay ${formatCurrencyAmount(selectedOffer.totalAmountCents, selectedOffer.currency)} (Cards / Google Pay)",
+                            text = "Continue to secure payment",
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -1012,6 +1064,12 @@ private fun LiveOfferRow(
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                     color = StarlightWhite
                 )
+                Text(
+                    text = if (offer.returnDate.isBlank()) "Depart ${offer.departureDate}" else
+                        "Depart ${offer.departureDate} • Return ${offer.returnDate} ${offer.returnDepartureTime} → ${offer.returnArrivalTime}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MistSlate
+                )
                 val stopsLabel = if (offer.stops == 0) "Nonstop" else "${offer.stops} stop${if (offer.stops == 1) "" else "s"}"
                 Text(
                     text = "${offer.durationLabel} • $stopsLabel • ${offer.cabinClass} • ${offer.baggageSummary}",
@@ -1028,7 +1086,7 @@ private fun LiveOfferRow(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = if (isSelected) "Selected" else "Select",
+                    text = if (isSelected) "Selected" else if (offer.checkoutSupported) "Select" else "Compare",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (isSelected) NeonCyan else MistSlate
                 )

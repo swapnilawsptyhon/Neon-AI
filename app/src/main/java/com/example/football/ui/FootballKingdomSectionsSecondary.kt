@@ -26,6 +26,7 @@ import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -52,6 +53,7 @@ import com.example.football.CoachChatMessage
 import com.example.football.CoachUiState
 import com.example.football.FootballKingdomEngine
 import com.example.football.FootballKingdomUiState
+import com.example.football.QuizDifficulty
 import com.example.football.ProgressionPath
 
 @Composable
@@ -59,7 +61,7 @@ fun KingdomQuizSection(
     state: FootballKingdomUiState.Ready,
     onSelectOption: (Int) -> Unit,
     onNext: () -> Unit,
-    onStartNewQuiz: () -> Unit,
+    onStartNewQuiz: (QuizDifficulty) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val session = state.quizSession
@@ -68,6 +70,23 @@ fun KingdomQuizSection(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        if (session.currentIndex == 0 && session.selectedOptionIndex == null || session.isFinished) {
+            item {
+                Text("Quiz difficulty", color = KingdomColors.TextPrimary)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    QuizDifficulty.entries.forEach { difficulty ->
+                        FilterChip(
+                            selected = session.difficulty == difficulty,
+                            onClick = { onStartNewQuiz(difficulty) },
+                            label = { Text(difficulty.label) }
+                        )
+                    }
+                }
+            }
+        }
         if (session.questions.isEmpty()) {
             item {
                 KingdomEmptyState(
@@ -76,7 +95,7 @@ fun KingdomQuizSection(
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 Button(
-                    onClick = onStartNewQuiz,
+                    onClick = { onStartNewQuiz(session.difficulty) },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = KingdomColors.RoyalGold,
                         contentColor = KingdomColors.Obsidian
@@ -116,7 +135,7 @@ fun KingdomQuizSection(
                             color = KingdomColors.PitchMint
                         )
                         Button(
-                            onClick = onStartNewQuiz,
+                            onClick = { onStartNewQuiz(session.difficulty) },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = KingdomColors.RoyalGold,
                                 contentColor = KingdomColors.Obsidian
@@ -269,9 +288,10 @@ fun KingdomCoachSection(
     coachState: CoachUiState,
     onAskCoach: (String) -> Unit,
     onDismissError: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    initialDraft: String? = null
 ) {
-    var draft by rememberSaveable { mutableStateOf("") }
+    var draft by rememberSaveable(initialDraft) { mutableStateOf(initialDraft.orEmpty()) }
     val quickPrompts = listOf(
         "15-min first-touch plan",
         "How to beat a fast defender 1v1",
