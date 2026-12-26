@@ -6,7 +6,13 @@ import path from 'node:path';
 import test from 'node:test';
 import { loadConfig } from '../src/config.mjs';
 import { createSecretStore } from '../src/secretStore.mjs';
-import { createApp } from '../src/server.mjs';
+import http from 'node:http';
+import vercelHandler, {
+  buildDefaultRuntime,
+  createApp,
+  isServerlessRuntime,
+  resolveWritableDataDir,
+} from '../src/server.mjs';
 import { createOrderStore } from '../src/store.mjs';
 import { createQuotaStore } from '../src/quota.mjs';
 import { runLiveSmokeCheck } from '../scripts/smoke-live.mjs';
@@ -2021,6 +2027,96 @@ test('Unified football service uses WorldCup26 no-key primary, OpenFootball seco
       assert.equal(ofCalls, 2);
     }
   );
+});
+
+test('Vercel serverless default export, read-only ./data -> /tmp fallback, GET /, and pre-parsed body handling work without EROFS', async () => {
+  assert.equal(typeof vercelHandler, 'function');
+  assert.equal(isServerlessRuntime({ VERCEL: '1' }), true);
+  assert.equal(isServerlessRuntime({}), false);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-vercel-test-'));
+  try {
+    const resolvedDir = resolveWritableDataDir({
+      requestedDir: './data',
+      backendRoot: '/nonexistent-readonly-var-task/backend',
+      env: { VERCEL: '1', ORDER_STORE_DIR: './data' },
+      tmpRoot,
+    });
+    assert.equal(resolvedDir, path.join(tmpRoot, 'neon-ai-data'));
+    assert.equal(fs.existsSync(resolvedDir), true);
+
+    const runtime = buildDefaultRuntime({
+      env: {
+        VERCEL: '1',
+        NODE_ENV: 'production',
+        ORDER_STORE_DIR: './data',
+        RATE_LIMIT_PER_MINUTE: '60',
+      },
+      backendRoot: '/nonexistent-readonly-var-task/backend',
+      fetchImpl: async () => {
+        throw new Error('unused');
+      },
+      now: () => TEST_NOW_MS,
+    });
+
+    const server = http.createServer(runtime.requestHandler);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const rootRes = await fetch(`${baseUrl}/`);
+      assert.equal(rootRes.status, 200);
+      const rootJson = await rootRes.json();
+      assert.equal(rootJson.ok, true);
+      assert.equal(rootJson.service, 'neon-ai-backend');
+
+      const healthRes = await fetch(`${baseUrl}/health`);
+      assert.equal(healthRes.status, 200);
+
+      const quotaRes = await fetch(`${baseUrl}/v1/quota/consume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Neon-Account-Id': 'vercel_test_acct' },
+        body: JSON.stringify({ requestId: 'vercel_req_001', module: 'chat' }),
+      });
+      assert.equal(quotaRes.status, 200);
+      const quotaJson = await quotaRes.json();
+      assert.equal(quotaJson.used, 1);
+      assert.equal(quotaJson.remaining, 19);
+
+      // Simulate pre-parsed body wrapper where readableEnded=true and req.body is already populated
+      let responseStatus = 0;
+      let responseText = '';
+      const mockReq = {
+        method: 'POST',
+        url: '/v1/quota/consume',
+        headers: { 'content-type': 'application/json', 'x-neon-account-id': 'vercel_test_acct' },
+        readableEnded: true,
+        body: { requestId: 'vercel_req_002', module: 'agent' },
+      };
+      const mockRes = {
+        statusCode: 0,
+        headers: new Map(),
+        headersSent: false,
+        setHeader(k, v) {
+          this.headers.set(k.toLowerCase(), v);
+        },
+        end(chunk = '') {
+          this.headersSent = true;
+          responseStatus = this.statusCode;
+          responseText = String(chunk || '');
+        },
+      };
+      await vercelHandler(mockReq, mockRes);
+      assert.equal(responseStatus, 200);
+      const parsed = JSON.parse(responseText);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.used, 1);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
 
 

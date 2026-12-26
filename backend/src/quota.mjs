@@ -112,7 +112,7 @@ export function createQuotaStore({
       null,
       2
     );
-    const tmpPath = `${storeFilePath}.${process.pid}.${now()}.tmp`;
+    const tmpPath = `${storeFilePath}.${process.pid}.${now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(tmpPath, snapshot, { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpPath, storeFilePath);
   }

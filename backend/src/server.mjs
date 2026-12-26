@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAgentIntentService, validateAgentIntentRequest } from './agentIntent.mjs';
@@ -193,7 +195,32 @@ function createShortTtlSearchCache({ ttlMs = 30_000, maxEntries = 100, now }) {
   };
 }
 
+function bufferFromPreparsedBody(raw, maxBytes) {
+  let buf;
+  if (Buffer.isBuffer(raw)) {
+    buf = raw;
+  } else if (typeof raw === 'string') {
+    buf = Buffer.from(raw, 'utf8');
+  } else if (raw && typeof raw === 'object') {
+    buf = Buffer.from(JSON.stringify(raw), 'utf8');
+  } else {
+    buf = Buffer.alloc(0);
+  }
+  if (buf.length > maxBytes) {
+    const err = new Error('Request body exceeded size limit.');
+    err.statusCode = 413;
+    throw err;
+  }
+  return buf;
+}
+
 async function readBoundedBody(req, maxBytes = MAX_BODY_BYTES) {
+  if (req.rawBody !== undefined) {
+    return bufferFromPreparsedBody(req.rawBody, maxBytes);
+  }
+  if (req.readableEnded && req.body !== undefined) {
+    return bufferFromPreparsedBody(req.body, maxBytes);
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -205,7 +232,7 @@ async function readBoundedBody(req, maxBytes = MAX_BODY_BYTES) {
         settled = true;
         const err = new Error('Request body exceeded size limit.');
         err.statusCode = 413;
-        req.destroy();
+        if (typeof req.destroy === 'function') req.destroy();
         reject(err);
         return;
       }
@@ -334,7 +361,7 @@ function extractBearerToken(req) {
   return match ? match[1].trim() : '';
 }
 
-export function createApp({
+export function createRequestHandler({
   config,
   secretStore = null,
   store,
@@ -799,24 +826,25 @@ export function createApp({
   }
 
   async function handler(req, res) {
-    const activeConfig = getActiveConfig();
-    const services = buildServices(activeConfig);
-    applySecurityAndCorsHeaders(req, res, activeConfig);
-
-    if (req.method === 'OPTIONS') {
-      res.statusCode = 204;
-      res.end();
-      return;
-    }
-
-    const url = new URL(req.url || '/', 'http://localhost');
-    const pathname = url.pathname;
-    const clientIp =
-      String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() ||
-      req.socket?.remoteAddress ||
-      'unknown';
-
+    let activeConfig = config || { nodeEnv: 'production' };
     try {
+      activeConfig = getActiveConfig();
+      const services = buildServices(activeConfig);
+      applySecurityAndCorsHeaders(req, res, activeConfig);
+
+      if (req.method === 'OPTIONS') {
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+
+      const url = new URL(req.url || '/', 'http://localhost');
+      const pathname = url.pathname;
+      const clientIp =
+        String(req.headers?.['x-forwarded-for'] || '').split(',')[0].trim() ||
+        req.socket?.remoteAddress ||
+        'unknown';
+
       // Non-env-variable encrypted secret setup dashboard & API
       if (req.method === 'GET' && pathname === '/setup') {
         const { html, nonce } = renderSetupPage();
@@ -873,7 +901,7 @@ export function createApp({
       }
 
       // Health & configuration status (booleans only, never leaks secrets)
-      if (req.method === 'GET' && (pathname === '/health' || pathname === '/v1/status')) {
+      if (req.method === 'GET' && (pathname === '/' || pathname === '/health' || pathname === '/v1/status')) {
         const aiCouncilStatus = services.aiCouncil.getStatus();
         const aiCouncilReadyCount = Object.values(aiCouncilStatus).filter(Boolean).length;
         const publicUrlOk = Boolean(validatePublicHttpsUrl(activeConfig.publicBaseUrl));
@@ -1396,8 +1424,13 @@ export function createApp({
     }
   }
 
+  return handler;
+}
+
+export function createApp(options = {}) {
+  const requestHandler = createRequestHandler(options);
   return http.createServer((req, res) => {
-    handler(req, res).catch(() => {
+    requestHandler(req, res).catch(() => {
       if (!res.headersSent) {
         sendJson(res, 500, { error: 'Internal server error.' });
       }
@@ -1405,30 +1438,134 @@ export function createApp({
   });
 }
 
-// Start standalone HTTP server when executed directly (works with ZERO environment variables).
-const currentFile = fileURLToPath(import.meta.url);
-if (process.argv[1] && path.resolve(process.argv[1]) === currentFile) {
-  const backendRoot = path.resolve(path.dirname(currentFile), '..');
-  const dataDir = String(process.env.ORDER_STORE_DIR || '').trim() || path.resolve(backendRoot, 'data');
+export function isServerlessRuntime(env = process.env) {
+  return Boolean(
+    env.VERCEL ||
+      env.VERCEL_ENV ||
+      env.VERCEL_URL ||
+      env.NOW_REGION ||
+      env.AWS_LAMBDA_FUNCTION_NAME
+  );
+}
+
+function tryEnsureWritableDir(dirPath) {
+  if (!dirPath) return '';
+  try {
+    const resolved = path.resolve(dirPath);
+    fs.mkdirSync(resolved, { recursive: true });
+    fs.accessSync(resolved, fs.constants.W_OK);
+    return resolved;
+  } catch {
+    return '';
+  }
+}
+
+export function resolveWritableDataDir({
+  requestedDir = '',
+  backendRoot = '',
+  env = process.env,
+  tmpRoot = os.tmpdir(),
+} = {}) {
+  const cleanRequested = String(requestedDir || env.ORDER_STORE_DIR || '').trim();
+  const serverless = isServerlessRuntime(env);
+  const resolvedTmpFallback = path.join(path.resolve(tmpRoot || '/tmp'), 'neon-ai-data');
+
+  if (serverless) {
+    if (cleanRequested) {
+      const candidate = path.resolve(cleanRequested);
+      const tmpBase = path.resolve(tmpRoot || '/tmp');
+      if (candidate === tmpBase || candidate.startsWith(tmpBase + path.sep)) {
+        const writable = tryEnsureWritableDir(candidate);
+        if (writable) return writable;
+      }
+    }
+    return tryEnsureWritableDir(resolvedTmpFallback);
+  }
+
+  const primary = cleanRequested
+    ? path.resolve(cleanRequested)
+    : backendRoot
+      ? path.resolve(backendRoot, 'data')
+      : '';
+  return tryEnsureWritableDir(primary) || tryEnsureWritableDir(resolvedTmpFallback);
+}
+
+export function buildDefaultRuntime({
+  env = process.env,
+  backendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
+  fetchImpl = globalThis.fetch,
+  now = () => Date.now(),
+} = {}) {
+  const dataDir = resolveWritableDataDir({
+    requestedDir: env.ORDER_STORE_DIR,
+    backendRoot,
+    env,
+  });
   const secretFileDirs = [
-    String(process.env.SECRETS_DIR || '').trim(),
+    String(env.SECRETS_DIR || '').trim(),
     path.resolve(backendRoot, 'secrets'),
     '/run/secrets',
   ].filter(Boolean);
   const secretStore = createSecretStore({
     vaultDir: dataDir,
     secretFileDirs,
-    baseEnv: process.env,
+    baseEnv: env,
+    now,
   });
   const bootConfig = secretStore.getEffectiveConfig();
   const store = createOrderStore({
     persistDir: dataDir,
     offerCacheTtlMs: bootConfig.offerCacheTtlMs,
+    now,
   });
   const quotaStore = createQuotaStore({
     persistDir: dataDir,
     dailyLimit: bootConfig.freeDailyLimit,
+    now,
   });
+  const requestHandler = createRequestHandler({
+    secretStore,
+    store,
+    quotaStore,
+    fetchImpl,
+    now,
+  });
+  return {
+    dataDir,
+    bootConfig,
+    secretStore,
+    store,
+    quotaStore,
+    requestHandler,
+  };
+}
+
+let cachedDefaultRuntime = null;
+
+function getDefaultRuntime() {
+  if (!cachedDefaultRuntime) {
+    cachedDefaultRuntime = buildDefaultRuntime();
+  }
+  return cachedDefaultRuntime;
+}
+
+// Vercel Node.js serverless function entrypoint (lazy initialization, no top-level listen).
+export default async function vercelHandler(req, res) {
+  try {
+    const { requestHandler } = getDefaultRuntime();
+    return await requestHandler(req, res);
+  } catch {
+    if (res && !res.headersSent) {
+      sendJson(res, 500, { error: 'Internal server error.' });
+    }
+  }
+}
+
+// Start standalone HTTP server when executed directly (Docker / Oracle Cloud VM / local dev).
+const currentFile = fileURLToPath(import.meta.url);
+if (process.argv[1] && path.resolve(process.argv[1]) === currentFile) {
+  const runtime = getDefaultRuntime();
+  const { bootConfig, secretStore, store, quotaStore } = runtime;
   const server = createApp({ secretStore, store, quotaStore });
   server.listen(bootConfig.port, bootConfig.host, () => {
     console.log(
@@ -1437,7 +1574,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === currentFile) {
         host: bootConfig.host,
         port: bootConfig.port,
         vaultState: secretStore.getVaultState(),
-        setupUrl: `/setup`,
+        setupUrl: '/setup',
         duffelConfigured: Boolean(bootConfig.duffel.accessToken),
         stripeConfigured: Boolean(bootConfig.stripe.secretKey),
         webhookConfigured: Boolean(bootConfig.stripe.webhookSecret),

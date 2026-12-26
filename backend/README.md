@@ -66,19 +66,19 @@ NEON_BACKEND_URL=https://<your-host> npm run smoke:live
 NEON_BACKEND_URL=https://<your-host> NEON_CLIENT_TOKEN=<token> SMOKE_EXPECT_AUTH=1 SMOKE_TEST_INTENT=1 SMOKE_TIMEOUT_MS=10000 npm run smoke:live
 ```
 
-## Deploy (Cloud Run / Railway / Render / Fly.io)
+## Deploy (Container / Oracle Cloud VM / Cloud Run / Railway / Vercel)
 
-1. Build & run `backend/Dockerfile` on any HTTPS-terminating host.
-2. Configure environment variables from `backend/.env.example` in your host's Secrets manager (never commit `.env`).
-3. Set `PUBLIC_BASE_URL` to your deployed `https://...` URL.
-4. Register `POST https://<your-host>/v1/webhooks/stripe` in Stripe Dashboard for:
+1. For persistent storage (orders, quota, `/setup` vault), build & run `backend/Dockerfile` on a container/VM host (Oracle Cloud VM, Cloud Run, Railway, Render, Fly.io) with `ORDER_STORE_DIR=/app/data` on a mounted disk.
+2. For **Vercel** Node.js serverless deployments pointing to `backend/src/server.mjs`: `server.mjs` exports a lazy default `(req, res)` handler and automatically falls back to `/tmp/neon-ai-data` when `/var/task` is read-only. Configure all secrets (`PUBLIC_BASE_URL`, `ADMIN_API_TOKEN`, Duffel/Stripe/AI keys) via Vercel Environment Variables since serverless `/tmp` is ephemeral.
+3. Configure environment variables from `backend/.env.example` in your host's Secrets manager (never commit `.env`).
+4. Set `PUBLIC_BASE_URL` to your deployed `https://...` URL.
+5. Register `POST https://<your-host>/v1/webhooks/stripe` in Stripe Dashboard for:
    - `checkout.session.completed`
    - `checkout.session.async_payment_succeeded`
    - `checkout.session.async_payment_failed`
    - `checkout.session.expired`
-5. Set `STRIPE_WEBHOOK_SECRET` to the webhook signing secret (`whsec_...`).
-6. Optionally mount a persistent disk and set `ORDER_STORE_DIR=/app/data`.
-7. Rebuild the Android app with `FLIGHT_BACKEND_BASE_URL=https://<your-host>` (public non-secret URL only).
+6. Set `STRIPE_WEBHOOK_SECRET` to the webhook signing secret (`whsec_...`).
+7. Rebuild or connect the Android app with `FLIGHT_BACKEND_BASE_URL=https://<your-host>` (public non-secret URL only).
 
 ## Moving From Sandbox to Live Airline Tickets
 
