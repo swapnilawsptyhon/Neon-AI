@@ -2119,5 +2119,156 @@ test('Vercel serverless default export, read-only ./data -> /tmp fallback, GET /
   }
 });
 
+test('Per-user signed session auth, order IDOR isolation, and production 503 error messages work safely', async () => {
+  const config = makeBaseConfig({
+    NODE_ENV: 'production',
+    BACKEND_CLIENT_TOKEN: 'shared_client_token_123456',
+    AUTH_TOKEN_SECRET: 'hmac_signing_secret_at_least_32_chars_long',
+    GEMINI_API_KEY: '',
+  });
+  const stubFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes('/air/offer_requests')) {
+      return new Response(JSON.stringify({ data: { offers: [makeDuffelOfferFixture()] } }), { status: 200 });
+    }
+    if (s.includes('/v1/checkout/sessions') && init.method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          id: 'cs_test_owner_001',
+          url: 'https://checkout.stripe.com/c/pay/cs_test_owner_001',
+          expires_at: Math.floor(TEST_NOW_MS / 1000) + 1800,
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes('/v1/checkout/sessions/cs_test_owner_001') && init.method === 'GET') {
+      return new Response(
+        JSON.stringify({ id: 'cs_test_owner_001', status: 'open', payment_status: 'unpaid', amount_total: 89050, currency: 'usd' }),
+        { status: 200 }
+      );
+    }
+    return new Response('unexpected', { status: 404 });
+  };
+
+  await withServer({ config, fetchImpl: stubFetch }, async (baseUrl) => {
+    // 1. /v1/status exposes boolean auth readiness cleanly
+    const statusRes = await fetch(`${baseUrl}/v1/status`);
+    assert.equal(statusRes.status, 200);
+    const statusJson = await statusRes.json();
+    assert.equal(statusJson.auth.clientAuthRequired, true);
+    assert.equal(statusJson.auth.perUserSessionsReady, true);
+    assert.equal(statusJson.auth.adminAuthConfigured, true);
+
+    // 2. Mint per-user signed session tokens for User A and User B
+    const unauthSession = await fetch(`${baseUrl}/v1/auth/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: 'user_alice_01' }),
+    });
+    assert.equal(unauthSession.status, 401);
+
+    const mintAlice = await fetch(`${baseUrl}/v1/auth/session`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer shared_client_token_123456',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ accountId: 'user_alice_01' }),
+    });
+    assert.equal(mintAlice.status, 200);
+    const aliceSession = await mintAlice.json();
+    assert.ok(aliceSession.token.startsWith('nt1.'));
+
+    const mintBob = await fetch(`${baseUrl}/v1/auth/session`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer shared_client_token_123456',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ accountId: 'user_bob_02' }),
+    });
+    assert.equal(mintBob.status, 200);
+    const bobToken = (await mintBob.json()).token;
+
+    // 3. Mismatched X-Neon-Account-Id header against signed user token returns 403
+    const spoofAttempt = await fetch(`${baseUrl}/v1/auth/me`, {
+      headers: {
+        Authorization: `Bearer ${aliceSession.token}`,
+        'X-Neon-Account-Id': 'user_bob_02',
+      },
+    });
+    assert.equal(spoofAttempt.status, 403);
+
+    const aliceMe = await fetch(`${baseUrl}/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${aliceSession.token}` },
+    });
+    assert.equal(aliceMe.status, 200);
+    const aliceMeJson = await aliceMe.json();
+    assert.equal(aliceMeJson.authMode, 'user_token');
+    assert.equal(aliceMeJson.accountId, 'user_alice_01');
+    assert.equal(aliceMeJson.quota.dailyLimit, 20);
+
+    // 4. Production 503 preserves safe diagnostic message without exposing secrets
+    const intentUnconf = await fetch(`${baseUrl}/v1/ai/intent`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${aliceSession.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ goal: 'Plan a trip', todayIso: '2026-12-25' }),
+    });
+    assert.equal(intentUnconf.status, 503);
+    const intentErrJson = await intentUnconf.json();
+    assert.ok(intentErrJson.error.includes('GEMINI_API_KEY'));
+
+    // 5. Alice creates an order -> Bob cannot read Alice's order (403), Alice succeeds (200)
+    await fetch(`${baseUrl}/v1/flights/offers/search`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${aliceSession.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        originCode: 'SFO',
+        destCode: 'HND',
+        departureDate: '2027-02-10',
+        cabinClass: 'Economy',
+        adults: 1,
+      }),
+    });
+    const checkoutRes = await fetch(`${baseUrl}/v1/flights/checkout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${aliceSession.token}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'idor_check_key_001',
+      },
+      body: JSON.stringify({
+        offerId: 'off_test_sfo_hnd_001',
+        traveler: {
+          firstName: 'Alice',
+          lastName: 'Tester',
+          dateOfBirth: '1992-05-10',
+          email: 'alice@example.com',
+          phone: '+14155550199',
+        },
+      }),
+    });
+    assert.equal(checkoutRes.status, 201);
+    const orderId = (await checkoutRes.json()).orderId;
+
+    const bobPoll = await fetch(`${baseUrl}/v1/flights/orders/${orderId}`, {
+      headers: { Authorization: `Bearer ${bobToken}` },
+    });
+    assert.equal(bobPoll.status, 403);
+
+    const alicePoll = await fetch(`${baseUrl}/v1/flights/orders/${orderId}`, {
+      headers: { Authorization: `Bearer ${aliceSession.token}` },
+    });
+    assert.equal(alicePoll.status, 200);
+    assert.equal((await alicePoll.json()).orderId, orderId);
+  });
+});
+
 
 

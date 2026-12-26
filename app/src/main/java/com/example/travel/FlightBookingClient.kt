@@ -425,6 +425,7 @@ object FlightBookingValidator {
 class FlightBookingClient(
     private val baseUrlProvider: () -> String?,
     private val authTokenProvider: () -> String? = { null },
+    private val accountIdProvider: () -> String? = { null },
     private val transport: FlightHttpTransport = HttpsFlightTransport,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
@@ -435,6 +436,7 @@ class FlightBookingClient(
     ) : this(
         baseUrlProvider = { FlightBookingValidator.normalizeBaseUrl(rawBaseUrl) },
         authTokenProvider = { null },
+        accountIdProvider = { null },
         transport = transport,
         ioDispatcher = ioDispatcher
     )
@@ -443,7 +445,10 @@ class FlightBookingClient(
     val isConfigured: Boolean get() = baseUrl != null
 
     private fun authHeaders(): Map<String, String> =
-        com.example.net.BackendConnectionManager.authHeadersFor(authTokenProvider())
+        com.example.net.BackendConnectionManager.quotaHeadersFor(
+            token = authTokenProvider(),
+            accountId = accountIdProvider()
+        )
 
     suspend fun searchOffers(request: FlightSearchRequest): LiveFlightResult<List<LiveFlightOffer>> {
         val activeBase = baseUrl ?: return LiveFlightResult.NotConfigured(NOT_CONFIGURED_MESSAGE)

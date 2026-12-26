@@ -50,6 +50,7 @@ class BackendConnectionManagerTest {
                           "aiCouncil": { "grok": true, "claude": false, "chatgpt": true, "meta_ai": false, "gemini": true },
                           "aiIntent": { "configured": true, "model": "gemini-2.5-flash" },
                           "footballData": { "configured": true, "provider": "football-data.org", "competitions": ["PL", "CL"] },
+                          "auth": { "clientAuthRequired": true, "perUserSessionsReady": true, "adminAuthConfigured": true },
                           "readiness": { "flightBookingReady": true, "aiCouncilReadyCount": 3, "aiIntentReady": true, "footballDataReady": true }
                         }
                     """.trimIndent()
@@ -77,6 +78,9 @@ class BackendConnectionManagerTest {
         assertTrue(snapshot.readiness.footballDataReady)
         assertEquals(3, snapshot.readiness.aiCouncilReadyCount)
         assertEquals(listOf("PL", "CL"), snapshot.football.competitions)
+        assertTrue(snapshot.auth.clientAuthRequired)
+        assertTrue(snapshot.auth.perUserSessionsReady)
+        assertTrue(snapshot.auth.adminAuthConfigured)
 
         manager.clearConnection()
         assertFalse(flightsClient.isConfigured)

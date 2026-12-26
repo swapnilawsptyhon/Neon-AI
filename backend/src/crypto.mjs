@@ -125,3 +125,85 @@ export function verifyDuffelWebhookSignature({
   }
   return { valid: true };
 }
+
+const USER_SESSION_PREFIX = 'nt1';
+const ACCOUNT_ID_REGEX = /^[A-Za-z0-9_.:-]{4,128}$/;
+
+export function isValidUserAccountId(raw) {
+  return ACCOUNT_ID_REGEX.test(String(raw || '').trim());
+}
+
+/**
+ * Issues a signed stateless per-user Bearer token (`nt1.<payloadB64>.<sigB64>`)
+ * using HMAC-SHA256 over base64url JSON claims `{ sub, iat, exp }`.
+ */
+export function signUserSessionToken({
+  accountId,
+  secret,
+  nowMs = Date.now(),
+  ttlSeconds = 86_400,
+}) {
+  const cleanSub = String(accountId || '').trim();
+  const cleanSecret = String(secret || '').trim();
+  if (!isValidUserAccountId(cleanSub)) {
+    throw new Error('accountId must be 4-128 safe characters.');
+  }
+  if (!cleanSecret || cleanSecret.length < 16) {
+    throw new Error('AUTH_TOKEN_SECRET must be at least 16 characters.');
+  }
+  const safeTtl = Math.max(60, Math.min(Number(ttlSeconds) || 86_400, 30 * 86_400));
+  const iat = Math.floor(nowMs / 1000);
+  const exp = iat + safeTtl;
+  const payloadB64 = Buffer.from(JSON.stringify({ sub: cleanSub, iat, exp }), 'utf8').toString('base64url');
+  const signingInput = `${USER_SESSION_PREFIX}.${payloadB64}`;
+  const sigB64 = crypto
+    .createHmac('sha256', `neon_auth_v1:${cleanSecret}`)
+    .update(signingInput, 'utf8')
+    .digest('base64url');
+  return {
+    token: `${signingInput}.${sigB64}`,
+    accountId: cleanSub,
+    expiresAtIso: new Date(exp * 1000).toISOString(),
+    expiresInSeconds: safeTtl,
+  };
+}
+
+export function verifyUserSessionToken({ token, secret, nowMs = Date.now() }) {
+  const cleanToken = String(token || '').trim();
+  const cleanSecret = String(secret || '').trim();
+  if (!cleanSecret) {
+    return { valid: false, reason: 'Per-user session authentication is not configured.' };
+  }
+  const parts = cleanToken.split('.');
+  if (parts.length !== 3 || parts[0] !== USER_SESSION_PREFIX || !parts[1] || !parts[2]) {
+    return { valid: false, reason: 'Malformed user session token.' };
+  }
+  const signingInput = `${parts[0]}.${parts[1]}`;
+  const expectedSig = crypto
+    .createHmac('sha256', `neon_auth_v1:${cleanSecret}`)
+    .update(signingInput, 'utf8')
+    .digest('base64url');
+  if (!constantTimeEqualString(parts[2], expectedSig)) {
+    return { valid: false, reason: 'Invalid user session signature.' };
+  }
+  let claims;
+  try {
+    claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  } catch {
+    return { valid: false, reason: 'Malformed user session claims.' };
+  }
+  const sub = String(claims?.sub || '').trim();
+  const exp = Number(claims?.exp);
+  if (!isValidUserAccountId(sub) || !Number.isFinite(exp)) {
+    return { valid: false, reason: 'Invalid user session claims.' };
+  }
+  const nowSec = Math.floor(nowMs / 1000);
+  if (exp <= nowSec) {
+    return { valid: false, reason: 'User session token expired.' };
+  }
+  return {
+    valid: true,
+    accountId: sub,
+    expiresAtIso: new Date(exp * 1000).toISOString(),
+  };
+}

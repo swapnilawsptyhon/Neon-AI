@@ -10,12 +10,15 @@ import { loadConfig } from './config.mjs';
 import {
   constantTimeEqualString,
   generateOrderId,
+  isValidUserAccountId,
+  signUserSessionToken,
   verifyDuffelWebhookSignature,
   verifyStripeWebhookSignature,
+  verifyUserSessionToken,
 } from './crypto.mjs';
 import { createDuffelClient, getCarrierCheckInUrl, toPublicOffer } from './duffel.mjs';
 import { createFootballDataClient, FOOTBALL_COMPETITIONS } from './footballData.mjs';
-import { createQuotaStore } from './quota.mjs';
+import { createQuotaStore, normalizeQuotaSubject } from './quota.mjs';
 import { createSecretStore } from './secretStore.mjs';
 import { renderSetupPage } from './setupPage.mjs';
 import { createOrderStore } from './store.mjs';
@@ -395,11 +398,40 @@ export function createRequestHandler({
   const inFlightCheckoutKeys = new Set();
 
   function resolveQuotaSubject(req, clientIp, body = null) {
+    if (req.authContext?.mode === 'user_token') {
+      const bodyAccount = String(body?.accountId || '').trim();
+      if (bodyAccount && bodyAccount !== req.authContext.accountId) {
+        const err = new Error('Account identity mismatch.');
+        err.statusCode = 403;
+        throw err;
+      }
+      return req.authContext.accountId;
+    }
     const headerSubject = String(req.headers['x-neon-account-id'] || '').trim();
     const bodySubject = String(body?.accountId || '').trim();
     const chosen = headerSubject || bodySubject;
     if (chosen) return chosen.slice(0, 128);
     return `ip:${clientIp}`;
+  }
+
+  function resolveExplicitOwnerSubject(req) {
+    if (req.authContext?.mode === 'user_token') {
+      return normalizeQuotaSubject(req.authContext.accountId);
+    }
+    const headerAccount = String(req.headers['x-neon-account-id'] || '').trim();
+    return headerAccount ? normalizeQuotaSubject(headerAccount.slice(0, 128)) : '';
+  }
+
+  function canAccessOrder(req, order) {
+    if (!order?.ownerSubject) return true;
+    const callerOwner = resolveExplicitOwnerSubject(req);
+    if (req.authContext?.mode === 'user_token') {
+      return callerOwner === order.ownerSubject;
+    }
+    if (callerOwner) {
+      return callerOwner === order.ownerSubject;
+    }
+    return true;
   }
 
   function resolveQuotaRequestId(req, body = null) {
@@ -452,13 +484,39 @@ export function createRequestHandler({
   }
 
   function requireClientAuth(req, res, activeConfig) {
-    if (!activeConfig.backendClientToken) return true;
     const token = extractBearerToken(req);
-    if (!constantTimeEqualString(token, activeConfig.backendClientToken)) {
-      sendJson(res, 401, { error: 'Unauthorized client token.' });
-      return false;
+    if (activeConfig.backendClientToken && constantTimeEqualString(token, activeConfig.backendClientToken)) {
+      req.authContext = { mode: 'shared_token', accountId: '' };
+      return true;
     }
-    return true;
+    if (token && token.startsWith('nt1.')) {
+      const verified = verifyUserSessionToken({
+        token,
+        secret: activeConfig.authTokenSecret,
+        nowMs: now(),
+      });
+      if (!verified.valid) {
+        sendJson(res, 401, { error: verified.reason || 'Invalid user session token.' });
+        return false;
+      }
+      const headerAccount = String(req.headers['x-neon-account-id'] || '').trim();
+      if (headerAccount && headerAccount !== verified.accountId) {
+        sendJson(res, 403, { error: 'Account identity mismatch.' });
+        return false;
+      }
+      req.authContext = {
+        mode: 'user_token',
+        accountId: verified.accountId,
+        expiresAtIso: verified.expiresAtIso,
+      };
+      return true;
+    }
+    if (!activeConfig.backendClientToken) {
+      req.authContext = { mode: 'open', accountId: '' };
+      return true;
+    }
+    sendJson(res, 401, { error: 'Unauthorized client token.' });
+    return false;
   }
 
   function requireAdminAuth(req, res, activeConfig) {
@@ -912,6 +970,11 @@ export function createRequestHandler({
           uptimeSeconds: Math.max(0, Math.floor((now() - startedAtMs) / 1000)),
           serverTimeIso: new Date(now()).toISOString(),
           vaultState: secretStore ? secretStore.getVaultState() : 'disabled',
+          auth: {
+            clientAuthRequired: Boolean(activeConfig.backendClientToken),
+            perUserSessionsReady: Boolean(activeConfig.authTokenSecret),
+            adminAuthConfigured: Boolean(activeConfig.adminApiToken),
+          },
           flights: {
             duffelConfigured: services.duffel.isConfigured,
             stripeConfigured: services.stripe.isConfigured,
@@ -1052,6 +1115,48 @@ export function createRequestHandler({
         return sendJson(res, 429, { error: 'Too many requests. Please slow down and try again.' });
       }
 
+      // Per-user signed session issuance & inspection
+      if (req.method === 'POST' && pathname === '/v1/auth/session') {
+        if (!allowAuthRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many session requests. Please wait a minute.' });
+        }
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const requestedAccount = String(req.headers['x-neon-account-id'] || body?.accountId || '').trim();
+        if (!isValidUserAccountId(requestedAccount)) {
+          return sendJson(res, 400, { error: 'accountId must be 4-128 safe characters.' });
+        }
+        if (req.authContext?.mode === 'user_token' && requestedAccount !== req.authContext.accountId) {
+          return sendJson(res, 403, { error: 'Account identity mismatch.' });
+        }
+        if (!activeConfig.authTokenSecret || activeConfig.authTokenSecret.length < 16) {
+          return sendJson(res, 503, {
+            error: 'Per-user session tokens require AUTH_TOKEN_SECRET (min 16 chars) on the server.',
+          });
+        }
+        const issued = signUserSessionToken({
+          accountId: requestedAccount,
+          secret: activeConfig.authTokenSecret,
+          nowMs: now(),
+          ttlSeconds: body?.ttlSeconds,
+        });
+        return sendJson(res, 200, { ok: true, tokenType: 'Bearer', ...issued });
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/auth/me') {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const subject = resolveQuotaSubject(req, clientIp);
+        const quota = activeQuotaStore.getStatus(subject);
+        return sendJson(res, 200, {
+          ok: true,
+          authMode: req.authContext?.mode || 'open',
+          accountId: req.authContext?.accountId || null,
+          expiresAtIso: req.authContext?.expiresAtIso || null,
+          quota,
+        });
+      }
+
       // 1) Live flight offer search (short-TTL cache reduces duplicate upstream calls)
       if (req.method === 'POST' && pathname === '/v1/flights/offers/search') {
         if (!requireClientAuth(req, res, activeConfig)) return;
@@ -1142,10 +1247,12 @@ export function createRequestHandler({
             return sendJson(res, 409, { error: 'Could not recover this checkout. Contact support before starting another payment.' });
           }
           if (!order) {
+            const ownerSubject = resolveExplicitOwnerSubject(req);
             order = {
               orderId: generateOrderId(),
               offerId: offer.offerId,
               idempotencyKey: key || '',
+              ownerSubject,
               status: 'CHECKOUT_CREATING',
               amountCents: offer.totalAmountCents,
               amountPaidCents: 0,
@@ -1214,6 +1321,9 @@ export function createRequestHandler({
         if (!orderId || !isValidOrderId(orderId)) return sendJson(res, 400, { error: 'Invalid order identifier.' });
         let order = activeStore.getOrder(orderId);
         if (!order) return sendJson(res, 404, { error: 'Flight order not found.' });
+        if (!canAccessOrder(req, order)) {
+          return sendJson(res, 403, { error: 'You are not authorized to access this flight order.' });
+        }
         if (order.status === 'PENDING_PAYMENT') {
           order = await reconcileOrderWithStripe(order, services);
         }
@@ -1416,10 +1526,15 @@ export function createRequestHandler({
         Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode <= 599
           ? err.statusCode
           : 500;
+      const rawMessage = String(err?.message || 'Unexpected server error.');
+      const redactedMessage = rawMessage.replace(
+        /(?:sk_live_|sk_test_|rk_live_|rk_test_|duffel_live_|duffel_test_|whsec_|xai-|AIza|sk-|ghp_|gsk_)[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{16,}/g,
+        '[REDACTED]'
+      );
       const safeMessage =
-        status >= 500 && activeConfig.nodeEnv === 'production'
+        status === 500 && activeConfig.nodeEnv === 'production'
           ? 'Internal server error.'
-          : err?.message || 'Unexpected server error.';
+          : redactedMessage;
       return sendJson(res, status, { error: safeMessage });
     }
   }

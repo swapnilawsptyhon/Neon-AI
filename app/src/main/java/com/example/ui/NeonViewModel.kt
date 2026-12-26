@@ -116,7 +116,8 @@ class NeonViewModel(
 
     private val flightBookingClient: FlightBookingClient = flightBookingClient ?: FlightBookingClient(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
-        authTokenProvider = { backendConnectionManager.currentAuthToken() }
+        authTokenProvider = { backendConnectionManager.currentAuthToken() },
+        accountIdProvider = { this@NeonViewModel.quotaDelegate.currentAccountId() }
     )
     private val aiCouncilClient: AiCouncilClient = aiCouncilClient ?: AiCouncilClient(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },

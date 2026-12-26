@@ -14,6 +14,7 @@ export const SECRET_DEFINITIONS = Object.freeze([
   { key: 'APP_RETURN_SCHEME', label: 'App Return Deep Link', group: 'Server & Security', isSecret: false, placeholder: 'neonai://flights/return' },
   { key: 'CORS_ALLOWED_ORIGINS', label: 'Allowed Web Origins (comma-separated)', group: 'Server & Security', isSecret: false, placeholder: 'https://app.yourdomain.com' },
   { key: 'BACKEND_CLIENT_TOKEN', label: 'Optional Client Bearer Token', group: 'Server & Security', isSecret: true, placeholder: 'Leave blank to allow app without extra token' },
+  { key: 'AUTH_TOKEN_SECRET', label: 'Per-User Session Signing Secret', group: 'Server & Security', isSecret: true, placeholder: 'Optional HMAC secret for signed user tokens' },
   { key: 'DUFFEL_ACCESS_TOKEN', label: 'Duffel Access Token', group: 'Duffel Flights', isSecret: true, placeholder: 'duffel_live_... or duffel_test_...' },
   { key: 'DUFFEL_WEBHOOK_SECRET', label: 'Duffel Webhook Secret', group: 'Duffel Flights', isSecret: true, placeholder: 'Optional webhook signing secret' },
   { key: 'STRIPE_SECRET_KEY', label: 'Stripe Secret Key', group: 'Stripe Checkout', isSecret: true, placeholder: 'sk_live_... or sk_test_...' },

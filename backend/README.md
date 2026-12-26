@@ -6,7 +6,9 @@ Zero-dependency **Node.js 22+** HTTPS backend matching the Android `FlightBookin
 
 | Method & Path | Auth | Purpose |
 | --- | --- | --- |
-| `GET /health` (`GET /v1/status`) | Public | Health check & boolean config flags (never exposes secrets) |
+| `GET /health` (`GET /v1/status`, `GET /`) | Public | Health check & boolean config flags (never exposes secrets) |
+| `POST /v1/auth/session` | Optional Client Bearer | Issues an HMAC-SHA256 per-user signed Bearer token (`nt1.*`) when `AUTH_TOKEN_SECRET` is configured |
+| `GET /v1/auth/me` | Client / User Bearer | Returns authenticated mode, bound `accountId`, and live Free Plan quota snapshot |
 | `POST /v1/flights/offers/search` | Optional Bearer | Live Duffel offer search normalized for Neon AI |
 | `POST /v1/flights/checkout` | Optional Bearer | Verifies authoritative Duffel fare and creates a Stripe Checkout URL (`Idempotency-Key` supported) |
 | `GET /v1/flights/orders/:orderId` | Optional Bearer | Returns order status, PNR, e-ticket, and safe check-in URL (scrubs DOB/email/phone) |

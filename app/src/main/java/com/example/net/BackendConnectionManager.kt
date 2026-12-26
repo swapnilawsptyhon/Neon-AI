@@ -36,6 +36,12 @@ data class BackendReadiness(
     val freePlanQuotaReady: Boolean = true
 )
 
+data class BackendAuthStatus(
+    val clientAuthRequired: Boolean = false,
+    val perUserSessionsReady: Boolean = false,
+    val adminAuthConfigured: Boolean = false
+)
+
 data class BackendStatusSnapshot(
     val ok: Boolean,
     val service: String,
@@ -49,7 +55,8 @@ data class BackendStatusSnapshot(
     val aiIntentConfigured: Boolean,
     val aiIntentModel: String,
     val football: BackendFootballStatus,
-    val readiness: BackendReadiness
+    val readiness: BackendReadiness,
+    val auth: BackendAuthStatus = BackendAuthStatus()
 )
 
 sealed interface BackendStatusUiState {
@@ -248,6 +255,13 @@ class BackendConnectionManager(
                 freePlanQuotaReady = readinessObj.optBoolean("freePlanQuotaReady", true)
             )
 
+            val authObj = root.optJSONObject("auth") ?: JSONObject()
+            val authStatus = BackendAuthStatus(
+                clientAuthRequired = authObj.optBoolean("clientAuthRequired", flights.clientAuthEnabled),
+                perUserSessionsReady = authObj.optBoolean("perUserSessionsReady", false),
+                adminAuthConfigured = authObj.optBoolean("adminAuthConfigured", false)
+            )
+
             BackendStatusSnapshot(
                 ok = root.optBoolean("ok", false),
                 service = root.optString("service", "neon-ai-backend").trim(),
@@ -265,7 +279,8 @@ class BackendConnectionManager(
                     provider = footballObj.optString("provider", "football-data.org").trim(),
                     competitions = competitions
                 ),
-                readiness = readiness
+                readiness = readiness,
+                auth = authStatus
             )
         }.getOrNull()
     }
