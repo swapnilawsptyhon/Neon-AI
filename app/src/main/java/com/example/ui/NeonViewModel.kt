@@ -50,6 +50,9 @@ import com.example.net.BackendConnectionManager
 import com.example.net.BackendStatusUiState
 import com.example.preferences.LocalPreferencesDelegate
 import com.example.preferences.NeonPreferencesStore
+import com.example.quota.HttpQuotaBackendClient
+import com.example.quota.NeonQuotaDelegate
+import com.example.quota.NeonQuotaState
 import com.example.travel.AirlineDirectory
 import com.example.travel.FlightBookingCallbacks
 import com.example.travel.FlightBookingClient
@@ -70,6 +73,7 @@ import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.content
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -79,6 +83,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -97,8 +102,17 @@ class NeonViewModel(
     flightBookingClient: FlightBookingClient? = null,
     aiCouncilClient: AiCouncilClient? = null,
     agentIntentClient: AgentIntentClient? = null,
-    val backendConnectionManager: BackendConnectionManager = BackendConnectionManager()
+    val backendConnectionManager: BackendConnectionManager = BackendConnectionManager(),
+    quotaDelegate: NeonQuotaDelegate? = null
 ) : ViewModel() {
+
+    val quotaDelegate: NeonQuotaDelegate = quotaDelegate ?: NeonQuotaDelegate(
+        backendClient = HttpQuotaBackendClient(
+            baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
+            authTokenProvider = { backendConnectionManager.currentAuthToken() }
+        )
+    )
+    val quotaState: StateFlow<NeonQuotaState> = this.quotaDelegate.quotaState
 
     private val flightBookingClient: FlightBookingClient = flightBookingClient ?: FlightBookingClient(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
@@ -106,11 +120,13 @@ class NeonViewModel(
     )
     private val aiCouncilClient: AiCouncilClient = aiCouncilClient ?: AiCouncilClient(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
-        authTokenProvider = { backendConnectionManager.currentAuthToken() }
+        authTokenProvider = { backendConnectionManager.currentAuthToken() },
+        accountIdProvider = { this@NeonViewModel.quotaDelegate.currentAccountId() }
     )
     private val agentIntentClient: AgentIntentClient = agentIntentClient ?: AgentIntentClient(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
-        authTokenProvider = { backendConnectionManager.currentAuthToken() }
+        authTokenProvider = { backendConnectionManager.currentAuthToken() },
+        accountIdProvider = { this@NeonViewModel.quotaDelegate.currentAccountId() }
     )
     val footballDataClient: FootballDataClient = FootballDataClient(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
@@ -190,7 +206,29 @@ class NeonViewModel(
                 )
             },
             logWarning = { msg -> Log.w(TAG, msg) },
-            logError = { msg, err -> Log.e(TAG, msg, err) }
+            logError = { msg, err -> Log.e(TAG, msg, err) },
+            authorizeQuotaRequest = { requestId, module -> authorizeSharedAiRequest(module, requestId) },
+            releaseQuotaRequest = ::releaseSharedAiRequest,
+            classifyBackendIntentWithRequest = { goal, memories, todayIso, requestId ->
+                if (this@NeonViewModel.agentIntentClient.isConfigured) {
+                    this@NeonViewModel.agentIntentClient.classifyIntent(
+                        goal = goal,
+                        enabledMemories = memories,
+                        todayIso = todayIso,
+                        requestId = requestId
+                    )
+                } else {
+                    null
+                }
+            },
+            runResearchCouncilWithRequest = { topic, requestId ->
+                val result = this@NeonViewModel.aiCouncilClient.askAllPlatforms(
+                    prompt = topic,
+                    requestId = requestId
+                )
+                _aiCouncilState.value = result
+                result
+            }
         )
     )
     val activeAgentRun: StateFlow<AgentRun?> = agentRunnerDelegate.activeAgentRun
@@ -230,11 +268,17 @@ class NeonViewModel(
     private val _telemetryEvents = MutableStateFlow<List<TelemetryEvent>>(emptyList())
     val telemetryEvents: StateFlow<List<TelemetryEvent>> = _telemetryEvents.asStateFlow()
 
-    private val _membershipTier = MutableStateFlow(NeonMembershipTier.FREE)
+    private val _membershipTier = MutableStateFlow(this.quotaDelegate.quotaState.value.tier)
     val membershipTier: StateFlow<NeonMembershipTier> = _membershipTier.asStateFlow()
 
-    private val _freePromptsUsed = MutableStateFlow(0)
+    private val _freePromptsUsed = MutableStateFlow(this.quotaDelegate.quotaState.value.usedToday)
     val freePromptsUsed: StateFlow<Int> = _freePromptsUsed.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            this@NeonViewModel.quotaDelegate.quotaState.collect(::syncQuotaMirrors)
+        }
+    }
 
     private val _savedCards = MutableStateFlow<List<SavedCard>>(emptyList())
     val savedCards: StateFlow<List<SavedCard>> = _savedCards.asStateFlow()
@@ -445,10 +489,14 @@ class NeonViewModel(
         val app = context.applicationContext
         if (appContext === app && backgroundObserverJob?.isActive == true) {
             syncBackgroundTasks()
+            syncQuotaStatus()
             return
         }
         appContext = app
-        if (preferencesDelegate.attachStore(NeonPreferencesStore(app))) {
+        val prefsStore = NeonPreferencesStore(app)
+        quotaDelegate.attachStore(prefsStore)
+        syncQuotaMirrors(quotaDelegate.quotaState.value)
+        if (preferencesDelegate.attachStore(prefsStore)) {
             preferencesDelegate.loadBackendBaseUrl()?.let { savedUrl ->
                 backendConnectionManager.setBaseUrl(savedUrl)
             }
@@ -482,12 +530,45 @@ class NeonViewModel(
     fun disconnectBackend() {
         backendConnectionManager.clearConnection()
         preferencesDelegate.saveBackendBaseUrl(null)
+        syncQuotaStatus()
     }
 
     fun refreshBackendStatus() {
         viewModelScope.launch {
             backendConnectionManager.checkStatus()
+            quotaDelegate.syncFromServer()
         }
+    }
+
+    fun syncQuotaStatus() {
+        viewModelScope.launch {
+            quotaDelegate.syncFromServer()
+        }
+    }
+
+    suspend fun authorizeSharedAiRequest(module: String, requestId: String): String? {
+        val auth = quotaDelegate.authorizeRequest(module = module, requestId = requestId)
+        syncQuotaMirrors(auth.state)
+        return if (auth.allowed) null else auth.errorMessage
+            ?: NeonQuotaDelegate.buildLimitReachedMessage(
+                auth.state.dailyLimit ?: NeonQuotaState.DEFAULT_FREE_DAILY_LIMIT,
+                auth.state
+            )
+    }
+
+    suspend fun releaseSharedAiRequest(requestId: String) {
+        val next = quotaDelegate.releaseRequest(requestId)
+        syncQuotaMirrors(next)
+    }
+
+    private fun syncQuotaMirrors(state: NeonQuotaState) {
+        _membershipTier.value = state.tier
+        _freePromptsUsed.value = state.usedToday
+    }
+
+    internal fun setQuotaUsageForTest(used: Int, tier: NeonMembershipTier = _membershipTier.value) {
+        quotaDelegate.setLocalUsageForTest(used, tier)
+        syncQuotaMirrors(quotaDelegate.quotaState.value)
     }
 
     fun setDarkTheme(dark: Boolean) = preferencesDelegate.setDarkTheme(dark)
@@ -671,9 +752,12 @@ class NeonViewModel(
                                 _messages.value = _messages.value + assistantMessage
                                 _chatStreamState.value = ChatStreamState.Idle
                                 _lastFailedPrompt.value = null
-                                if (task.membershipTier == NeonMembershipTier.FREE) {
-                                    _freePromptsUsed.value = _freePromptsUsed.value + 1
-                                }
+                                syncQuotaMirrors(
+                                    quotaDelegate.recordCompletedExternalTaskImmediate(
+                                        requestId = task.id,
+                                        tierAtLaunch = task.membershipTier
+                                    )
+                                )
                                 val personaTitle = NeonPersona.entries
                                     .firstOrNull { it.id == task.personaId }?.title ?: "Neon AI"
                                 recordTelemetry(
@@ -684,8 +768,11 @@ class NeonViewModel(
                                     latencyMs = task.latencyMs,
                                     pipelineTrace = task.pipelineTrace
                                 )
+                            } else if (replyText.isBlank()) {
+                                viewModelScope.launch { releaseSharedAiRequest(task.id) }
                             }
                         } else {
+                            viewModelScope.launch { releaseSharedAiRequest(task.id) }
                             _chatStreamState.value = ChatStreamState.Error(
                                 message = task.errorMessage ?: "Neon AI background task failed."
                             )
@@ -700,9 +787,12 @@ class NeonViewModel(
                                     _labPrompt.value = task.prompt
                                 }
                                 _labUiState.value = LabUiState.Success(blueprint)
-                                if (task.membershipTier == NeonMembershipTier.FREE) {
-                                    _freePromptsUsed.value = _freePromptsUsed.value + 1
-                                }
+                                syncQuotaMirrors(
+                                    quotaDelegate.recordCompletedExternalTaskImmediate(
+                                        requestId = task.id,
+                                        tierAtLaunch = task.membershipTier
+                                    )
+                                )
                                 recordTelemetry(
                                     feature = "Prompt Lab (Background JSON)",
                                     engineUsed = task.activeEngine,
@@ -711,8 +801,11 @@ class NeonViewModel(
                                     latencyMs = task.latencyMs,
                                     pipelineTrace = task.pipelineTrace
                                 )
+                            } else {
+                                viewModelScope.launch { releaseSharedAiRequest(task.id) }
                             }
                         } else {
+                            viewModelScope.launch { releaseSharedAiRequest(task.id) }
                             _labUiState.value = LabUiState.Error(
                                 task.errorMessage ?: "Background blueprint synthesis failed."
                             )
@@ -732,9 +825,12 @@ class NeonViewModel(
                                 latencyMs = task.latencyMs,
                                 pipelineTrace = task.pipelineTrace
                             )
-                            if (task.membershipTier == NeonMembershipTier.FREE) {
-                                _freePromptsUsed.value = _freePromptsUsed.value + 1
-                            }
+                            syncQuotaMirrors(
+                                quotaDelegate.recordCompletedExternalTaskImmediate(
+                                    requestId = task.id,
+                                    tierAtLaunch = task.membershipTier
+                                )
+                            )
                             recordTelemetry(
                                 feature = "Neon Shop Concierge (Background)",
                                 engineUsed = task.activeEngine,
@@ -744,6 +840,7 @@ class NeonViewModel(
                                 pipelineTrace = task.pipelineTrace
                             )
                         } else {
+                            viewModelScope.launch { releaseSharedAiRequest(task.id) }
                             _shopperState.value = NeonShopperState.Error(
                                 task.errorMessage ?: "Neon Shopper background task failed."
                             )
@@ -764,10 +861,7 @@ class NeonViewModel(
         _selectedTab.value = StudioTab.SHOP
     }
 
-    fun isFreeLimitReached(): Boolean {
-        val limit = _membershipTier.value.freeRequestLimit ?: return false
-        return _freePromptsUsed.value >= limit
-    }
+    fun isFreeLimitReached(): Boolean = quotaDelegate.isFreeLimitReached()
 
     fun selectPersona(persona: NeonPersona) {
         _selectedPersona.value = persona
@@ -869,9 +963,24 @@ class NeonViewModel(
         val pdfBytes = attachedDoc?.pdfBytes
         _lastFailedPrompt.value = baseUserDisplay to imageBitmap
 
+        val activePersona = _selectedPersona.value
+        val activeRouting = _routingMode.value
+        val activeTier = _membershipTier.value
+        if (isFreeLimitReached()) {
+            _chatStreamState.value = ChatStreamState.Error(
+                message = NeonQuotaDelegate.buildLimitReachedMessage(
+                    activeTier.freeRequestLimit ?: NeonQuotaState.DEFAULT_FREE_DAILY_LIMIT,
+                    quotaDelegate.quotaState.value
+                ),
+                canRetry = false
+            )
+            return
+        }
+
+        val optimisticMsgId = UUID.randomUUID().toString()
         if (!isRetry) {
             val userMessage = ChatMessage(
-                id = UUID.randomUUID().toString(),
+                id = optimisticMsgId,
                 isUser = true,
                 text = baseUserDisplay,
                 imageUri = imageUri,
@@ -884,61 +993,66 @@ class NeonViewModel(
         clearAttachedImage()
         clearAttachedDocument()
 
-        val activePersona = _selectedPersona.value
-        val activeRouting = _routingMode.value
-        val activeTier = _membershipTier.value
-        if (isFreeLimitReached()) {
-            _chatStreamState.value = ChatStreamState.Error(
-                message = "Limited non-member quota reached (${activeTier.freeRequestLimit}/${activeTier.freeRequestLimit}). Pay the $2.99 Member Pass in Neon Shop for full Gemini 4 Neon & Hydrogen access.",
-                canRetry = false
-            )
-            return
-        }
-
         val contextualPrompt = composePromptWithContext(effectivePrompt)
         val ctx = appContext
-        // PDF binary payloads run directly in foreground streaming (never serialized into WorkManager/SharedPreferences).
-        if (ctx != null && _backgroundExecutionEnabled.value && pdfBytes == null) {
-            val taskId = NeonAiWorker.newTaskId()
-            if (!isRetry) {
-                val updatedList = _messages.value.toMutableList()
-                if (updatedList.isNotEmpty() && updatedList.last().isUser && updatedList.last().text == baseUserDisplay) {
-                    val lastUser = updatedList.removeAt(updatedList.lastIndex)
-                    updatedList.add(lastUser.copy(id = "user_$taskId"))
-                    _messages.value = updatedList
-                }
-            }
-            val initialEngine = if (activeRouting == RoutingMode.TURBO_BACKUP) {
-                EngineUsed.GEMINI_4_HYDROGEN
-            } else {
-                EngineUsed.GEMINI_4_NEON
-            }
-            _chatStreamState.value = ChatStreamState.Connecting(initialEngine)
-            NeonAiWorker.enqueueTask(
-                context = ctx,
-                record = BackgroundTaskRecord(
-                    id = taskId,
-                    type = BackgroundTaskType.CHAT,
-                    prompt = contextualPrompt,
-                    personaId = activePersona.id,
-                    routingMode = activeRouting,
-                    membershipTier = activeTier,
-                    historyTurns = chatHistoryTurns.toList()
-                ),
-                attachedBitmap = imageBitmap
-            )
-            return
-        }
-
         val initialEngine = if (activeRouting == RoutingMode.TURBO_BACKUP) {
             EngineUsed.GEMINI_4_HYDROGEN
         } else {
             EngineUsed.GEMINI_4_NEON
         }
+
+        // PDF binary payloads run directly in foreground streaming (never serialized into WorkManager/SharedPreferences).
+        if (ctx != null && _backgroundExecutionEnabled.value && pdfBytes == null) {
+            val taskId = NeonAiWorker.newTaskId()
+            _chatStreamState.value = ChatStreamState.Connecting(initialEngine)
+            viewModelScope.launch {
+                val denyMessage = authorizeSharedAiRequest("chat", taskId)
+                if (denyMessage != null) {
+                    if (!isRetry) {
+                        _messages.value = _messages.value.filterNot { it.id == optimisticMsgId }
+                    }
+                    _chatStreamState.value = ChatStreamState.Error(message = denyMessage, canRetry = false)
+                    return@launch
+                }
+                if (!isRetry) {
+                    _messages.value = _messages.value.map {
+                        if (it.id == optimisticMsgId) it.copy(id = "user_$taskId") else it
+                    }
+                }
+                NeonAiWorker.enqueueTask(
+                    context = ctx,
+                    record = BackgroundTaskRecord(
+                        id = taskId,
+                        type = BackgroundTaskType.CHAT,
+                        prompt = contextualPrompt,
+                        personaId = activePersona.id,
+                        routingMode = activeRouting,
+                        membershipTier = activeTier,
+                        historyTurns = chatHistoryTurns.toList()
+                    ),
+                    attachedBitmap = imageBitmap
+                )
+            }
+            return
+        }
+
         _chatStreamState.value = ChatStreamState.Connecting(initialEngine, PipelineStage.RESEARCHING)
+        val requestId = "chat_${UUID.randomUUID().toString().take(12)}"
 
         viewModelScope.launch {
+            var quotaReserved = false
+            var completed = false
             try {
+                val denyMessage = authorizeSharedAiRequest("chat", requestId)
+                if (denyMessage != null) {
+                    if (!isRetry) {
+                        _messages.value = _messages.value.filterNot { it.id == optimisticMsgId }
+                    }
+                    _chatStreamState.value = ChatStreamState.Error(message = denyMessage, canRetry = false)
+                    return@launch
+                }
+                quotaReserved = true
+
                 var latestFailoverReason: String? = null
                 val triResult = pipeline.executeFullPipeline(
                     userRequest = contextualPrompt,
@@ -987,10 +1101,12 @@ class NeonViewModel(
 
                 val replyText = triResult.value
                 if (replyText.isBlank()) {
+                    releaseSharedAiRequest(requestId)
                     _chatStreamState.value = ChatStreamState.Error("Neon AI returned an empty response.")
                     return@launch
                 }
 
+                completed = true
                 // Append clean turn to bounded multi-turn history after successful completion
                 appendConversationTurn(
                     userText = effectivePrompt,
@@ -1012,9 +1128,6 @@ class NeonViewModel(
                 _messages.value = _messages.value + assistantMessage
                 _chatStreamState.value = ChatStreamState.Idle
                 _lastFailedPrompt.value = null
-                if (activeTier == NeonMembershipTier.FREE) {
-                    _freePromptsUsed.value = _freePromptsUsed.value + 1
-                }
 
                 recordTelemetry(
                     feature = "Studio Chat (${activePersona.title})",
@@ -1025,13 +1138,18 @@ class NeonViewModel(
                     pipelineTrace = triResult.trace
                 )
             } catch (e: TimeoutCancellationException) {
+                if (quotaReserved && !completed) releaseSharedAiRequest(requestId)
                 Log.e(TAG, "Chat generation timed out after Gemini 4 Hydrogen backup attempt", e)
                 _chatStreamState.value = ChatStreamState.Error(
                     "Both Gemini 4 Neon and Gemini 4 Hydrogen timed out. Check connection and retry."
                 )
             } catch (e: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) { releaseSharedAiRequest(requestId) }
+                }
                 throw e
             } catch (e: Exception) {
+                if (quotaReserved && !completed) releaseSharedAiRequest(requestId)
                 Log.e(TAG, "Chat generation failed", e)
                 _chatStreamState.value = ChatStreamState.Error(
                     e.localizedMessage ?: "Neon AI encountered an unexpected error."
@@ -1055,7 +1173,10 @@ class NeonViewModel(
         val activeTier = _membershipTier.value
         if (isFreeLimitReached()) {
             _labUiState.value = LabUiState.Error(
-                "Limited non-member quota reached (${activeTier.freeRequestLimit}/${activeTier.freeRequestLimit}). Unlock full Prompt Lab access in Neon Shop for $2.99."
+                NeonQuotaDelegate.buildLimitReachedMessage(
+                    activeTier.freeRequestLimit ?: NeonQuotaState.DEFAULT_FREE_DAILY_LIMIT,
+                    quotaDelegate.quotaState.value
+                )
             )
             return
         }
@@ -1063,22 +1184,39 @@ class NeonViewModel(
 
         val ctx = appContext
         if (ctx != null && _backgroundExecutionEnabled.value) {
-            NeonAiWorker.enqueueTask(
-                context = ctx,
-                record = BackgroundTaskRecord(
-                    id = NeonAiWorker.newTaskId(),
-                    type = BackgroundTaskType.BLUEPRINT,
-                    prompt = topic,
-                    personaId = _selectedPersona.value.id,
-                    routingMode = activeRouting,
-                    membershipTier = activeTier
+            val taskId = NeonAiWorker.newTaskId()
+            viewModelScope.launch {
+                val denyMessage = authorizeSharedAiRequest("coding", taskId)
+                if (denyMessage != null) {
+                    _labUiState.value = LabUiState.Error(denyMessage)
+                    return@launch
+                }
+                NeonAiWorker.enqueueTask(
+                    context = ctx,
+                    record = BackgroundTaskRecord(
+                        id = taskId,
+                        type = BackgroundTaskType.BLUEPRINT,
+                        prompt = topic,
+                        personaId = _selectedPersona.value.id,
+                        routingMode = activeRouting,
+                        membershipTier = activeTier
+                    )
                 )
-            )
+            }
             return
         }
 
+        val requestId = "lab_${UUID.randomUUID().toString().take(12)}"
         viewModelScope.launch {
+            var quotaReserved = false
+            var completed = false
             try {
+                val denyMessage = authorizeSharedAiRequest("coding", requestId)
+                if (denyMessage != null) {
+                    _labUiState.value = LabUiState.Error(denyMessage)
+                    return@launch
+                }
+                quotaReserved = true
                 val triResult = pipeline.executeFullPipeline(
                     userRequest = topic,
                     taskContext = "Structured JSON Blueprint",
@@ -1102,12 +1240,10 @@ class NeonViewModel(
                         )
                     }
                 )
+                completed = true
                 _labUiState.value = LabUiState.Success(
                     triResult.value.copy(latencyMs = triResult.totalLatencyMs)
                 )
-                if (activeTier == NeonMembershipTier.FREE) {
-                    _freePromptsUsed.value = _freePromptsUsed.value + 1
-                }
                 recordTelemetry(
                     feature = "Prompt Lab (3-Stage JSON)",
                     engineUsed = triResult.engineUsed,
@@ -1117,13 +1253,18 @@ class NeonViewModel(
                     pipelineTrace = triResult.trace
                 )
             } catch (e: TimeoutCancellationException) {
+                if (quotaReserved && !completed) releaseSharedAiRequest(requestId)
                 Log.e(TAG, "Blueprint generation timed out after fallback attempt", e)
                 _labUiState.value = LabUiState.Error(
                     "Blueprint synthesis timed out after fallback. Please try again."
                 )
             } catch (e: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) { releaseSharedAiRequest(requestId) }
+                }
                 throw e
             } catch (e: Exception) {
+                if (quotaReserved && !completed) releaseSharedAiRequest(requestId)
                 Log.e(TAG, "Failed to generate structured blueprint", e)
                 _labUiState.value = LabUiState.Error(
                     e.localizedMessage ?: "Failed to generate structured blueprint."
@@ -1187,7 +1328,10 @@ class NeonViewModel(
         val activeTier = _membershipTier.value
         if (isFreeLimitReached()) {
             _shopperState.value = NeonShopperState.Error(
-                "Limited non-member quota reached (${activeTier.freeRequestLimit}/${activeTier.freeRequestLimit}). Unlock full AI access in Membership."
+                NeonQuotaDelegate.buildLimitReachedMessage(
+                    activeTier.freeRequestLimit ?: NeonQuotaState.DEFAULT_FREE_DAILY_LIMIT,
+                    quotaDelegate.quotaState.value
+                )
             )
             return
         }
@@ -1195,22 +1339,39 @@ class NeonViewModel(
 
         val ctx = appContext
         if (ctx != null && _backgroundExecutionEnabled.value) {
-            NeonAiWorker.enqueueTask(
-                context = ctx,
-                record = BackgroundTaskRecord(
-                    id = NeonAiWorker.newTaskId(),
-                    type = BackgroundTaskType.SHOPPER,
-                    prompt = query,
-                    personaId = _selectedPersona.value.id,
-                    routingMode = activeRouting,
-                    membershipTier = activeTier
+            val taskId = NeonAiWorker.newTaskId()
+            viewModelScope.launch {
+                val denyMessage = authorizeSharedAiRequest("shopper", taskId)
+                if (denyMessage != null) {
+                    _shopperState.value = NeonShopperState.Error(denyMessage)
+                    return@launch
+                }
+                NeonAiWorker.enqueueTask(
+                    context = ctx,
+                    record = BackgroundTaskRecord(
+                        id = taskId,
+                        type = BackgroundTaskType.SHOPPER,
+                        prompt = query,
+                        personaId = _selectedPersona.value.id,
+                        routingMode = activeRouting,
+                        membershipTier = activeTier
+                    )
                 )
-            )
+            }
             return
         }
 
+        val requestId = "shop_${UUID.randomUUID().toString().take(12)}"
         viewModelScope.launch {
+            var quotaReserved = false
+            var completed = false
             try {
+                val denyMessage = authorizeSharedAiRequest("shopper", requestId)
+                if (denyMessage != null) {
+                    _shopperState.value = NeonShopperState.Error(denyMessage)
+                    return@launch
+                }
+                quotaReserved = true
                 val triResult = pipeline.executeFullPipeline(
                     userRequest = query,
                     taskContext = "Neon Shop Recommendation JSON",
@@ -1227,6 +1388,7 @@ class NeonViewModel(
                         engine.parseShopperJson(finalJson, neonShopCatalog)
                     }
                 )
+                completed = true
                 val (summary, ids) = triResult.value
                 _shopperState.value = NeonShopperState.Success(
                     summary = summary,
@@ -1236,9 +1398,6 @@ class NeonViewModel(
                     latencyMs = triResult.totalLatencyMs,
                     pipelineTrace = triResult.trace
                 )
-                if (activeTier == NeonMembershipTier.FREE) {
-                    _freePromptsUsed.value = _freePromptsUsed.value + 1
-                }
                 recordTelemetry(
                     feature = "Neon Shop Concierge (3-Stage)",
                     engineUsed = triResult.engineUsed,
@@ -1248,13 +1407,18 @@ class NeonViewModel(
                     pipelineTrace = triResult.trace
                 )
             } catch (e: TimeoutCancellationException) {
+                if (quotaReserved && !completed) releaseSharedAiRequest(requestId)
                 Log.e(TAG, "Neon Shopper timed out after fallback attempt", e)
                 _shopperState.value = NeonShopperState.Error(
                     "Neon Shopper timed out. Please try again."
                 )
             } catch (e: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) { releaseSharedAiRequest(requestId) }
+                }
                 throw e
             } catch (e: Exception) {
+                if (quotaReserved && !completed) releaseSharedAiRequest(requestId)
                 Log.e(TAG, "Neon Shopper failed", e)
                 _shopperState.value = NeonShopperState.Error(
                     e.localizedMessage ?: "Neon Shopper failed to curate items."
@@ -1528,7 +1692,8 @@ class NeonViewModel(
             .mapNotNull { it.product.membershipTier }
             .maxByOrNull { it.ordinal }
         if (unlockedTier != null && unlockedTier.ordinal > _membershipTier.value.ordinal) {
-            _membershipTier.value = unlockedTier
+            val nextState = quotaDelegate.unlockMembershipTierImmediate(unlockedTier)
+            syncQuotaMirrors(nextState)
         }
 
         val receipt = NeonOrderReceipt(
@@ -1620,9 +1785,48 @@ class NeonViewModel(
     fun askAllAiCouncil(rawPrompt: String) {
         val clean = rawPrompt.trim()
         if (clean.isEmpty()) return
+        if (isFreeLimitReached()) {
+            _aiCouncilState.value = AiCouncilUiState.Error(
+                prompt = clean,
+                message = NeonQuotaDelegate.buildLimitReachedMessage(
+                    _membershipTier.value.freeRequestLimit ?: NeonQuotaState.DEFAULT_FREE_DAILY_LIMIT,
+                    quotaDelegate.quotaState.value
+                )
+            )
+            return
+        }
+        val requestId = "council_${UUID.randomUUID().toString().take(12)}"
         _aiCouncilState.value = AiCouncilUiState.Researching(clean)
         viewModelScope.launch {
-            _aiCouncilState.value = aiCouncilClient.askAllPlatforms(clean)
+            var quotaReserved = false
+            var completed = false
+            try {
+                val denyMessage = authorizeSharedAiRequest("research", requestId)
+                if (denyMessage != null) {
+                    _aiCouncilState.value = AiCouncilUiState.Error(prompt = clean, message = denyMessage)
+                    return@launch
+                }
+                quotaReserved = true
+                val result = aiCouncilClient.askAllPlatforms(clean, requestId = requestId)
+                val deliveredAny = result is AiCouncilUiState.Completed && result.result.completedCount > 0
+                if (!deliveredAny) {
+                    releaseSharedAiRequest(requestId)
+                } else {
+                    completed = true
+                }
+                _aiCouncilState.value = result
+            } catch (ce: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) { releaseSharedAiRequest(requestId) }
+                }
+                throw ce
+            } catch (ex: Exception) {
+                if (quotaReserved && !completed) releaseSharedAiRequest(requestId)
+                _aiCouncilState.value = AiCouncilUiState.Error(
+                    prompt = clean,
+                    message = ex.localizedMessage ?: "Unable to reach AI Council backend."
+                )
+            }
         }
     }
 

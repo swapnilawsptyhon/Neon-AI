@@ -17,9 +17,16 @@ Zero-dependency **Node.js 22+** HTTPS backend matching the Android `FlightBookin
 | `GET /v1/flights/checkout/cancel` | Public | Dark-themed checkout cancellation page |
 | `POST /v1/ai/council` | Optional Bearer | Calls configured Grok, Claude, ChatGPT, Meta AI, and Gemini APIs in parallel |
 | `POST /v1/ai/intent` | Optional Bearer | Server-side Gemini structured JSON intent classifier and router |
-| `GET /v1/football/competitions` | Optional Bearer | Lists supported football-data.org competitions and live config flag |
-| `GET /v1/football/competitions/:code/standings` | Optional Bearer | Live league standings proxy (60s cache, zero fabricated tables) |
-| `GET /v1/football/competitions/:code/matches` | Optional Bearer | Live fixtures/results proxy (`?status=SCHEDULED|TIMED|LIVE|FINISHED`) |
+| `GET /v1/football/competitions` | Optional Bearer | Lists 15 supported competitions, zero-key WorldCup26 + OpenFootball status, and optional `football-data.org` flag |
+| `GET /v1/football/competitions/:code/standings` | Optional Bearer | Unified league standings (WorldCup26 zero-key primary or `football-data.org`, 90s cache, zero fabricated tables) |
+| `GET /v1/football/competitions/:code/matches` | Optional Bearer | Live scores/fixtures/results (`?status=LIVE\|SCHEDULED\|FINISHED&season=current\|2025-26\|2024-25`), WorldCup26 primary + OpenFootball fallback/archive |
+| `GET /v1/football/competitions/:code/matches/:matchId/events` | Optional Bearer | Real match events (goals, penalties, cards, venue) via WorldCup26 with caching and zero invented events |
+| `GET /v1/quota` | Optional Bearer + `X-Neon-Account-Id` | Returns authoritative `FREE_DAILY_LIMIT` (default `20/day` UTC) state for the account |
+| `POST /v1/quota/consume` | Optional Bearer + `X-Neon-Account-Id` | Atomically reserves 1 Free Plan request (idempotent by `requestId`; HTTP `429` + `Retry-After` when exhausted) |
+| `POST /v1/quota/release` | Optional Bearer + `X-Neon-Account-Id` | Idempotently refunds 1 consumed `requestId` on failed/cancelled execution |
+| `POST /v1/entitlements/tier` | `ADMIN_API_TOKEN` | Updates an account's membership tier (`FREE`, `PRO`, `ULTRA`) |
+
+> **Shared Request Identity:** Passing the same `X-Neon-Account-Id` and `X-Neon-Request-Id` across `/v1/quota/consume`, `/v1/ai/intent`, and `/v1/ai/council` ensures one multi-step user task is charged only **1** Free Plan request (configurable via `FREE_DAILY_LIMIT=20` in `backend/.env.example`).
 
 | `GET /setup` | First-run claim / Passphrase | Web UI to configure keys in an AES-256-GCM encrypted vault (no env vars required) |
 | `GET /api/setup/status` | Public | Vault state and per-key configured flags/sources (never exposes secrets) |

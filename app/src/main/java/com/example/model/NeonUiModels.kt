@@ -21,11 +21,11 @@ enum class NeonMembershipTier(
     val perkSummary: String
 ) {
     FREE(
-        label = "Limited Access",
-        badge = "LIMITED 5/DAY",
+        label = "Neon Free Plan",
+        badge = "FREE 20/DAY",
         blueprintMaxTokens = 2048,
-        freeRequestLimit = 5,
-        perkSummary = "Non-member limit: 5 free prompts across Gemini 4 Neon & Hydrogen • Upgrade for full access"
+        freeRequestLimit = 20,
+        perkSummary = "Free Plan: 20 daily requests across Chat, Agent, Research, Coding, Shopper, Football Coach & Muse • Resets at 00:00 UTC"
     ),
     PRO(
         label = "Neon AI Member",

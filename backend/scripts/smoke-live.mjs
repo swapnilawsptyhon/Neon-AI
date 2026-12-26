@@ -283,7 +283,31 @@ export async function runLiveSmokeCheck({
     { treatNetworkErrorAsUnavailable: true }
   );
 
-  // 8. Optional Gemini intent routing check (only when explicitly opted in)
+  // 8. Read-only Free Plan 20/day quota status check (never consumes quota)
+  await safeCheck('free_plan_quota_status', async () => {
+    const quotaRes = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/quota`, {
+      headers: { ...authHeaders, 'X-Neon-Account-Id': 'smoke_probe_subject' },
+      timeoutMs: effectiveTimeoutMs,
+    });
+    const ok =
+      quotaRes.status === 200 &&
+      quotaRes.json?.ok === true &&
+      quotaRes.json?.tier === 'FREE' &&
+      quotaRes.json?.dailyLimit === 20 &&
+      typeof quotaRes.json?.resetAtIso === 'string' &&
+      !hasSecretLeak(quotaRes.json, trimmedToken);
+    record(
+      'free_plan_quota_status',
+      ok ? 'PASS' : 'FAIL',
+      ok
+        ? `tier=${quotaRes.json.tier}, limit=${quotaRes.json.dailyLimit}, remaining=${quotaRes.json.remaining}`
+        : `HTTP ${quotaRes.status}`,
+      quotaRes.status,
+      quotaRes.latencyMs
+    );
+  });
+
+  // 9. Optional Gemini intent routing check (only when explicitly opted in)
   if (testIntent) {
     await safeCheck(
       'ai_intent_needs_input_contract',

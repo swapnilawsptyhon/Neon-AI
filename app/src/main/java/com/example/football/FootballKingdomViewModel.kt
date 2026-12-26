@@ -10,10 +10,12 @@ import com.example.model.NeonPersona
 import com.example.model.RoutingMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /**
@@ -29,6 +31,9 @@ class FootballKingdomViewModel(
     private var storageAttached = false
     private var footballDataClient: FootballDataClient = FootballDataClient(rawBaseUrl = "")
     private var matchesJob: Job? = null
+    private var matchEventsJob: Job? = null
+    private var authorizeQuotaHook: (suspend (requestId: String) -> String?)? = null
+    private var releaseQuotaHook: (suspend (requestId: String) -> Unit)? = null
 
     private val _selectedCompetition = MutableStateFlow("PL")
     val selectedCompetition: StateFlow<String> = _selectedCompetition.asStateFlow()
@@ -36,8 +41,17 @@ class FootballKingdomViewModel(
     private val _feedMode = MutableStateFlow(FootballFeedMode.FIXTURES)
     val feedMode: StateFlow<FootballFeedMode> = _feedMode.asStateFlow()
 
+    private val _selectedSeason = MutableStateFlow("current")
+    val selectedSeason: StateFlow<String> = _selectedSeason.asStateFlow()
+
     private val _matchesUiState = MutableStateFlow<FootballMatchesUiState>(FootballMatchesUiState.Idle)
     val matchesUiState: StateFlow<FootballMatchesUiState> = _matchesUiState.asStateFlow()
+
+    private val _expandedMatchId = MutableStateFlow<Int?>(null)
+    val expandedMatchId: StateFlow<Int?> = _expandedMatchId.asStateFlow()
+
+    private val _matchEventsState = MutableStateFlow<MatchEventsUiState>(MatchEventsUiState.Idle)
+    val matchEventsState: StateFlow<MatchEventsUiState> = _matchEventsState.asStateFlow()
 
     private val _uiState = MutableStateFlow<FootballKingdomUiState>(FootballKingdomUiState.Loading)
     val uiState: StateFlow<FootballKingdomUiState> = _uiState.asStateFlow()
@@ -71,26 +85,73 @@ class FootballKingdomViewModel(
         footballDataClient = client
     }
 
+    fun attachQuotaHooks(
+        authorize: suspend (requestId: String) -> String?,
+        release: suspend (requestId: String) -> Unit
+    ) {
+        authorizeQuotaHook = authorize
+        releaseQuotaHook = release
+    }
+
     fun selectCompetition(code: String) {
         if (_selectedCompetition.value == code && _matchesUiState.value !is FootballMatchesUiState.Idle) return
         _selectedCompetition.value = code
-        refreshMatchesFeed()
+        _expandedMatchId.value = null
+        _matchEventsState.value = MatchEventsUiState.Idle
+        refreshMatchesFeed(forceRefresh = false)
     }
 
     fun selectFeedMode(mode: FootballFeedMode) {
         if (_feedMode.value == mode && _matchesUiState.value !is FootballMatchesUiState.Idle) return
         _feedMode.value = mode
-        refreshMatchesFeed()
+        _expandedMatchId.value = null
+        _matchEventsState.value = MatchEventsUiState.Idle
+        refreshMatchesFeed(forceRefresh = false)
     }
 
-    fun refreshMatchesFeed() {
+    fun selectSeason(season: String) {
+        if (_selectedSeason.value == season && _matchesUiState.value !is FootballMatchesUiState.Idle) return
+        _selectedSeason.value = season
+        _expandedMatchId.value = null
+        _matchEventsState.value = MatchEventsUiState.Idle
+        if (season != "current" && (_feedMode.value == FootballFeedMode.LIVE || _feedMode.value == FootballFeedMode.STANDINGS)) {
+            _feedMode.value = FootballFeedMode.RESULTS
+        }
+        refreshMatchesFeed(forceRefresh = false)
+    }
+
+    fun toggleMatchEvents(matchId: Int) {
+        if (matchId <= 0) return
+        if (_expandedMatchId.value == matchId) {
+            _expandedMatchId.value = null
+            _matchEventsState.value = MatchEventsUiState.Idle
+            return
+        }
+        _expandedMatchId.value = matchId
+        matchEventsJob?.cancel()
+        _matchEventsState.value = MatchEventsUiState.Loading(matchId)
+        val comp = _selectedCompetition.value
+        matchEventsJob = viewModelScope.launch {
+            when (val res = footballDataClient.getMatchEvents(comp, matchId)) {
+                is FootballDataResult.Success ->
+                    _matchEventsState.value = MatchEventsUiState.Loaded(res.data)
+                is FootballDataResult.NotConfigured ->
+                    _matchEventsState.value = MatchEventsUiState.Error(matchId, res.message)
+                is FootballDataResult.Failure ->
+                    _matchEventsState.value = MatchEventsUiState.Error(matchId, res.message)
+            }
+        }
+    }
+
+    fun refreshMatchesFeed(forceRefresh: Boolean = false) {
         matchesJob?.cancel()
         val comp = _selectedCompetition.value
         val mode = _feedMode.value
+        val season = _selectedSeason.value
         _matchesUiState.value = FootballMatchesUiState.Loading
         matchesJob = viewModelScope.launch {
-            if (mode == FootballFeedMode.STANDINGS) {
-                when (val result = footballDataClient.getStandings(comp)) {
+            if (mode == FootballFeedMode.STANDINGS && season == "current") {
+                when (val result = footballDataClient.getStandings(comp, forceRefresh = forceRefresh)) {
                     is FootballDataResult.Success ->
                         _matchesUiState.value = FootballMatchesUiState.LoadedStandings(result.data)
                     is FootballDataResult.NotConfigured ->
@@ -99,7 +160,14 @@ class FootballKingdomViewModel(
                         _matchesUiState.value = FootballMatchesUiState.Error(result.message)
                 }
             } else {
-                when (val result = footballDataClient.getMatches(comp, status = mode.wireStatus)) {
+                when (
+                    val result = footballDataClient.getMatches(
+                        competitionCode = comp,
+                        status = mode.wireStatus,
+                        season = season,
+                        forceRefresh = forceRefresh
+                    )
+                ) {
                     is FootballDataResult.Success ->
                         _matchesUiState.value = FootballMatchesUiState.LoadedMatches(result.data)
                     is FootballDataResult.NotConfigured ->
@@ -329,17 +397,28 @@ class FootballKingdomViewModel(
         val progress = (_uiState.value as? FootballKingdomUiState.Ready)?.progress
             ?: FootballPlayerProgress()
 
-        val priorHistory = buildCoachHistory(_coachMessages.value)
-        val userMsg = CoachChatMessage(
-            id = "u_${UUID.randomUUID().toString().take(8)}",
-            isUser = true,
-            text = clean
-        )
-        _coachMessages.value = _coachMessages.value + userMsg
+        val requestId = "coach_${UUID.randomUUID().toString().take(12)}"
         _coachState.value = CoachUiState.Thinking()
 
         viewModelScope.launch {
+            var quotaReserved = false
+            var completed = false
             try {
+                val denyMessage = authorizeQuotaHook?.invoke(requestId)
+                if (denyMessage != null) {
+                    _coachState.value = CoachUiState.Error(denyMessage)
+                    return@launch
+                }
+                quotaReserved = true
+
+                val priorHistory = buildCoachHistory(_coachMessages.value)
+                val userMsg = CoachChatMessage(
+                    id = "u_${UUID.randomUUID().toString().take(8)}",
+                    isUser = true,
+                    text = clean
+                )
+                _coachMessages.value = _coachMessages.value + userMsg
+
                 val prompt = FootballKingdomEngine.buildCoachContextPrompt(progress, clean, preferences)
                 val result = aiEngine.streamChatTurn(
                     history = priorHistory,
@@ -356,9 +435,11 @@ class FootballKingdomViewModel(
                 )
                 val reply = result.value.trim()
                 if (reply.isBlank()) {
+                    releaseQuotaHook?.invoke(requestId)
                     _coachState.value = CoachUiState.Error("Coach returned an empty response. Try again.")
                     return@launch
                 }
+                completed = true
                 _coachMessages.value = _coachMessages.value + CoachChatMessage(
                     id = "c_${UUID.randomUUID().toString().take(8)}",
                     isUser = false,
@@ -367,8 +448,16 @@ class FootballKingdomViewModel(
                 )
                 _coachState.value = CoachUiState.Idle
             } catch (e: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) {
+                        releaseQuotaHook?.invoke(requestId)
+                    }
+                }
                 throw e
             } catch (e: Exception) {
+                if (quotaReserved && !completed) {
+                    releaseQuotaHook?.invoke(requestId)
+                }
                 _coachState.value = CoachUiState.Error(
                     e.localizedMessage ?: "Unable to reach AI Football Coach right now. Check connection and retry."
                 )

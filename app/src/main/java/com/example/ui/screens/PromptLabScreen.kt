@@ -48,6 +48,7 @@ import com.example.R
 import com.example.model.LabUiState
 import com.example.model.NeonMembershipTier
 import com.example.model.StructuredBlueprint
+import com.example.quota.NeonQuotaState
 import com.example.ui.components.NeonAccessQuotaBanner
 import com.example.ui.components.NeonEngineBadge
 import com.example.ui.components.NeonErrorBanner
@@ -81,7 +82,8 @@ fun PromptLabScreen(
     onSendToChat: (String) -> Unit,
     onUpgradeClick: () -> Unit,
     modifier: Modifier = Modifier,
-    backgroundExecutionEnabled: Boolean = true
+    backgroundExecutionEnabled: Boolean = true,
+    quotaState: NeonQuotaState? = null
 ) {
     Box(
         modifier = modifier.fillMaxSize(),
@@ -125,7 +127,8 @@ fun PromptLabScreen(
                     NeonAccessQuotaBanner(
                         membershipTier = membershipTier,
                         freePromptsUsed = freePromptsUsed,
-                        onUpgradeClick = onUpgradeClick
+                        onUpgradeClick = onUpgradeClick,
+                        quotaState = quotaState
                     )
                 }
             }

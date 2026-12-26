@@ -42,6 +42,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -80,6 +81,7 @@ import com.example.model.NeonMembershipTier
 import com.example.model.PipelineStage
 import com.example.model.PipelineTrace
 import com.example.model.RoutingMode
+import com.example.quota.NeonQuotaState
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.CyberSurfaceElevated
 import com.example.ui.theme.CyberSurfaceHigh
@@ -316,46 +318,96 @@ fun NeonAccessQuotaBanner(
     membershipTier: NeonMembershipTier,
     freePromptsUsed: Int,
     onUpgradeClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    quotaState: NeonQuotaState? = null
 ) {
-    val limit = membershipTier.freeRequestLimit ?: return
-    val remaining = (limit - freePromptsUsed).coerceAtLeast(0)
+    val limit = quotaState?.dailyLimit ?: membershipTier.freeRequestLimit ?: return
+    val used = (quotaState?.usedToday ?: freePromptsUsed).coerceIn(0, limit)
+    val remaining = (limit - used).coerceAtLeast(0)
+    val exhausted = remaining == 0
+    val accent = if (exhausted) NeonCoral else NeonAmber
+    val progress = (used.toFloat() / limit.toFloat()).coerceIn(0f, 1f)
+    val syncLabel = if (quotaState?.enforcedByServer == true) {
+        "Synced with backend • Resets 00:00 UTC"
+    } else {
+        "Resets daily at 00:00 UTC • All AI modules"
+    }
+
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = CyberSurfaceElevated.copy(alpha = 0.9f),
-        border = BorderStroke(1.dp, NeonAmber.copy(alpha = 0.5f)),
-        modifier = modifier.fillMaxWidth()
+        color = CyberSurfaceElevated.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("free_plan_quota_banner")
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Limited Non-Member Access ($remaining/$limit left)",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = NeonAmber
-                )
-                Text(
-                    text = "Pay $2.99 in Membership for full Gemini 4 Neon & Hydrogen access.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MistSlate
-                )
-            }
-            Button(
-                onClick = onUpgradeClick,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = NeonAmber,
-                    contentColor = ObsidianVoid
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .height(48.dp)
-                    .testTag("banner_upgrade_button")
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Unlock")
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "NEON-AI FREE PLAN • $limit DAILY REQUESTS",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = accent.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, accent.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = "$remaining/$limit LEFT",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = accent,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (exhausted) {
+                            "Daily Free Plan limit reached ($limit/$limit). Your chats & history stay saved until 00:00 UTC reset."
+                        } else {
+                            syncLabel
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (exhausted) StarlightWhite else MistSlate
+                    )
+                }
+                Button(
+                    onClick = onUpgradeClick,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accent,
+                        contentColor = ObsidianVoid
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("banner_upgrade_button")
+                ) {
+                    Text("Unlock")
+                }
             }
+            LinearProgressIndicator(
+                progress = { progress },
+                color = accent,
+                trackColor = accent.copy(alpha = 0.18f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(RoundedCornerShape(50))
+            )
         }
     }
 }

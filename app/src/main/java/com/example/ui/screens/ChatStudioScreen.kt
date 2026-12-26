@@ -97,6 +97,7 @@ import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.StarterPrompt
 import com.example.agent.AgentRun
+import com.example.quota.NeonQuotaState
 import com.example.ui.components.AiCouncilPanel
 import com.example.ui.components.ExternalAiHandoffRow
 import com.example.ui.components.MetaAiOrb
@@ -162,7 +163,8 @@ fun ChatStudioScreen(
     onSubmitAgentFlightRoute: (stepId: String, origin: String, dest: String, dateIso: String, returnDate: String, adults: String) -> String? = { _, _, _, _, _, _ -> null },
     attachedDocument: AttachedDocument? = null,
     onAttachDocument: (Uri?) -> Unit = {},
-    onClearDocument: () -> Unit = {}
+    onClearDocument: () -> Unit = {},
+    quotaState: NeonQuotaState? = null
 ) {
     val palette = LocalNeonPalette.current
     var draftPrompt by rememberSaveable { mutableStateOf("") }
@@ -425,7 +427,8 @@ fun ChatStudioScreen(
                             NeonAccessQuotaBanner(
                                 membershipTier = membershipTier,
                                 freePromptsUsed = freePromptsUsed,
-                                onUpgradeClick = onUpgradeClick
+                                onUpgradeClick = onUpgradeClick,
+                                quotaState = quotaState
                             )
                         }
                     }
@@ -560,6 +563,7 @@ fun ChatStudioScreen(
                     membershipTier = membershipTier,
                     freePromptsUsed = freePromptsUsed,
                     onUpgradeClick = onUpgradeClick,
+                    quotaState = quotaState,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
                 )
             }

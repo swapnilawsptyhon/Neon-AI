@@ -8,6 +8,7 @@ import { loadConfig } from '../src/config.mjs';
 import { createSecretStore } from '../src/secretStore.mjs';
 import { createApp } from '../src/server.mjs';
 import { createOrderStore } from '../src/store.mjs';
+import { createQuotaStore } from '../src/quota.mjs';
 import { runLiveSmokeCheck } from '../scripts/smoke-live.mjs';
 import {
   validateCheckoutRequest,
@@ -1265,7 +1266,14 @@ test('POST /v1/ai/intent enforces round-trip returnDate, adult bounds, and route
 
 test('GET /v1/status exposes readiness and /v1/football/* enforces auth, allowlists, crest safety, and caching', async () => {
   await withServer(
-    { config: makeBaseConfig({ FOOTBALL_DATA_API_KEY: '', BACKEND_CLIENT_TOKEN: 'fb_tok' }) },
+    {
+      config: makeBaseConfig({
+        FOOTBALL_DATA_API_KEY: '',
+        WORLDCUP26_ENABLED: 'false',
+        OPENFOOTBALL_ENABLED: 'false',
+        BACKEND_CLIENT_TOKEN: 'fb_tok',
+      }),
+    },
     async (baseUrl) => {
       const status = await (await fetch(`${baseUrl}/v1/status`)).json();
       assert.equal(status.version, '1.0.0');
@@ -1418,6 +1426,8 @@ test('runLiveSmokeCheck enforces HTTPS/timeout bounds, checks auth & validation,
       config: makeBaseConfig({
         BACKEND_CLIENT_TOKEN: 'smoke_tok_123',
         FOOTBALL_DATA_API_KEY: '',
+        WORLDCUP26_ENABLED: 'false',
+        OPENFOOTBALL_ENABLED: 'false',
         GEMINI_API_KEY: '',
       }),
     },
@@ -1433,8 +1443,8 @@ test('runLiveSmokeCheck enforces HTTPS/timeout bounds, checks auth & validation,
       assert.equal(report.ok, true);
       assert.equal(report.failed, 0);
       assert.equal(report.unavailable, 2); // football standings & AI intent honestly 503
-      assert.equal(report.passed, 6);
-      assert.equal(report.total, 8);
+      assert.equal(report.passed, 7);
+      assert.equal(report.total, 9);
       assert.equal(JSON.stringify(report).includes('smoke_tok_123'), false);
     }
   );
@@ -1492,5 +1502,526 @@ test('runLiveSmokeCheck enforces HTTPS/timeout bounds, checks auth & validation,
   assert.ok(serializedLeak.includes('[REDACTED_SECRET]'));
   assert.equal(leakReport.checks.find((c) => c.name === 'health_and_security_headers')?.detail.includes('secretLeak=true'), true);
 });
+
+test('Free Plan 20/day unified quota: decrements 20->19->15->10->0, blocks 21st across modules, resets at UTC midnight, and persists across restarts', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-quota-store-'));
+  let nowMs = Date.parse('2026-12-25T10:00:00.000Z');
+  const mockClock = () => nowMs;
+
+  try {
+    const quotaStore1 = createQuotaStore({ persistDir: tmpDir, now: mockClock });
+    const config = makeBaseConfig({
+      RATE_LIMIT_PER_MINUTE: '200',
+      GEMINI_API_KEY: 'gem_quota_test',
+      OPENAI_API_KEY: 'oai_quota_test',
+    });
+    const stubFetch = async (url) => {
+      const u = String(url);
+      if (u.includes('generativelanguage.googleapis.com')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify({ summary: 'Quota test', wantsResearch: true, researchTopic: 'Quantum' }) }] } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u.includes('api.openai.com')) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'Council ok' } }], model: 'gpt-4o-mini' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-Neon-Account-Id': 'acct-user-free-001',
+    };
+
+    await withServer({ config, quotaStore: quotaStore1, now: mockClock, fetchImpl: stubFetch }, async (baseUrl) => {
+      // 1. New user starts with 20/20 remaining
+      const initial = await (await fetch(`${baseUrl}/v1/quota`, { headers })).json();
+      assert.equal(initial.tier, 'FREE');
+      assert.equal(initial.dailyLimit, 20);
+      assert.equal(initial.used, 0);
+      assert.equal(initial.remaining, 20);
+      assert.equal(initial.exhausted, false);
+
+      // 2. First request across chat -> 19 remaining
+      const c1 = await (
+        await fetch(`${baseUrl}/v1/quota/consume`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ requestId: 'req_chat_1', module: 'chat' }),
+        })
+      ).json();
+      assert.equal(c1.used, 1);
+      assert.equal(c1.remaining, 19);
+
+      // 3. Shared across coding, football, muse, research up to 5 -> 15 remaining
+      for (const [idx, mod] of ['coding', 'football', 'muse', 'research'].entries()) {
+        await fetch(`${baseUrl}/v1/quota/consume`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ requestId: `req_mod_${idx}`, module: mod }),
+        });
+      }
+      const after5 = await (await fetch(`${baseUrl}/v1/quota`, { headers })).json();
+      assert.equal(after5.used, 5);
+      assert.equal(after5.remaining, 15);
+
+      // 4. Consume up to 10 (halfway)
+      for (let i = 6; i <= 10; i++) {
+        await fetch(`${baseUrl}/v1/quota/consume`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ requestId: `req_half_${i}`, module: 'chat' }),
+        });
+      }
+      const after10 = await (await fetch(`${baseUrl}/v1/quota`, { headers })).json();
+      assert.equal(after10.used, 10);
+      assert.equal(after10.remaining, 10);
+
+      // 5. Internal agent multi-step delegation sharing ONE X-Neon-Request-Id consumes only 1 total (10 -> 11)
+      const sharedReqHeaders = { ...headers, 'X-Neon-Request-Id': 'agent_task_shared_11' };
+      const intentRes = await fetch(`${baseUrl}/v1/ai/intent`, {
+        method: 'POST',
+        headers: sharedReqHeaders,
+        body: JSON.stringify({ goal: 'Research Quantum security', todayIso: '2026-12-25' }),
+      });
+      assert.equal(intentRes.status, 200);
+      const councilRes = await fetch(`${baseUrl}/v1/ai/council`, {
+        method: 'POST',
+        headers: sharedReqHeaders,
+        body: JSON.stringify({ prompt: 'Research Quantum security' }),
+      });
+      assert.equal(councilRes.status, 200);
+      const afterAgent = await (await fetch(`${baseUrl}/v1/quota`, { headers })).json();
+      assert.equal(afterAgent.used, 11);
+      assert.equal(afterAgent.remaining, 9);
+
+      // 6. Consume remaining 9 requests -> reaches 20/20 (0 remaining)
+      for (let i = 12; i <= 20; i++) {
+        const res = await fetch(`${baseUrl}/v1/quota/consume`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ requestId: `req_fill_${i}`, module: 'agent' }),
+        });
+        assert.equal(res.status, 200);
+      }
+      const atLimit = await (await fetch(`${baseUrl}/v1/quota`, { headers })).json();
+      assert.equal(atLimit.used, 20);
+      assert.equal(atLimit.remaining, 0);
+      assert.equal(atLimit.exhausted, true);
+
+      // 7. 21st request is blocked across /v1/quota/consume, /v1/ai/intent, and /v1/ai/council with HTTP 429
+      const blockedConsume = await fetch(`${baseUrl}/v1/quota/consume`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ requestId: 'req_21_blocked', module: 'coding' }),
+      });
+      assert.equal(blockedConsume.status, 429);
+      assert.ok(Number(blockedConsume.headers.get('retry-after')) >= 1);
+      const blockedBody = await blockedConsume.json();
+      assert.equal(blockedBody.code, 'FREE_QUOTA_EXCEEDED');
+      assert.equal(blockedBody.remaining, 0);
+
+      const blockedIntent = await fetch(`${baseUrl}/v1/ai/intent`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ goal: 'Try 21st agent run', todayIso: '2026-12-25' }),
+      });
+      assert.equal(blockedIntent.status, 429);
+
+      const blockedCouncil = await fetch(`${baseUrl}/v1/ai/council`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ prompt: 'Try 21st council run' }),
+      });
+      assert.equal(blockedCouncil.status, 429);
+    });
+
+    // 8. Simulate server restart on the SAME UTC day: usage must stay 20/20 (no free bypass!)
+    const quotaStoreRestarted = createQuotaStore({ persistDir: tmpDir, now: mockClock });
+    await withServer({ config, quotaStore: quotaStoreRestarted, now: mockClock, fetchImpl: stubFetch }, async (baseUrl) => {
+      const afterRestart = await (await fetch(`${baseUrl}/v1/quota`, { headers })).json();
+      assert.equal(afterRestart.used, 20);
+      assert.equal(afterRestart.remaining, 0);
+      assert.equal(afterRestart.exhausted, true);
+
+      // Advance clock past UTC midnight -> automatic daily reset to 20/20
+      nowMs = Date.parse('2026-12-26T00:00:01.000Z');
+      const afterMidnight = await (await fetch(`${baseUrl}/v1/quota`, { headers })).json();
+      assert.equal(afterMidnight.dayKeyUtc, '2026-12-26');
+      assert.equal(afterMidnight.used, 0);
+      assert.equal(afterMidnight.remaining, 20);
+      assert.equal(afterMidnight.exhausted, false);
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Free Plan quota enforces concurrency limits, refunds platform errors once, and protects paid tiers', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-quota-conc-'));
+  try {
+    const quotaStore = createQuotaStore({ persistDir: tmpDir, now: () => TEST_NOW_MS });
+    const config = makeBaseConfig({
+      RATE_LIMIT_PER_MINUTE: '500',
+      ADMIN_API_TOKEN: 'admin_entitlement_secret',
+      GEMINI_API_KEY: '', // intentionally unset -> /v1/ai/intent fails 503
+    });
+
+    await withServer({ config, quotaStore, now: () => TEST_NOW_MS }, async (baseUrl) => {
+      const raceHeaders = {
+        'Content-Type': 'application/json',
+        'X-Neon-Account-Id': 'acct-concurrent-tester',
+      };
+
+      // 1. 25 parallel requests with distinct IDs -> strictly 20 allowed, 5 rejected 429
+      const responses = await Promise.all(
+        Array.from({ length: 25 }, (_, i) =>
+          fetch(`${baseUrl}/v1/quota/consume`, {
+            method: 'POST',
+            headers: raceHeaders,
+            body: JSON.stringify({ requestId: `race_${i}`, module: 'chat' }),
+          })
+        )
+      );
+      const allowedCount = responses.filter((r) => r.status === 200).length;
+      const blockedCount = responses.filter((r) => r.status === 429).length;
+      assert.equal(allowedCount, 20);
+      assert.equal(blockedCount, 5);
+
+      // 2. Client attempting to pass tier='ULTRA' cannot self-escalate; /v1/entitlements/tier requires admin auth
+      const unauthTier = await fetch(`${baseUrl}/v1/entitlements/tier`, {
+        method: 'POST',
+        headers: raceHeaders,
+        body: JSON.stringify({ accountId: 'acct-concurrent-tester', tier: 'ULTRA' }),
+      });
+      assert.equal(unauthTier.status, 401);
+
+      // 3. Platform failure fairness: 503 unconfigured /v1/ai/intent refunds reservation so fresh account stays at 0 used
+      const errHeaders = {
+        'Content-Type': 'application/json',
+        'X-Neon-Account-Id': 'acct-platform-error-user',
+        'X-Neon-Request-Id': 'req_fail_503',
+      };
+      const failIntent = await fetch(`${baseUrl}/v1/ai/intent`, {
+        method: 'POST',
+        headers: errHeaders,
+        body: JSON.stringify({ goal: 'Test failure refund', todayIso: '2026-12-23' }),
+      });
+      assert.equal(failIntent.status, 503);
+      const statusAfterFail = await (await fetch(`${baseUrl}/v1/quota`, { headers: errHeaders })).json();
+      assert.equal(statusAfterFail.used, 0);
+      assert.equal(statusAfterFail.remaining, 20);
+
+      // Explicit double-release only refunds once and cannot push used negative
+      await fetch(`${baseUrl}/v1/quota/consume`, {
+        method: 'POST',
+        headers: errHeaders,
+        body: JSON.stringify({ requestId: 'req_explicit_1', module: 'muse' }),
+      });
+      const r1 = await (
+        await fetch(`${baseUrl}/v1/quota/release`, {
+          method: 'POST',
+          headers: errHeaders,
+          body: JSON.stringify({ requestId: 'req_explicit_1' }),
+        })
+      ).json();
+      assert.equal(r1.released, true);
+      assert.equal(r1.used, 0);
+      const r2 = await (
+        await fetch(`${baseUrl}/v1/quota/release`, {
+          method: 'POST',
+          headers: errHeaders,
+          body: JSON.stringify({ requestId: 'req_explicit_1' }),
+        })
+      ).json();
+      assert.equal(r2.released, false);
+      assert.equal(r2.used, 0);
+
+      // 4. Admin-authorized upgrade keeps PRO/ULTRA unlimited and unaffected
+      const upgradeRes = await fetch(`${baseUrl}/v1/entitlements/tier`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer admin_entitlement_secret',
+        },
+        body: JSON.stringify({ accountId: 'acct-concurrent-tester', tier: 'PRO' }),
+      });
+      assert.equal(upgradeRes.status, 200);
+      const upgraded = await upgradeRes.json();
+      assert.equal(upgraded.tier, 'PRO');
+      assert.equal(upgraded.dailyLimit, null);
+      assert.equal(upgraded.exhausted, false);
+
+      const paidConsume = await fetch(`${baseUrl}/v1/quota/consume`, {
+        method: 'POST',
+        headers: raceHeaders,
+        body: JSON.stringify({ requestId: 'req_paid_21', module: 'coding' }),
+      });
+      assert.equal(paidConsume.status, 200);
+      assert.equal((await paidConsume.json()).charged, false);
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Unified football service uses WorldCup26 no-key primary, OpenFootball secondary/historical, match events, and caching', async () => {
+  let wcCalls = 0;
+  let ofCalls = 0;
+  const mockFetch = async (url) => {
+    const s = String(url);
+    if (s.startsWith('https://worldcup26.ir/')) {
+      wcCalls += 1;
+      if (s.includes('/get/soccer/meta')) {
+        return new Response(JSON.stringify({ lastSuccessfulSyncAt: '2026-12-26T00:48:54.901Z' }), { status: 200 });
+      }
+      if (s.includes('/get/soccer/eng.1/standings')) {
+        return new Response(
+          JSON.stringify({
+            id: '700',
+            name: 'English Premier League',
+            season: 2026,
+            children: [
+              {
+                standings: {
+                  entries: [
+                    {
+                      rank: 1,
+                      team: {
+                        id: '359',
+                        displayName: 'Arsenal',
+                        shortDisplayName: 'Arsenal',
+                        abbreviation: 'ARS',
+                        logo: 'https://worldcup26.ir/media/clubs/ars.png',
+                      },
+                      stats: [
+                        { name: 'gamesPlayed', displayValue: '16' },
+                        { name: 'wins', displayValue: '11' },
+                        { name: 'ties', displayValue: '4' },
+                        { name: 'losses', displayValue: '1' },
+                        { name: 'pointsFor', displayValue: '28' },
+                        { name: 'pointsAgainst', displayValue: '14' },
+                        { name: 'pointDifferential', displayValue: '14' },
+                        { name: 'points', displayValue: '37' },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('/get/soccer/eng.fa/standings')) {
+        return new Response(JSON.stringify({ id: '900', name: 'English FA Cup', children: [] }), { status: 200 });
+      }
+      if (s.includes('/get/soccer/eng.1/scoreboard')) {
+        return new Response(
+          JSON.stringify({
+            events: [
+              {
+                id: '401878737',
+                date: '2026-12-26T12:30:00.000Z',
+                status: { displayClock: "0'", type: { state: 'pre', completed: false } },
+                competitions: [
+                  {
+                    id: '401878737',
+                    venue: 'Villa Park',
+                    status: { displayClock: "0'", type: { state: 'pre', completed: false } },
+                    competitors: [
+                      { homeAway: 'home', score: '0', team: { id: '362', shortDisplayName: 'Aston Villa', abbreviation: 'AVL' } },
+                      { homeAway: 'away', score: '0', team: { id: '357', shortDisplayName: 'Leeds', abbreviation: 'LEE' } },
+                    ],
+                  },
+                ],
+              },
+              {
+                id: '401878999',
+                date: '2026-12-26T15:00:00.000Z',
+                status: { displayClock: "62'", type: { state: 'in', completed: false } },
+                competitions: [
+                  {
+                    id: '401878999',
+                    venue: 'Emirates Stadium',
+                    status: { displayClock: "62'", type: { state: 'in', completed: false } },
+                    competitors: [
+                      { homeAway: 'home', score: '2', team: { id: '359', shortDisplayName: 'Arsenal', abbreviation: 'ARS' } },
+                      { homeAway: 'away', score: '1', team: { id: '364', shortDisplayName: 'Liverpool', abbreviation: 'LIV' } },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('/get/soccer/eng.1/fixtures')) {
+        return new Response(
+          JSON.stringify({
+            pageIndex: 1,
+            pageCount: 1,
+            events: [
+              {
+                id: '401879240',
+                date: '2026-11-08T16:30:00.000Z',
+                status: { displayClock: "90'+5'", type: { state: 'post', completed: true } },
+                competitions: [
+                  {
+                    id: '401879240',
+                    venue: { fullName: 'Old Trafford' },
+                    status: { displayClock: "90'+5'", type: { state: 'post', completed: true } },
+                    competitors: [
+                      { homeAway: 'home', score: '1', team: { id: '360', shortDisplayName: 'Man United', abbreviation: 'MUN' } },
+                      { homeAway: 'away', score: '2', team: { id: '362', shortDisplayName: 'Aston Villa', abbreviation: 'AVL' } },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('/get/soccer/eng.1/events/401879240')) {
+        return new Response(
+          JSON.stringify({
+            gameInfo: { venue: { fullName: 'Old Trafford' } },
+            header: {
+              competitions: [
+                {
+                  status: { displayClock: "90'+5'", type: { state: 'post', completed: true } },
+                  competitors: [
+                    { homeAway: 'home', team: { id: '360', shortDisplayName: 'Man United' } },
+                    { homeAway: 'away', team: { id: '362', shortDisplayName: 'Aston Villa' } },
+                  ],
+                  details: [
+                    {
+                      type: { text: 'Goal' },
+                      clock: { displayValue: "4'" },
+                      team: { id: '362' },
+                      scoringPlay: true,
+                      athletesInvolved: [{ shortName: 'N. Jackson' }],
+                    },
+                    {
+                      type: { text: 'Penalty - Scored' },
+                      clock: { displayValue: "16'" },
+                      team: { id: '360' },
+                      scoringPlay: true,
+                      penaltyKick: true,
+                      athletesInvolved: [{ shortName: 'B. Fernandes' }],
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('/get/soccer/esp.1/')) {
+        return new Response(JSON.stringify({ error: 'Upstream unavailable' }), { status: 502 });
+      }
+    }
+    if (s.startsWith('https://raw.githubusercontent.com/openfootball/')) {
+      ofCalls += 1;
+      if (s.endsWith('/2026-27/es.1.json')) {
+        return new Response(
+          JSON.stringify({
+            name: 'Primera División 2026/27',
+            matches: [
+              { round: 'Matchday 17', date: '2026-12-27', time: '20:00', team1: 'Real Madrid', team2: 'FC Barcelona' },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.endsWith('/2024-25/uefa.cl.json')) {
+        return new Response(
+          JSON.stringify({
+            name: 'Champions League 2024/25',
+            matches: [
+              { round: 'Final', date: '2025-05-31', time: '20:00', team1: 'Paris SG', team2: 'Inter', score: { ft: [5, 0] } },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+    }
+    return new Response('Not found', { status: 404 });
+  };
+
+  await withServer(
+    {
+      config: makeBaseConfig({
+        FOOTBALL_DATA_API_KEY: '',
+        WORLDCUP26_ENABLED: 'true',
+        OPENFOOTBALL_ENABLED: 'true',
+      }),
+      fetchImpl: mockFetch,
+    },
+    async (baseUrl) => {
+      const status = await (await fetch(`${baseUrl}/v1/status`)).json();
+      assert.equal(status.footballData.configured, true);
+      assert.equal(status.footballData.apiKeyConfigured, false);
+      assert.ok(status.footballData.provider.includes('worldcup26.ir'));
+      assert.ok(status.readiness.footballDataReady);
+
+      const st1 = await (await fetch(`${baseUrl}/v1/football/competitions/PL/standings`)).json();
+      const st2 = await (await fetch(`${baseUrl}/v1/football/competitions/PL/standings`)).json();
+      assert.equal(st1.source, 'worldcup26.ir');
+      assert.equal(st1.freshnessIso, '2026-12-26T00:48:54.901Z');
+      assert.equal(st1.table[0].teamName, 'Arsenal');
+      assert.equal(st1.table[0].points, 37);
+      assert.equal(st2.cached, true);
+
+      const liveRes = await (await fetch(`${baseUrl}/v1/football/competitions/PL/matches?status=LIVE`)).json();
+      assert.equal(liveRes.matches.length, 1);
+      assert.equal(liveRes.matches[0].clock, "62'");
+      assert.equal(liveRes.matches[0].homeScore, 2);
+
+      const schedRes = await (await fetch(`${baseUrl}/v1/football/competitions/PL/matches?status=SCHEDULED`)).json();
+      assert.equal(schedRes.matches.length, 1);
+      assert.equal(schedRes.matches[0].homeTeam, 'Aston Villa');
+      assert.equal(schedRes.matches[0].homeScore, null);
+      assert.equal(schedRes.matches[0].awayScore, null);
+
+      const eventsRes = await (await fetch(`${baseUrl}/v1/football/competitions/PL/matches/401879240/events`)).json();
+      assert.equal(eventsRes.source, 'worldcup26.ir');
+      assert.equal(eventsRes.venue, 'Old Trafford');
+      assert.equal(eventsRes.events.length, 2);
+      assert.equal(eventsRes.events[0].playerName, 'N. Jackson');
+      assert.equal(eventsRes.events[1].type, 'PENALTY');
+
+      const pdRes = await (await fetch(`${baseUrl}/v1/football/competitions/PD/matches?status=SCHEDULED`)).json();
+      assert.equal(pdRes.source, 'openfootball.github.io (2026-27 fallback)');
+      assert.equal(pdRes.matches[0].homeTeam, 'Real Madrid');
+
+      const clHist = await (
+        await fetch(`${baseUrl}/v1/football/competitions/CL/matches?status=FINISHED&season=2024-25`)
+      ).json();
+      assert.equal(clHist.source, 'openfootball.github.io (2024-25)');
+      assert.equal(clHist.matches[0].homeScore, 5);
+
+      const facSt = await (await fetch(`${baseUrl}/v1/football/competitions/FAC/standings`)).json();
+      assert.deepEqual(facSt.table, []);
+      assert.ok(facSt.note.includes('No standings table'));
+
+      const clCurrent = await fetch(`${baseUrl}/v1/football/competitions/CL/standings`);
+      assert.equal(clCurrent.status, 503);
+
+      assert.ok(wcCalls > 0);
+      assert.equal(ofCalls, 2);
+    }
+  );
+});
+
 
 

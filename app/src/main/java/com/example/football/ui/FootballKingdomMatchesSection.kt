@@ -21,10 +21,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.SportsSoccer
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,11 +44,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.football.FootballDataClient
+import com.example.football.FootballMatchEventItem
 import com.example.football.FootballMatchItem
 import com.example.football.FootballMatchesUiState
 import com.example.football.LeagueStandingRow
+import com.example.football.MatchEventsUiState
 
 enum class FootballFeedMode(val label: String, val wireStatus: String) {
+    LIVE("Live", "LIVE"),
     FIXTURES("Fixtures", "SCHEDULED"),
     RESULTS("Results", "FINISHED"),
     STANDINGS("Table", "")
@@ -60,7 +66,12 @@ fun KingdomMatchesSection(
     onSelectFeedMode: (FootballFeedMode) -> Unit,
     onRefresh: () -> Unit,
     onOpenBackendSettings: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    selectedSeason: String = "current",
+    onSelectSeason: (String) -> Unit = {},
+    expandedMatchId: Int? = null,
+    matchEventsState: MatchEventsUiState = MatchEventsUiState.Idle,
+    onToggleMatchEvents: (Int) -> Unit = {}
 ) {
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -75,7 +86,8 @@ fun KingdomMatchesSection(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.SportsSoccer,
@@ -91,7 +103,7 @@ fun KingdomMatchesSection(
                             fontWeight = FontWeight.ExtraBold
                         )
                         Text(
-                            text = "Real fixtures, scores & league tables via football-data.org",
+                            text = "No-key live scores, tables & events via WorldCup26 + OpenFootball",
                             style = MaterialTheme.typography.labelSmall,
                             color = KingdomColors.TextSecondary
                         )
@@ -136,20 +148,51 @@ fun KingdomMatchesSection(
         }
 
         item {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(FootballDataClient.SUPPORTED_SEASONS, key = { it.first }) { (seasonKey, label) ->
+                    val selected = selectedSeason == seasonKey
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (selected) KingdomColors.ElectricPurple.copy(alpha = 0.22f) else KingdomColors.SurfaceElevated,
+                        border = BorderStroke(1.dp, if (selected) KingdomColors.ElectricPurple else KingdomColors.Outline),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable { onSelectSeason(seasonKey) }
+                            .testTag("kingdom_season_${seasonKey.replace('-', '_')}")
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) KingdomColors.TextPrimary else KingdomColors.TextSecondary,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FootballFeedMode.entries.forEach { mode ->
+                    val disabledForArchive = selectedSeason != "current" &&
+                        (mode == FootballFeedMode.LIVE || mode == FootballFeedMode.STANDINGS)
                     val selected = feedMode == mode
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = if (selected) KingdomColors.PitchMint.copy(alpha = 0.18f) else KingdomColors.SurfaceElevated,
+                        color = when {
+                            selected -> KingdomColors.PitchMint.copy(alpha = 0.18f)
+                            disabledForArchive -> KingdomColors.SurfaceElevated.copy(alpha = 0.45f)
+                            else -> KingdomColors.SurfaceElevated
+                        },
                         border = BorderStroke(1.dp, if (selected) KingdomColors.PitchMint else KingdomColors.Outline),
                         modifier = Modifier
                             .weight(1f)
                             .minimumInteractiveComponentSize()
-                            .clickable { onSelectFeedMode(mode) }
+                            .clickable(enabled = !disabledForArchive) { onSelectFeedMode(mode) }
                             .testTag("kingdom_feed_${mode.name.lowercase()}")
                     ) {
                         Box(
@@ -159,8 +202,13 @@ fun KingdomMatchesSection(
                             Text(
                                 text = mode.label,
                                 style = MaterialTheme.typography.labelLarge,
-                                color = if (selected) KingdomColors.PitchMint else KingdomColors.TextSecondary,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                color = when {
+                                    selected -> KingdomColors.PitchMint
+                                    disabledForArchive -> KingdomColors.TextSecondary.copy(alpha = 0.45f)
+                                    else -> KingdomColors.TextSecondary
+                                },
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1
                             )
                         }
                     }
@@ -188,7 +236,7 @@ fun KingdomMatchesSection(
                                 modifier = Modifier.size(22.dp)
                             )
                             Text(
-                                text = "Loading live $selectedCompetition ${feedMode.label.lowercase()}…",
+                                text = "Loading $selectedCompetition ${feedMode.label.lowercase()}…",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = KingdomColors.TextSecondary
                             )
@@ -219,7 +267,7 @@ fun KingdomMatchesSection(
                                     tint = KingdomColors.RoyalGold
                                 )
                                 Text(
-                                    text = "Live Data Not Connected",
+                                    text = "Provider Unavailable for Competition",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = KingdomColors.GoldBright,
                                     fontWeight = FontWeight.Bold
@@ -241,7 +289,7 @@ fun KingdomMatchesSection(
                                     .height(48.dp)
                                     .testTag("kingdom_matches_connect_backend_button")
                             ) {
-                                Text("Connect Backend", fontWeight = FontWeight.Bold)
+                                Text("Backend Settings (Optional)", fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -281,22 +329,35 @@ fun KingdomMatchesSection(
                 val payload = uiState.payload
                 if (payload.matches.isEmpty()) {
                     item {
+                        val emptyMsg = if (feedMode == FootballFeedMode.LIVE) {
+                            "No live in-play matches right now for ${payload.competition.name}."
+                        } else {
+                            "No ${feedMode.label.lowercase()} returned for ${payload.competition.name} (${payload.season})."
+                        }
                         Text(
-                            text = "No ${feedMode.label.lowercase()} returned for ${payload.competition.name} right now.",
+                            text = emptyMsg,
                             style = MaterialTheme.typography.bodyMedium,
                             color = KingdomColors.TextSecondary,
                             modifier = Modifier.padding(12.dp)
                         )
                     }
                 } else {
-                    items(payload.matches, key = { "${it.matchId}_${it.utcDate}" }) { match ->
-                        MatchRowCard(match = match)
+                    items(payload.matches, key = { "${it.matchId}_${it.utcDate}_${it.homeTeam}" }) { match ->
+                        val isExpanded = expandedMatchId == match.matchId && match.matchId > 0
+                        MatchRowCard(
+                            match = match,
+                            isExpanded = isExpanded,
+                            matchEventsState = matchEventsState,
+                            onToggleEvents = { onToggleMatchEvents(match.matchId) }
+                        )
                     }
                 }
                 item {
                     AttributionFooter(
                         source = payload.source,
-                        cached = payload.cached
+                        cached = payload.cached,
+                        freshnessIso = payload.freshnessIso,
+                        season = payload.season
                     )
                 }
             }
@@ -306,7 +367,9 @@ fun KingdomMatchesSection(
                 if (payload.table.isEmpty()) {
                     item {
                         Text(
-                            text = "No standings table available for ${payload.competition.name}.",
+                            text = payload.note.ifBlank {
+                                "No standings table available for ${payload.competition.name}."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = KingdomColors.TextSecondary,
                             modifier = Modifier.padding(12.dp)
@@ -323,7 +386,9 @@ fun KingdomMatchesSection(
                 item {
                     AttributionFooter(
                         source = payload.source,
-                        cached = payload.cached
+                        cached = payload.cached,
+                        freshnessIso = payload.freshnessIso,
+                        season = payload.season
                     )
                 }
             }
@@ -332,9 +397,15 @@ fun KingdomMatchesSection(
 }
 
 @Composable
-private fun MatchRowCard(match: FootballMatchItem) {
+private fun MatchRowCard(
+    match: FootballMatchItem,
+    isExpanded: Boolean,
+    matchEventsState: MatchEventsUiState,
+    onToggleEvents: () -> Unit
+) {
     val isLive = match.status == "IN_PLAY" || match.status == "PAUSED" || match.status == "LIVE"
     val isFinished = match.status == "FINISHED"
+    val canExpandEvents = match.matchId > 0
     val accent = when {
         isLive -> KingdomColors.PitchMint
         isFinished -> KingdomColors.RoyalGold
@@ -346,7 +417,18 @@ private fun MatchRowCard(match: FootballMatchItem) {
         shape = RoundedCornerShape(16.dp),
         color = KingdomColors.SurfaceElevated,
         border = BorderStroke(1.dp, if (isLive) KingdomColors.PitchMint else KingdomColors.Outline),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (canExpandEvents) {
+                    Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable { onToggleEvents() }
+                        .testTag("match_card_${match.matchId}")
+                } else {
+                    Modifier
+                }
+            )
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -363,22 +445,42 @@ private fun MatchRowCard(match: FootballMatchItem) {
                         append(dateLabel)
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    color = KingdomColors.TextSecondary
+                    color = KingdomColors.TextSecondary,
+                    modifier = Modifier.weight(1f)
                 )
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = accent.copy(alpha = 0.16f),
-                    border = BorderStroke(1.dp, accent.copy(alpha = 0.5f))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = if (isLive) "LIVE" else match.status.replace('_', ' '),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = accent,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = accent.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.5f))
+                    ) {
+                        val badgeText = when {
+                            isLive && match.clock.isNotBlank() -> "LIVE ${match.clock}"
+                            isLive -> "LIVE"
+                            else -> match.status.replace('_', ' ')
+                        }
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                    if (canExpandEvents) {
+                        Icon(
+                            imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = if (isExpanded) "Hide match events" else "Show match events",
+                            tint = KingdomColors.TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -415,6 +517,113 @@ private fun MatchRowCard(match: FootballMatchItem) {
                     modifier = Modifier.weight(1f)
                 )
             }
+
+            if (match.venue.isNotBlank()) {
+                Text(
+                    text = match.venue,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = KingdomColors.TextSecondary
+                )
+            }
+
+            if (isExpanded) {
+                HorizontalDivider(color = KingdomColors.Outline.copy(alpha = 0.5f))
+                when (matchEventsState) {
+                    is MatchEventsUiState.Loading -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = KingdomColors.RoyalGold,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Loading real match events…",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = KingdomColors.TextSecondary
+                            )
+                        }
+                    }
+
+                    is MatchEventsUiState.Error -> {
+                        Text(
+                            text = matchEventsState.message,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = KingdomColors.AlertCoral
+                        )
+                    }
+
+                    is MatchEventsUiState.Loaded -> {
+                        val evPayload = matchEventsState.payload
+                        if (evPayload.venue.isNotBlank() && match.venue.isBlank()) {
+                            Text(
+                                text = "Venue: ${evPayload.venue}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = KingdomColors.TextSecondary
+                            )
+                        }
+                        if (evPayload.events.isEmpty()) {
+                            Text(
+                                text = "No recorded match events yet.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = KingdomColors.TextSecondary
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                evPayload.events.forEach { ev ->
+                                    MatchEventLine(event = ev)
+                                }
+                            }
+                        }
+                        Text(
+                            text = "Events source: ${evPayload.source}${if (evPayload.cached) " • cached" else ""}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = KingdomColors.TextSecondary.copy(alpha = 0.8f)
+                        )
+                    }
+
+                    MatchEventsUiState.Idle -> Unit
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MatchEventLine(event: FootballMatchEventItem) {
+    val accent = when (event.type) {
+        "GOAL", "PENALTY" -> KingdomColors.PitchMint
+        "RED_CARD" -> KingdomColors.AlertCoral
+        "YELLOW_CARD" -> KingdomColors.RoyalGold
+        else -> KingdomColors.TextSecondary
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = event.minute.ifBlank { "•" },
+            style = MaterialTheme.typography.labelSmall,
+            color = accent,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.width(34.dp)
+        )
+        Text(
+            text = event.detail.ifBlank { event.label },
+            style = MaterialTheme.typography.labelSmall,
+            color = KingdomColors.TextPrimary,
+            modifier = Modifier.weight(1f)
+        )
+        if (event.teamSide.isNotBlank()) {
+            Text(
+                text = event.teamSide,
+                style = MaterialTheme.typography.labelSmall,
+                color = KingdomColors.TextSecondary
+            )
         }
     }
 }
@@ -501,11 +710,20 @@ private fun StandingRowCard(row: LeagueStandingRow) {
 }
 
 @Composable
-private fun AttributionFooter(source: String, cached: Boolean) {
+private fun AttributionFooter(
+    source: String,
+    cached: Boolean,
+    freshnessIso: String = "",
+    season: String = ""
+) {
+    val syncSuffix = freshnessIso.take(16).replace("T", " ").takeIf { it.isNotBlank() }?.let { " • synced $it UTC" }.orEmpty()
+    val seasonSuffix = season.takeIf { it.isNotBlank() && it != "current" }?.let { " • season $it" }.orEmpty()
     Text(
-        text = "Source: $source${if (cached) " • cached" else " • live"} (proxied securely by your Neon backend)",
+        text = "Source: $source${if (cached) " • cached" else " • live"}$seasonSuffix$syncSuffix",
         style = MaterialTheme.typography.labelSmall,
         color = KingdomColors.TextSecondary,
-        modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
+        modifier = Modifier
+            .padding(top = 4.dp, bottom = 12.dp)
+            .testTag("kingdom_matches_attribution_footer")
     )
 }

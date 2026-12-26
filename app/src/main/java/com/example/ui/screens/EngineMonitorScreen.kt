@@ -52,6 +52,7 @@ import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.RoutingMode
 import com.example.model.TelemetryEvent
+import com.example.quota.NeonQuotaState
 import com.example.ui.components.ModelLogoPairBadge
 import com.example.ui.components.NeonAccessQuotaBanner
 import com.example.ui.components.NeonEngineBadge
@@ -84,7 +85,8 @@ fun EngineMonitorScreen(
     backgroundExecutionEnabled: Boolean = true,
     backgroundTasks: List<BackgroundTaskRecord> = emptyList(),
     onToggleBackgroundExecution: (Boolean) -> Unit = {},
-    onClearFinishedBackgroundTasks: () -> Unit = {}
+    onClearFinishedBackgroundTasks: () -> Unit = {},
+    quotaState: NeonQuotaState? = null
 ) {
     Box(
         modifier = modifier.fillMaxSize(),
@@ -128,7 +130,8 @@ fun EngineMonitorScreen(
                     NeonAccessQuotaBanner(
                         membershipTier = membershipTier,
                         freePromptsUsed = freePromptsUsed,
-                        onUpgradeClick = onUpgradeClick
+                        onUpgradeClick = onUpgradeClick,
+                        quotaState = quotaState
                     )
                 }
             } else {

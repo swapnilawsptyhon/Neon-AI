@@ -34,11 +34,13 @@ import com.example.muse.SentinelPrivacyFilter
 import com.example.muse.SubscriptionPortals
 import com.example.work.MuseHeartbeatWorker
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -50,6 +52,8 @@ class MuseViewModel(
 
     private var store: MuseWorkspaceStore? = null
     private var appContext: Context? = null
+    private var authorizeQuotaHook: (suspend (requestId: String) -> String?)? = null
+    private var releaseQuotaHook: (suspend (requestId: String) -> Unit)? = null
 
     private val _selectedSection = MutableStateFlow(MuseSection.HOME)
     val selectedSection: StateFlow<MuseSection> = _selectedSection.asStateFlow()
@@ -119,6 +123,14 @@ class MuseViewModel(
         _auditLog.value = loaded.auditLog
         _triagedEmails.value = loaded.triagedEmails
         _subscriptions.value = loaded.subscriptions
+    }
+
+    fun attachQuotaHooks(
+        authorize: suspend (requestId: String) -> String?,
+        release: suspend (requestId: String) -> Unit
+    ) {
+        authorizeQuotaHook = authorize
+        releaseQuotaHook = release
     }
 
     fun refreshFromStore() {
@@ -232,10 +244,20 @@ class MuseViewModel(
         val trimmed = goalPrompt.trim()
         if (trimmed.isEmpty() || _actionState.value is MuseActionState.Running) return
         val sanitized = applySentinelRedaction(trimmed, "Goal Planner")
+        val requestId = "muse_goal_${UUID.randomUUID().toString().take(10)}"
         _actionState.value = MuseActionState.Running("Planning goal & approvals…")
         viewModelScope.launch {
+            var quotaReserved = false
+            var completed = false
             try {
+                val deny = authorizeQuotaHook?.invoke(requestId)
+                if (deny != null) {
+                    _actionState.value = MuseActionState.Error(deny)
+                    return@launch
+                }
+                quotaReserved = true
                 val result = engine.planGoal(sanitized, _memories.value)
+                completed = true
                 _goals.update { listOf(result.goal) + it }
                 if (result.approvals.isNotEmpty()) {
                     _approvals.update { result.approvals + it }
@@ -253,8 +275,14 @@ class MuseViewModel(
                 persist()
                 _actionState.value = MuseActionState.Idle
             } catch (ce: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) { releaseQuotaHook?.invoke(requestId) }
+                }
                 throw ce
             } catch (e: Exception) {
+                if (quotaReserved && !completed) {
+                    releaseQuotaHook?.invoke(requestId)
+                }
                 _actionState.value = MuseActionState.Error(
                     e.message?.takeIf { it.isNotBlank() } ?: "Couldn't plan goal right now. Try again."
                 )
@@ -309,10 +337,20 @@ class MuseViewModel(
 
     fun refreshIdeas() {
         if (_actionState.value is MuseActionState.Running) return
+        val requestId = "muse_ideas_${UUID.randomUUID().toString().take(10)}"
         _actionState.value = MuseActionState.Running("Generating proactive ideas…")
         viewModelScope.launch {
+            var quotaReserved = false
+            var completed = false
             try {
+                val deny = authorizeQuotaHook?.invoke(requestId)
+                if (deny != null) {
+                    _actionState.value = MuseActionState.Error(deny)
+                    return@launch
+                }
+                quotaReserved = true
                 val fresh = engine.generateProactiveIdeas(_goals.value, _spaces.value, _memories.value)
+                completed = true
                 _ideas.value = fresh
                 recordAuditInternal(
                     action = "Ideas Refreshed",
@@ -323,8 +361,14 @@ class MuseViewModel(
                 persist()
                 _actionState.value = MuseActionState.Idle
             } catch (ce: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) { releaseQuotaHook?.invoke(requestId) }
+                }
                 throw ce
             } catch (e: Exception) {
+                if (quotaReserved && !completed) {
+                    releaseQuotaHook?.invoke(requestId)
+                }
                 _actionState.value = MuseActionState.Error(
                     e.message?.takeIf { it.isNotBlank() } ?: "Couldn't generate ideas right now."
                 )
@@ -375,33 +419,51 @@ class MuseViewModel(
         if (trimmed.isEmpty() || _actionState.value is MuseActionState.Running) return
         val target = _threads.value.firstOrNull { it.id == threadId } ?: return
         val sanitized = applySentinelRedaction(trimmed, "Side Chat")
-        val now = nowTimestamp()
-        val userMsg = MuseChatMessage(
-            id = UUID.randomUUID().toString(),
-            isUser = true,
-            text = trimmed,
-            timestamp = now
-        )
-        _threads.update { list ->
-            list.map { th ->
-                if (th.id == threadId) th.copy(messages = th.messages + userMsg, updatedAt = now) else th
-            }
-        }
-        persist()
+        val requestId = "muse_thread_${UUID.randomUUID().toString().take(10)}"
         _actionState.value = MuseActionState.Running("Muse replying in ${target.title}…")
         viewModelScope.launch {
+            var quotaReserved = false
+            var completed = false
             try {
+                val deny = authorizeQuotaHook?.invoke(requestId)
+                if (deny != null) {
+                    _actionState.value = MuseActionState.Error(deny)
+                    return@launch
+                }
+                quotaReserved = true
+                val now = nowTimestamp()
+                val userMsg = MuseChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    isUser = true,
+                    text = trimmed,
+                    timestamp = now
+                )
+                val priorMessages = _threads.value.firstOrNull { it.id == threadId }?.messages ?: target.messages
+                _threads.update { list ->
+                    list.map { th ->
+                        if (th.id == threadId) th.copy(messages = th.messages + userMsg, updatedAt = now) else th
+                    }
+                }
+                persist()
+
                 val (reply, modelUsed) = engine.replySideThread(
                     threadTitle = target.title,
                     contextGoalTitle = target.contextGoalTitle,
-                    history = target.messages,
+                    history = priorMessages,
                     userMessage = sanitized,
                     memories = _memories.value
                 )
+                val cleanReply = reply.trim()
+                if (cleanReply.isBlank()) {
+                    releaseQuotaHook?.invoke(requestId)
+                    _actionState.value = MuseActionState.Error("Muse returned an empty reply. Try again.")
+                    return@launch
+                }
+                completed = true
                 val assistantMsg = MuseChatMessage(
                     id = UUID.randomUUID().toString(),
                     isUser = false,
-                    text = reply.trim(),
+                    text = cleanReply,
                     modelUsed = modelUsed,
                     timestamp = nowTimestamp()
                 )
@@ -417,8 +479,14 @@ class MuseViewModel(
                 persist()
                 _actionState.value = MuseActionState.Idle
             } catch (ce: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) { releaseQuotaHook?.invoke(requestId) }
+                }
                 throw ce
             } catch (e: Exception) {
+                if (quotaReserved && !completed) {
+                    releaseQuotaHook?.invoke(requestId)
+                }
                 _actionState.value = MuseActionState.Error(
                     e.message?.takeIf { it.isNotBlank() } ?: "Couldn't get reply in side chat."
                 )
@@ -493,9 +561,18 @@ class MuseViewModel(
     fun runHeartbeatNow(heartbeatId: String) {
         if (_actionState.value is MuseActionState.Running) return
         val hb = _heartbeats.value.firstOrNull { it.id == heartbeatId } ?: return
+        val requestId = "muse_hb_${UUID.randomUUID().toString().take(10)}"
         _actionState.value = MuseActionState.Running("Running check-in: ${hb.title}…")
         viewModelScope.launch {
+            var quotaReserved = false
+            var completed = false
             try {
+                val deny = authorizeQuotaHook?.invoke(requestId)
+                if (deny != null) {
+                    _actionState.value = MuseActionState.Error(deny)
+                    return@launch
+                }
+                quotaReserved = true
                 val (brief, modelUsed) = engine.generateHeartbeatBrief(
                     heartbeatTitle = hb.title,
                     heartbeatPrompt = hb.prompt,
@@ -504,6 +581,7 @@ class MuseViewModel(
                     spaces = _spaces.value,
                     memories = _memories.value
                 )
+                completed = true
                 val now = nowTimestamp()
                 _heartbeats.update { list ->
                     list.map { current ->
@@ -523,8 +601,14 @@ class MuseViewModel(
                 persist()
                 _actionState.value = MuseActionState.Idle
             } catch (ce: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) { releaseQuotaHook?.invoke(requestId) }
+                }
                 throw ce
             } catch (e: Exception) {
+                if (quotaReserved && !completed) {
+                    releaseQuotaHook?.invoke(requestId)
+                }
                 _actionState.value = MuseActionState.Error(
                     e.message?.takeIf { it.isNotBlank() } ?: "Couldn't run check-in right now."
                 )
@@ -572,17 +656,33 @@ class MuseViewModel(
         val trimmed = prompt.trim()
         if (trimmed.isEmpty() || _actionState.value is MuseActionState.Running) return
         val sanitized = applySentinelRedaction(trimmed, "Spaces Builder")
+        val requestId = "muse_space_${UUID.randomUUID().toString().take(10)}"
         _actionState.value = MuseActionState.Running("Building custom Space…")
         viewModelScope.launch {
+            var quotaReserved = false
+            var completed = false
             try {
+                val deny = authorizeQuotaHook?.invoke(requestId)
+                if (deny != null) {
+                    _actionState.value = MuseActionState.Error(deny)
+                    return@launch
+                }
+                quotaReserved = true
                 val space = engine.generateSpace(sanitized, _memories.value)
+                completed = true
                 _spaces.update { listOf(space) + it }
                 recordAuditInternal("Space Created", space.title, MuseRiskLevel.LOW, "Allowed")
                 persist()
                 _actionState.value = MuseActionState.Idle
             } catch (ce: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) { releaseQuotaHook?.invoke(requestId) }
+                }
                 throw ce
             } catch (e: Exception) {
+                if (quotaReserved && !completed) {
+                    releaseQuotaHook?.invoke(requestId)
+                }
                 _actionState.value = MuseActionState.Error(
                     e.message?.takeIf { it.isNotBlank() } ?: "Couldn't create Space right now. Try again."
                 )
@@ -648,10 +748,20 @@ class MuseViewModel(
         val trimmed = creativePrompt.trim()
         if (trimmed.isEmpty() || _actionState.value is MuseActionState.Running) return
         val sanitized = applySentinelRedaction(trimmed, "Creative Studio")
+        val requestId = "muse_story_${UUID.randomUUID().toString().take(10)}"
         _actionState.value = MuseActionState.Running("Directing 30s storyboard…")
         viewModelScope.launch {
+            var quotaReserved = false
+            var completed = false
             try {
+                val deny = authorizeQuotaHook?.invoke(requestId)
+                if (deny != null) {
+                    _actionState.value = MuseActionState.Error(deny)
+                    return@launch
+                }
+                quotaReserved = true
                 val storyboard = engine.generateStoryboard(sanitized, _memories.value)
+                completed = true
                 _storyboards.update { listOf(storyboard) + it }
                 recordAuditInternal(
                     action = "Storyboard Created",
@@ -662,8 +772,14 @@ class MuseViewModel(
                 persist()
                 _actionState.value = MuseActionState.Idle
             } catch (ce: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) { releaseQuotaHook?.invoke(requestId) }
+                }
                 throw ce
             } catch (e: Exception) {
+                if (quotaReserved && !completed) {
+                    releaseQuotaHook?.invoke(requestId)
+                }
                 _actionState.value = MuseActionState.Error(
                     e.message?.takeIf { it.isNotBlank() } ?: "Couldn't generate storyboard right now. Try again."
                 )
@@ -740,10 +856,20 @@ class MuseViewModel(
         val trimmed = rawEmailText.trim()
         if (trimmed.isEmpty() || _actionState.value is MuseActionState.Running) return
         val sanitized = applySentinelRedaction(trimmed, "Email Triage")
+        val requestId = "muse_email_${UUID.randomUUID().toString().take(10)}"
         _actionState.value = MuseActionState.Running("Triaging email via Firebase AI…")
         viewModelScope.launch {
+            var quotaReserved = false
+            var completed = false
             try {
+                val deny = authorizeQuotaHook?.invoke(requestId)
+                if (deny != null) {
+                    _actionState.value = MuseActionState.Error(deny)
+                    return@launch
+                }
+                quotaReserved = true
                 val result = engine.triageEmail(sanitized, _memories.value)
+                completed = true
                 _triagedEmails.update { listOf(result) + it }
                 recordAuditInternal(
                     action = "Email Triaged",
@@ -754,8 +880,14 @@ class MuseViewModel(
                 persist()
                 _actionState.value = MuseActionState.Idle
             } catch (ce: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) { releaseQuotaHook?.invoke(requestId) }
+                }
                 throw ce
             } catch (e: Exception) {
+                if (quotaReserved && !completed) {
+                    releaseQuotaHook?.invoke(requestId)
+                }
                 _actionState.value = MuseActionState.Error(
                     e.message?.takeIf { it.isNotBlank() } ?: "Couldn't triage email right now."
                 )
@@ -857,10 +989,20 @@ class MuseViewModel(
     fun runSubscriptionAudit() {
         val active = _subscriptions.value.filter { it.status != MuseSubscriptionStatus.CANCELLED }
         if (active.isEmpty() || _actionState.value is MuseActionState.Running) return
+        val requestId = "muse_sub_${UUID.randomUUID().toString().take(10)}"
         _actionState.value = MuseActionState.Running("Auditing subscriptions for savings…")
         viewModelScope.launch {
+            var quotaReserved = false
+            var completed = false
             try {
+                val deny = authorizeQuotaHook?.invoke(requestId)
+                if (deny != null) {
+                    _actionState.value = MuseActionState.Error(deny)
+                    return@launch
+                }
+                quotaReserved = true
                 val audit = engine.auditSubscriptions(active, _memories.value)
+                completed = true
                 _latestSubAudit.value = audit
                 val flaggedSet = audit.flaggedNames.map { it.lowercase() }.toSet()
                 if (flaggedSet.isNotEmpty()) {
@@ -885,8 +1027,14 @@ class MuseViewModel(
                 persist()
                 _actionState.value = MuseActionState.Idle
             } catch (ce: CancellationException) {
+                if (quotaReserved && !completed) {
+                    withContext(NonCancellable) { releaseQuotaHook?.invoke(requestId) }
+                }
                 throw ce
             } catch (e: Exception) {
+                if (quotaReserved && !completed) {
+                    releaseQuotaHook?.invoke(requestId)
+                }
                 _actionState.value = MuseActionState.Error(
                     e.message?.takeIf { it.isNotBlank() } ?: "Couldn't audit subscriptions right now."
                 )

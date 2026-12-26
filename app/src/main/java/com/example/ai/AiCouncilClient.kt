@@ -83,6 +83,7 @@ sealed interface AiCouncilUiState {
 class AiCouncilClient(
     private val baseUrlProvider: () -> String?,
     private val authTokenProvider: () -> String? = { null },
+    private val accountIdProvider: () -> String? = { null },
     private val transport: FlightHttpTransport = HttpsFlightTransport,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
@@ -93,6 +94,7 @@ class AiCouncilClient(
     ) : this(
         baseUrlProvider = { FlightBookingValidator.normalizeBaseUrl(rawBaseUrl) },
         authTokenProvider = { null },
+        accountIdProvider = { null },
         transport = transport,
         ioDispatcher = ioDispatcher
     )
@@ -103,7 +105,8 @@ class AiCouncilClient(
     suspend fun askAllPlatforms(
         prompt: String,
         maxTokens: Int = 650,
-        synthesize: Boolean = true
+        synthesize: Boolean = true,
+        requestId: String? = null
     ): AiCouncilUiState {
         val cleanPrompt = prompt.trim()
         if (cleanPrompt.isEmpty()) {
@@ -126,7 +129,11 @@ class AiCouncilClient(
                 val response = transport.execute(
                     method = "POST",
                     url = "$activeBase/v1/ai/council",
-                    headers = com.example.net.BackendConnectionManager.authHeadersFor(authTokenProvider()),
+                    headers = com.example.net.BackendConnectionManager.quotaHeadersFor(
+                        token = authTokenProvider(),
+                        accountId = accountIdProvider(),
+                        requestId = requestId
+                    ),
                     jsonBody = payload
                 )
                 if (response.statusCode !in 200..299) {

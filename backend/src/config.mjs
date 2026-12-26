@@ -17,6 +17,7 @@ export function loadConfig(env = process.env) {
     backendClientToken: String(env.BACKEND_CLIENT_TOKEN || '').trim(),
     adminApiToken: String(env.ADMIN_API_TOKEN || '').trim(),
     rateLimitPerMinute: parsePositiveInt(env.RATE_LIMIT_PER_MINUTE, 60, 1, 10000),
+    freeDailyLimit: parsePositiveInt(env.FREE_DAILY_LIMIT, 20, 1, 1000),
     offerCacheTtlMs: parsePositiveInt(env.OFFER_CACHE_TTL_MS, 15 * 60 * 1000, 30_000, 60 * 60 * 1000),
     upstreamTimeoutMs: parsePositiveInt(env.UPSTREAM_TIMEOUT_MS, 15_000, 1_000, 60_000),
     duffel: Object.freeze({
@@ -59,6 +60,16 @@ export function loadConfig(env = process.env) {
       baseUrl: normalizeUpstreamBase(
         env.FOOTBALL_DATA_API_BASE_URL,
         'https://api.football-data.org/v4'
+      ),
+      worldcup26Enabled: String(env.WORLDCUP26_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
+      worldcup26BaseUrl: normalizeUpstreamBase(
+        env.WORLDCUP26_API_BASE_URL,
+        'https://worldcup26.ir'
+      ),
+      openFootballEnabled: String(env.OPENFOOTBALL_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
+      openFootballBaseUrl: normalizeUpstreamBase(
+        env.OPENFOOTBALL_BASE_URL,
+        'https://raw.githubusercontent.com/openfootball/football.json/master'
       ),
     }),
   });

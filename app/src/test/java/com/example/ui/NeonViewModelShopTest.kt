@@ -68,25 +68,29 @@ class NeonViewModelShopTest {
     }
 
     @Test
-    fun `non-member quota blocks chat lab and shopper when exhausted until upgraded`() {
+    fun `free plan 20 daily quota blocks chat lab shopper and council when exhausted until upgraded`() {
         val vm = createViewModel()
-        val field = NeonViewModel::class.java.getDeclaredField("_freePromptsUsed")
-        field.isAccessible = true
-        @Suppress("UNCHECKED_CAST")
-        val flow = field.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<Int>
-        flow.value = NeonMembershipTier.FREE.freeRequestLimit!!
+        assertEquals(20, NeonMembershipTier.FREE.freeRequestLimit)
+        vm.setQuotaUsageForTest(NeonMembershipTier.FREE.freeRequestLimit!!)
 
         assertTrue(vm.isFreeLimitReached())
+        assertEquals(20, vm.quotaState.value.usedToday)
+        assertEquals(0, vm.quotaState.value.remainingToday)
 
         vm.sendChatMessage("Test message")
         val chatErr = vm.chatStreamState.value as ChatStreamState.Error
         assertFalse(chatErr.canRetry)
+        // Blocked message must not pollute existing conversation timeline
+        assertTrue(vm.messages.value.isEmpty())
 
         vm.generateBlueprint("Test topic")
         assertTrue(vm.labUiState.value is LabUiState.Error)
 
         vm.askNeonShopper("Test query")
         assertTrue(vm.shopperState.value is NeonShopperState.Error)
+
+        vm.askAllAiCouncil("Test topic")
+        assertTrue(vm.aiCouncilState.value is com.example.ai.AiCouncilUiState.Error)
 
         vm.openMembershipStore()
         assertEquals(StudioTab.SHOP, vm.selectedTab.value)

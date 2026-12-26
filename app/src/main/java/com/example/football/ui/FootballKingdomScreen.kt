@@ -66,6 +66,7 @@ import com.example.football.KingdomTab
 import com.example.football.QuizDifficulty
 import com.example.football.ProgressionPath
 import com.example.model.NeonMembershipTier
+import com.example.quota.NeonQuotaState
 
 @Composable
 fun FootballKingdomScreen(
@@ -77,11 +78,17 @@ fun FootballKingdomScreen(
     coachDraft: String? = null,
     relevantMemories: (String) -> List<String> = { emptyList() },
     footballDataClient: FootballDataClient? = null,
-    onOpenBackendSettings: () -> Unit = {}
+    onOpenBackendSettings: () -> Unit = {},
+    quotaState: NeonQuotaState? = null,
+    onAuthorizeCoachRequest: (suspend (requestId: String) -> String?)? = null,
+    onReleaseCoachRequest: (suspend (requestId: String) -> Unit)? = null
 ) {
     val context = LocalContext.current
-    LaunchedEffect(context, initialTab, footballDataClient) {
+    LaunchedEffect(context, initialTab, footballDataClient, onAuthorizeCoachRequest, onReleaseCoachRequest) {
         footballDataClient?.let { viewModel.attachFootballDataClient(it) }
+        if (onAuthorizeCoachRequest != null && onReleaseCoachRequest != null) {
+            viewModel.attachQuotaHooks(onAuthorizeCoachRequest, onReleaseCoachRequest)
+        }
         viewModel.attachStorage(context)
         initialTab?.let { viewModel.selectTab(it) }
     }
@@ -91,7 +98,10 @@ fun FootballKingdomScreen(
     val coachState by viewModel.coachState.collectAsStateWithLifecycle()
     val selectedCompetition by viewModel.selectedCompetition.collectAsStateWithLifecycle()
     val feedMode by viewModel.feedMode.collectAsStateWithLifecycle()
+    val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
     val matchesUiState by viewModel.matchesUiState.collectAsStateWithLifecycle()
+    val expandedMatchId by viewModel.expandedMatchId.collectAsStateWithLifecycle()
+    val matchEventsState by viewModel.matchEventsState.collectAsStateWithLifecycle()
 
     BackHandler(onBack = onClose)
 
@@ -118,11 +128,17 @@ fun FootballKingdomScreen(
         coachDraft = coachDraft,
         selectedCompetition = selectedCompetition,
         feedMode = feedMode,
+        selectedSeason = selectedSeason,
         matchesUiState = matchesUiState,
+        expandedMatchId = expandedMatchId,
+        matchEventsState = matchEventsState,
         onSelectCompetition = viewModel::selectCompetition,
         onSelectFeedMode = viewModel::selectFeedMode,
-        onRefreshMatches = viewModel::refreshMatchesFeed,
+        onSelectSeason = viewModel::selectSeason,
+        onRefreshMatches = { viewModel.refreshMatchesFeed(forceRefresh = true) },
+        onToggleMatchEvents = viewModel::toggleMatchEvents,
         onOpenBackendSettings = onOpenBackendSettings,
+        quotaState = quotaState,
         modifier = modifier
     )
 }
@@ -152,11 +168,17 @@ fun FootballKingdomContent(
     onClearCoachHistory: () -> Unit = {},
     selectedCompetition: String = "PL",
     feedMode: FootballFeedMode = FootballFeedMode.FIXTURES,
+    selectedSeason: String = "current",
     matchesUiState: FootballMatchesUiState = FootballMatchesUiState.Idle,
+    expandedMatchId: Int? = null,
+    matchEventsState: com.example.football.MatchEventsUiState = com.example.football.MatchEventsUiState.Idle,
     onSelectCompetition: (String) -> Unit = {},
     onSelectFeedMode: (FootballFeedMode) -> Unit = {},
+    onSelectSeason: (String) -> Unit = {},
     onRefreshMatches: () -> Unit = {},
-    onOpenBackendSettings: () -> Unit = {}
+    onToggleMatchEvents: (Int) -> Unit = {},
+    onOpenBackendSettings: () -> Unit = {},
+    quotaState: NeonQuotaState? = null
 ) {
     var showProfileDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
@@ -210,6 +232,24 @@ fun FootballKingdomContent(
                         style = MaterialTheme.typography.labelSmall,
                         color = KingdomColors.TextSecondary
                     )
+                }
+                if (quotaState != null && quotaState.tier == NeonMembershipTier.FREE && quotaState.dailyLimit != null) {
+                    val left = (quotaState.remainingToday ?: 0).coerceAtLeast(0)
+                    val accent = if (left == 0) KingdomColors.AlertCoral else KingdomColors.RoyalGold
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = accent.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
+                        modifier = Modifier.testTag("kingdom_quota_pill")
+                    ) {
+                        Text(
+                            text = "FREE $left/${quotaState.dailyLimit}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
 
@@ -317,6 +357,11 @@ fun FootballKingdomContent(
                                 onSelectFeedMode = onSelectFeedMode,
                                 onRefresh = onRefreshMatches,
                                 onOpenBackendSettings = onOpenBackendSettings,
+                                selectedSeason = selectedSeason,
+                                onSelectSeason = onSelectSeason,
+                                expandedMatchId = expandedMatchId,
+                                matchEventsState = matchEventsState,
+                                onToggleMatchEvents = onToggleMatchEvents,
                                 modifier = Modifier.fillMaxSize()
                             )
                             KingdomTab.PATHS -> KingdomPathsSection(

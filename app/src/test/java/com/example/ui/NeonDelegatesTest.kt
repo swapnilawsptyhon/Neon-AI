@@ -54,6 +54,11 @@ class NeonDelegatesTest {
         var activePersonaId: String? = null
         var tasks: List<PlannerTask> = emptyList()
         var backendUrl: String? = null
+        var quotaAccountId: String = "test_acct_001"
+        var membershipTier: com.example.model.NeonMembershipTier = com.example.model.NeonMembershipTier.FREE
+        var quotaDayKeyUtc: String = ""
+        var quotaUsedToday: Int = 0
+        var quotaConsumedIds: List<String> = emptyList()
         var memoryWrites = 0
         var taskWrites = 0
 
@@ -75,6 +80,17 @@ class NeonDelegatesTest {
         override fun savePlannerTasks(items: List<PlannerTask>) { taskWrites++; tasks = items }
         override fun loadBackendBaseUrl() = backendUrl
         override fun saveBackendBaseUrl(url: String?) { backendUrl = url }
+        override fun loadOrCreateQuotaAccountId() = quotaAccountId
+        override fun loadMembershipTier() = membershipTier
+        override fun saveMembershipTier(tier: com.example.model.NeonMembershipTier) { membershipTier = tier }
+        override fun loadQuotaDayKeyUtc() = quotaDayKeyUtc
+        override fun loadQuotaUsedToday() = quotaUsedToday
+        override fun loadQuotaConsumedIds() = quotaConsumedIds
+        override fun saveQuotaSnapshot(dayKeyUtc: String, usedToday: Int, consumedIds: List<String>) {
+            quotaDayKeyUtc = dayKeyUtc
+            quotaUsedToday = usedToday
+            quotaConsumedIds = consumedIds
+        }
         override fun clearAllLocalData() {
             darkThemeValue = true
             autoSpeak = false
@@ -364,6 +380,75 @@ class NeonDelegatesTest {
             delay(80L)
             assertNull(runner.activeAgentRun.value)
             assertTrue(delivered.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun agentRunnerDelegateConsumesSingleRequestPerMultiStepGoalAndRefundsOnStartFailure() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val backing = FakePreferencesStore()
+            val quota = com.example.quota.NeonQuotaDelegate(store = backing)
+            val seenRequestIds = mutableListOf<String>()
+
+            val runner = AgentRunnerDelegate(
+                scope = scope,
+                callbacks = AgentRunnerCallbacks(
+                    enabledMemoryTexts = { emptyList() },
+                    requireActionConfirmation = { false },
+                    selectedPersona = { NeonPersona.ARCHITECT },
+                    isLiveFlightBackendConfigured = { false },
+                    currentTimestamp = { "12:00:00" },
+                    classifyBackendIntent = { _, _, _ -> null },
+                    classifyLocalIntent = { goal, _, _ ->
+                        if (goal.contains("fail")) throw IllegalStateException("Intent outage")
+                        AgentIntentPlan(
+                            summary = "Multi-step research + coding",
+                            research = AgentResearchIntent("Architecture"),
+                            coding = AgentCodingIntent("Implement quota")
+                        ) to "Gemini Test"
+                    },
+                    addMemory = { null },
+                    addPlannerTask = { _, _, _, _, _ -> },
+                    openFlightsTab = {},
+                    startLiveFlightSearch = {},
+                    openFlightCheckoutTab = {},
+                    openFootballKingdom = { _, _ -> },
+                    runResearchCouncil = { AiCouncilUiState.NotConfigured(prompt = "", message = "Not configured") },
+                    runSpecialistPrompt = { _, _ ->
+                        AgentGeneratedMessage("agent", "- Verified\n- Tested\n- Done", EngineUsed.GEMINI_4_NEON, false, 4L)
+                    },
+                    deliverMessage = {},
+                    authorizeQuotaRequest = { reqId, mod ->
+                        seenRequestIds += reqId
+                        val auth = quota.authorizeRequest(mod, reqId)
+                        if (auth.allowed) null else auth.errorMessage
+                    },
+                    releaseQuotaRequest = { reqId -> quota.releaseRequest(reqId) },
+                    classifyBackendIntentWithRequest = { _, _, _, reqId ->
+                        seenRequestIds += reqId
+                        BackendIntentResult.NotConfigured
+                    },
+                    runResearchCouncilWithRequest = { _, reqId ->
+                        seenRequestIds += reqId
+                        AiCouncilUiState.NotConfigured(prompt = "", message = "Not configured")
+                    }
+                )
+            )
+
+            // 1. Multi-step goal (Analyze + Research Council + Code Architect + AI Brief) uses exactly 1 request total
+            runner.startAgentTask("Research and code quota")
+            waitUntil { runner.activeAgentRun.value?.status == AgentRunStatus.COMPLETED }
+            assertEquals(1, quota.quotaState.value.usedToday)
+            assertEquals(19, quota.quotaState.value.remainingToday)
+            assertEquals(1, seenRequestIds.distinct().size)
+
+            // 2. Goal failing at intent stage releases its reserved request (remains 1 used)
+            runner.startAgentTask("Please fail now")
+            waitUntil { runner.activeAgentRun.value?.status == AgentRunStatus.PARTIAL_FAILURE }
+            assertEquals(1, quota.quotaState.value.usedToday)
         } finally {
             scope.cancel()
         }

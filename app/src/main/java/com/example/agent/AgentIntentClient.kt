@@ -42,6 +42,7 @@ sealed interface BackendIntentResult {
 class AgentIntentClient(
     private val baseUrlProvider: () -> String?,
     private val authTokenProvider: () -> String? = { null },
+    private val accountIdProvider: () -> String? = { null },
     private val transport: FlightHttpTransport = HttpsFlightTransport,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
@@ -52,6 +53,7 @@ class AgentIntentClient(
     ) : this(
         baseUrlProvider = { FlightBookingValidator.normalizeBaseUrl(rawBaseUrl) },
         authTokenProvider = { null },
+        accountIdProvider = { null },
         transport = transport,
         ioDispatcher = ioDispatcher
     )
@@ -62,7 +64,8 @@ class AgentIntentClient(
     suspend fun classifyIntent(
         goal: String,
         enabledMemories: List<String>,
-        todayIso: String
+        todayIso: String,
+        requestId: String? = null
     ): BackendIntentResult {
         val cleanGoal = goal.trim()
         if (cleanGoal.isEmpty()) {
@@ -81,7 +84,11 @@ class AgentIntentClient(
                 val response = transport.execute(
                     method = "POST",
                     url = "$activeBase/v1/ai/intent",
-                    headers = com.example.net.BackendConnectionManager.authHeadersFor(authTokenProvider()),
+                    headers = com.example.net.BackendConnectionManager.quotaHeadersFor(
+                        token = authTokenProvider(),
+                        accountId = accountIdProvider(),
+                        requestId = requestId
+                    ),
                     jsonBody = payload
                 )
                 if (response.statusCode == 503) {

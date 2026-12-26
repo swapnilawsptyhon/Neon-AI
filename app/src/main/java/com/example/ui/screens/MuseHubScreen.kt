@@ -71,6 +71,7 @@ import com.example.model.MuseSection
 import com.example.model.MuseSubscriptionStatus
 import com.example.model.SavedCard
 import com.example.model.StudioTab
+import com.example.quota.NeonQuotaState
 import com.example.ui.MuseViewModel
 import com.example.ui.components.MuseAiLogoBadge
 import com.example.ui.components.MuseApprovalsSection
@@ -110,7 +111,10 @@ fun MuseHubScreen(
     onSelectCard: (String) -> Unit = {},
     onAddCard: (String, String, String, String) -> Boolean = { _, _, _, _ -> false },
     modifier: Modifier = Modifier,
-    museViewModel: MuseViewModel = viewModel()
+    museViewModel: MuseViewModel = viewModel(),
+    quotaState: NeonQuotaState? = null,
+    onAuthorizeMuseRequest: (suspend (requestId: String) -> String?)? = null,
+    onReleaseMuseRequest: (suspend (requestId: String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val openInAppWeb = LocalOpenInAppWeb.current
@@ -192,8 +196,11 @@ fun MuseHubScreen(
         }
     }
 
-    LaunchedEffect(context) {
+    LaunchedEffect(context, onAuthorizeMuseRequest, onReleaseMuseRequest) {
         museViewModel.attachContext(context)
+        if (onAuthorizeMuseRequest != null && onReleaseMuseRequest != null) {
+            museViewModel.attachQuotaHooks(onAuthorizeMuseRequest, onReleaseMuseRequest)
+        }
         museViewModel.refreshFromStore()
     }
 
@@ -264,6 +271,25 @@ fun MuseHubScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+
+                if (quotaState != null && quotaState.tier.freeRequestLimit != null && quotaState.dailyLimit != null) {
+                    val left = (quotaState.remainingToday ?: 0).coerceAtLeast(0)
+                    val accent = if (left == 0) NeonCoral else NeonAmber
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = accent.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
+                        modifier = Modifier.testTag("muse_quota_pill")
+                    ) {
+                        Text(
+                            text = "$left/${quotaState.dailyLimit}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
 
                 if (isSpeaking) {

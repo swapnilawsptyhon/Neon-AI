@@ -8,9 +8,12 @@ import com.example.model.PlannerTask
 import org.json.JSONArray
 import org.json.JSONObject
 
+import com.example.model.NeonMembershipTier
+import java.util.UUID
+
 /**
  * Device-local preference store for non-sensitive UI, memory, custom personality,
- * privacy, and daily planner settings.
+ * unified Free Plan quota tracking, and daily planner settings.
  *
  * Security boundary: Never store API keys, auth tokens, raw card numbers, or CVCs here.
  */
@@ -33,6 +36,13 @@ interface NeonPreferencesBacking {
     fun savePlannerTasks(items: List<PlannerTask>)
     fun loadBackendBaseUrl(): String?
     fun saveBackendBaseUrl(url: String?)
+    fun loadOrCreateQuotaAccountId(): String
+    fun loadMembershipTier(): NeonMembershipTier
+    fun saveMembershipTier(tier: NeonMembershipTier)
+    fun loadQuotaDayKeyUtc(): String
+    fun loadQuotaUsedToday(): Int
+    fun loadQuotaConsumedIds(): List<String>
+    fun saveQuotaSnapshot(dayKeyUtc: String, usedToday: Int, consumedIds: List<String>)
     fun clearAllLocalData()
 }
 
@@ -173,8 +183,69 @@ class NeonPreferencesStore(context: Context) : NeonPreferencesBacking {
         prefs.edit().putString(KEY_BACKEND_BASE_URL, clean).apply()
     }
 
+    override fun loadOrCreateQuotaAccountId(): String {
+        val existing = prefs.getString(KEY_QUOTA_ACCOUNT_ID, null)?.trim()?.takeIf { it.isNotEmpty() }
+        if (existing != null) return existing
+        val generated = "neon_${UUID.randomUUID().toString().replace("-", "")}"
+        prefs.edit().putString(KEY_QUOTA_ACCOUNT_ID, generated).apply()
+        return generated
+    }
+
+    override fun loadMembershipTier(): NeonMembershipTier {
+        val raw = prefs.getString(KEY_MEMBERSHIP_TIER, null)?.trim().orEmpty()
+        return NeonMembershipTier.entries.firstOrNull { it.name == raw } ?: NeonMembershipTier.FREE
+    }
+
+    override fun saveMembershipTier(tier: NeonMembershipTier) {
+        prefs.edit().putString(KEY_MEMBERSHIP_TIER, tier.name).apply()
+    }
+
+    override fun loadQuotaDayKeyUtc(): String =
+        prefs.getString(KEY_QUOTA_DAY_UTC, null)?.trim().orEmpty()
+
+    override fun loadQuotaUsedToday(): Int =
+        prefs.getInt(KEY_QUOTA_USED_TODAY, 0).coerceAtLeast(0)
+
+    override fun loadQuotaConsumedIds(): List<String> {
+        val raw = prefs.getString(KEY_QUOTA_CONSUMED_IDS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i).trim()
+                    if (id.isNotEmpty()) add(id)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    override fun saveQuotaSnapshot(dayKeyUtc: String, usedToday: Int, consumedIds: List<String>) {
+        val arr = JSONArray()
+        consumedIds.takeLast(MAX_QUOTA_CONSUMED_IDS).forEach { id ->
+            val clean = id.trim()
+            if (clean.isNotEmpty()) arr.put(clean)
+        }
+        prefs.edit()
+            .putString(KEY_QUOTA_DAY_UTC, dayKeyUtc.trim())
+            .putInt(KEY_QUOTA_USED_TODAY, usedToday.coerceAtLeast(0))
+            .putString(KEY_QUOTA_CONSUMED_IDS, arr.toString())
+            .apply()
+    }
+
     override fun clearAllLocalData() {
-        prefs.edit().clear().apply()
+        val accountId = prefs.getString(KEY_QUOTA_ACCOUNT_ID, null)
+        val tier = prefs.getString(KEY_MEMBERSHIP_TIER, null)
+        val dayKey = prefs.getString(KEY_QUOTA_DAY_UTC, null)
+        val used = prefs.getInt(KEY_QUOTA_USED_TODAY, 0)
+        val consumedIds = prefs.getString(KEY_QUOTA_CONSUMED_IDS, null)
+
+        val editor = prefs.edit().clear()
+        if (!accountId.isNullOrBlank()) editor.putString(KEY_QUOTA_ACCOUNT_ID, accountId)
+        if (!tier.isNullOrBlank()) editor.putString(KEY_MEMBERSHIP_TIER, tier)
+        if (!dayKey.isNullOrBlank()) editor.putString(KEY_QUOTA_DAY_UTC, dayKey)
+        if (used > 0) editor.putInt(KEY_QUOTA_USED_TODAY, used)
+        if (!consumedIds.isNullOrBlank()) editor.putString(KEY_QUOTA_CONSUMED_IDS, consumedIds)
+        editor.apply()
     }
 
     companion object {
@@ -188,8 +259,14 @@ class NeonPreferencesStore(context: Context) : NeonPreferencesBacking {
         private const val KEY_ACTIVE_CUSTOM_PERSONA_ID = "active_custom_persona_id"
         private const val KEY_PLANNER_TASKS = "planner_tasks_json"
         private const val KEY_BACKEND_BASE_URL = "backend_base_url"
+        private const val KEY_QUOTA_ACCOUNT_ID = "quota_account_id"
+        private const val KEY_MEMBERSHIP_TIER = "membership_tier"
+        private const val KEY_QUOTA_DAY_UTC = "quota_day_utc"
+        private const val KEY_QUOTA_USED_TODAY = "quota_used_today"
+        private const val KEY_QUOTA_CONSUMED_IDS = "quota_consumed_ids_json"
         private const val MAX_MEMORIES = 25
         private const val MAX_CUSTOM_PERSONAS = 12
         private const val MAX_PLANNER_TASKS = 50
+        private const val MAX_QUOTA_CONSUMED_IDS = 120
     }
 }

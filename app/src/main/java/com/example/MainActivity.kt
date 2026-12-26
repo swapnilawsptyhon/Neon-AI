@@ -195,6 +195,7 @@ fun NeonAiApp(
     val routingMode by viewModel.routingMode.collectAsStateWithLifecycle()
     val membershipTier by viewModel.membershipTier.collectAsStateWithLifecycle()
     val freePromptsUsed by viewModel.freePromptsUsed.collectAsStateWithLifecycle()
+    val quotaState by viewModel.quotaState.collectAsStateWithLifecycle()
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val streamState by viewModel.chatStreamState.collectAsStateWithLifecycle()
     val attachedImageUri by viewModel.attachedImageUri.collectAsStateWithLifecycle()
@@ -498,6 +499,7 @@ fun NeonAiApp(
                                 attachedDocument = attachedDocument,
                                 onAttachDocument = { uri -> viewModel.attachDocument(context, uri) },
                                 onClearDocument = viewModel::clearAttachedDocument,
+                                quotaState = quotaState,
                                 modifier = Modifier.weight(1f)
                             )
 
@@ -588,6 +590,7 @@ fun NeonAiApp(
                                 onSendToChat = viewModel::sendBlueprintToChat,
                                 onUpgradeClick = viewModel::openMembershipStore,
                                 backgroundExecutionEnabled = backgroundExecutionEnabled,
+                                quotaState = quotaState,
                                 modifier = Modifier.weight(1f)
                             )
 
@@ -604,6 +607,7 @@ fun NeonAiApp(
                                 backgroundTasks = backgroundTasks,
                                 onToggleBackgroundExecution = viewModel::setBackgroundExecutionEnabled,
                                 onClearFinishedBackgroundTasks = viewModel::clearFinishedBackgroundTasks,
+                                quotaState = quotaState,
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -630,6 +634,11 @@ fun NeonAiApp(
                 controlsInitialSection = ControlsSection.BACKEND
                 isControlsHubOpen = true
             },
+            quotaState = quotaState,
+            onAuthorizeCoachRequest = { requestId ->
+                viewModel.authorizeSharedAiRequest("football_coach", requestId)
+            },
+            onReleaseCoachRequest = viewModel::releaseSharedAiRequest,
             modifier = Modifier.fillMaxSize()
         )
     }
@@ -705,6 +714,11 @@ fun NeonAiApp(
             onAddCard = { name, number, expiry, cvc ->
                 viewModel.validateAndAddCard(name, number, expiry, cvc).isValid
             },
+            quotaState = quotaState,
+            onAuthorizeMuseRequest = { requestId ->
+                viewModel.authorizeSharedAiRequest("muse", requestId)
+            },
+            onReleaseMuseRequest = viewModel::releaseSharedAiRequest,
             modifier = Modifier.fillMaxSize()
         )
     }

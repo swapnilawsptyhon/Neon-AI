@@ -9,6 +9,7 @@ import com.example.travel.FlightSearchRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Collections
 import java.util.Locale
 
@@ -54,7 +56,11 @@ data class AgentRunnerCallbacks(
     val runSpecialistPrompt: suspend (instruction: String, personaOverride: NeonPersona?) -> AgentGeneratedMessage,
     val deliverMessage: (AgentGeneratedMessage) -> Unit,
     val logWarning: (String) -> Unit = {},
-    val logError: (String, Throwable) -> Unit = { _, _ -> }
+    val logError: (String, Throwable) -> Unit = { _, _ -> },
+    val authorizeQuotaRequest: suspend (requestId: String, module: String) -> String? = { _, _ -> null },
+    val releaseQuotaRequest: suspend (requestId: String) -> Unit = {},
+    val classifyBackendIntentWithRequest: (suspend (goal: String, memories: List<String>, todayIso: String, requestId: String) -> BackendIntentResult?)? = null,
+    val runResearchCouncilWithRequest: (suspend (topic: String, requestId: String) -> AiCouncilUiState)? = null
 )
 
 /**
@@ -97,48 +103,72 @@ class AgentRunnerDelegate(
         agentRunnerJob = scope.launch {
             val todayIso = todayIsoProvider()
             var backendFailureNote: String? = null
-
-            val backendResult = try {
-                callbacks.classifyBackendIntent(clean, enabledMemories, todayIso)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                callbacks.logWarning("Backend intent threw unexpectedly, attempting Firebase AI Logic: ${e.localizedMessage}")
-                BackendIntentResult.Failure(e.localizedMessage ?: "Backend intent request failed.")
-            }
-            if (!isCurrentRun(runId)) return@launch
-
-            when (backendResult) {
-                is BackendIntentResult.Success -> {
-                    val routingLabel = backendResult.routing?.status
-                        ?.takeIf { it.isNotBlank() && it != "READY" }
-                        ?.let { " • $it" }
-                        .orEmpty()
-                    val plannedRun = NeonAgentPlanner.buildPlanFromIntent(
-                        goal = clean,
-                        intent = backendResult.plan,
-                        enabledMemoryCount = enabledMemories.size,
-                        requireActionConfirmation = callbacks.requireActionConfirmation(),
-                        defaultDateIso = defaultDateProvider(),
-                        nowLabel = startedAt,
-                        existingRunId = runId,
-                        intentSourceLabel = "Backend Gemini • ${backendResult.model}$routingLabel",
-                        todayIso = todayIso
-                    )
-                    if (!replaceRunIfCurrent(runId, plannedRun)) return@launch
-                    runPendingAgentSteps(runId)
-                    return@launch
-                }
-
-                is BackendIntentResult.NotConfigured, null -> Unit
-
-                is BackendIntentResult.Failure -> {
-                    backendFailureNote = backendResult.message
-                    callbacks.logWarning("Backend intent failed, attempting Firebase AI Logic: ${backendResult.message}")
-                }
-            }
+            var quotaReserved = false
+            var planReady = false
 
             try {
+                val quotaDenyReason = callbacks.authorizeQuotaRequest(runId, "agent")
+                if (!isCurrentRun(runId)) return@launch
+                if (quotaDenyReason != null) {
+                    replaceRunIfCurrent(
+                        runId,
+                        NeonAgentPlanner.buildFailedAnalysisRun(
+                            goal = clean,
+                            errorMessage = quotaDenyReason,
+                            enabledMemoryCount = enabledMemories.size,
+                            nowLabel = startedAt
+                        ).copy(id = runId)
+                    )
+                    return@launch
+                }
+                quotaReserved = true
+
+                val backendResult = try {
+                    val withRequest = callbacks.classifyBackendIntentWithRequest
+                    if (withRequest != null) {
+                        withRequest(clean, enabledMemories, todayIso, runId)
+                    } else {
+                        callbacks.classifyBackendIntent(clean, enabledMemories, todayIso)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    callbacks.logWarning("Backend intent threw unexpectedly, attempting Firebase AI Logic: ${e.localizedMessage}")
+                    BackendIntentResult.Failure(e.localizedMessage ?: "Backend intent request failed.")
+                }
+                if (!isCurrentRun(runId)) return@launch
+
+                when (backendResult) {
+                    is BackendIntentResult.Success -> {
+                        val routingLabel = backendResult.routing?.status
+                            ?.takeIf { it.isNotBlank() && it != "READY" }
+                            ?.let { " • $it" }
+                            .orEmpty()
+                        val plannedRun = NeonAgentPlanner.buildPlanFromIntent(
+                            goal = clean,
+                            intent = backendResult.plan,
+                            enabledMemoryCount = enabledMemories.size,
+                            requireActionConfirmation = callbacks.requireActionConfirmation(),
+                            defaultDateIso = defaultDateProvider(),
+                            nowLabel = startedAt,
+                            existingRunId = runId,
+                            intentSourceLabel = "Backend Gemini • ${backendResult.model}$routingLabel",
+                            todayIso = todayIso
+                        )
+                        if (!replaceRunIfCurrent(runId, plannedRun)) return@launch
+                        planReady = true
+                        runPendingAgentSteps(runId)
+                        return@launch
+                    }
+
+                    is BackendIntentResult.NotConfigured, null -> Unit
+
+                    is BackendIntentResult.Failure -> {
+                        backendFailureNote = backendResult.message
+                        callbacks.logWarning("Backend intent failed, attempting Firebase AI Logic: ${backendResult.message}")
+                    }
+                }
+
                 val (localPlan, engineDisplayName) = callbacks.classifyLocalIntent(clean, enabledMemories, todayIso)
                 if (!isCurrentRun(runId)) return@launch
                 val sourceLabel = if (backendFailureNote != null) {
@@ -158,10 +188,19 @@ class AgentRunnerDelegate(
                     todayIso = todayIso
                 )
                 if (!replaceRunIfCurrent(runId, plannedRun)) return@launch
+                planReady = true
                 runPendingAgentSteps(runId)
             } catch (e: CancellationException) {
+                if (quotaReserved && !planReady) {
+                    withContext(NonCancellable) {
+                        callbacks.releaseQuotaRequest(runId)
+                    }
+                }
                 throw e
             } catch (e: Exception) {
+                if (quotaReserved && !planReady) {
+                    callbacks.releaseQuotaRequest(runId)
+                }
                 if (!isCurrentRun(runId)) return@launch
                 callbacks.logError("Agent intent classification failed", e)
                 val localError = e.localizedMessage
@@ -420,7 +459,9 @@ class AgentRunnerDelegate(
                 }
                 AgentToolType.RESEARCH_COUNCIL -> {
                     val topic = step.payload["topic"].orEmpty().ifBlank { run.goal }
-                    when (val councilResult = callbacks.runResearchCouncil(topic)) {
+                    val councilResult = callbacks.runResearchCouncilWithRequest?.invoke(topic, runId)
+                        ?: callbacks.runResearchCouncil(topic)
+                    when (councilResult) {
                         is AiCouncilUiState.Completed ->
                             ToolActionOutput.Success("${councilResult.result.completedCount}/${councilResult.result.totalRequested} AI research sections ready below.")
                         is AiCouncilUiState.NotConfigured ->

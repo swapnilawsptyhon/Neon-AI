@@ -100,7 +100,7 @@ fun BackendSettingsSection(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Connect your deployed Neon backend once to unlock live Flights (Duffel + Stripe), 5-AI Council, backend Gemini intent routing, and live Football Data (football-data.org).",
+                        text = "Connect your deployed Neon backend once to unlock live Flights (Duffel + Stripe), 5-AI Council, backend Gemini intent routing, and optional football-data.org Champions League data (domestic leagues already run no-key via WorldCup26 & OpenFootball).",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary
                     )

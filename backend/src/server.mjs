@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,7 @@ import {
 } from './crypto.mjs';
 import { createDuffelClient, getCarrierCheckInUrl, toPublicOffer } from './duffel.mjs';
 import { createFootballDataClient, FOOTBALL_COMPETITIONS } from './footballData.mjs';
+import { createQuotaStore } from './quota.mjs';
 import { createSecretStore } from './secretStore.mjs';
 import { renderSetupPage } from './setupPage.mjs';
 import { createOrderStore } from './store.mjs';
@@ -247,7 +249,7 @@ function applySecurityAndCorsHeaders(req, res, config) {
     res.setHeader('Access-Control-Allow-Origin', origin.replace(/\/+$/, ''));
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,Idempotency-Key');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,Idempotency-Key,X-Neon-Account-Id,X-Neon-Request-Id');
     res.setHeader('Access-Control-Max-Age', '600');
   }
 }
@@ -336,6 +338,7 @@ export function createApp({
   config,
   secretStore = null,
   store,
+  quotaStore,
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
 } = {}) {
@@ -348,6 +351,13 @@ export function createApp({
       offerCacheTtlMs: initialConfig.offerCacheTtlMs,
       now,
     });
+  const activeQuotaStore =
+    quotaStore ||
+    createQuotaStore({
+      persistDir: initialConfig.orderStoreDir,
+      dailyLimit: initialConfig.freeDailyLimit,
+      now,
+    });
 
   const allowRate = createRateLimiter({ limitPerMinute: initialConfig.rateLimitPerMinute, now });
   const allowAuthRate = createRateLimiter({ limitPerMinute: 10, now });
@@ -356,19 +366,28 @@ export function createApp({
   const searchCache = createShortTtlSearchCache({ ttlMs: 30_000, maxEntries: 100, now });
   const inFlightIssuance = new Set();
   const inFlightCheckoutKeys = new Set();
+
+  function resolveQuotaSubject(req, clientIp, body = null) {
+    const headerSubject = String(req.headers['x-neon-account-id'] || '').trim();
+    const bodySubject = String(body?.accountId || '').trim();
+    const chosen = headerSubject || bodySubject;
+    if (chosen) return chosen.slice(0, 128);
+    return `ip:${clientIp}`;
+  }
+
+  function resolveQuotaRequestId(req, body = null) {
+    const headerId = String(req.headers['x-neon-request-id'] || '').trim();
+    const bodyId = String(body?.requestId || '').trim();
+    return headerId || bodyId || `http_${crypto.randomUUID()}`;
+  }
   const startedAtMs = now();
-  let cachedFootballApiKey = '';
-  let cachedFootballBaseUrl = '';
+  let cachedFootballSignature = '';
   let cachedFootballClient = null;
 
   function getFootballClient(activeConfig) {
-    if (
-      !cachedFootballClient ||
-      cachedFootballApiKey !== activeConfig.football.apiKey ||
-      cachedFootballBaseUrl !== activeConfig.football.baseUrl
-    ) {
-      cachedFootballApiKey = activeConfig.football.apiKey;
-      cachedFootballBaseUrl = activeConfig.football.baseUrl;
+    const signature = JSON.stringify(activeConfig.football);
+    if (!cachedFootballClient || cachedFootballSignature !== signature) {
+      cachedFootballSignature = signature;
       cachedFootballClient = createFootballDataClient({
         config: activeConfig.football,
         fetchImpl,
@@ -881,8 +900,13 @@ export function createApp({
           },
           footballData: {
             configured: services.football.isConfigured,
-            provider: 'football-data.org',
+            provider: services.football.provider,
+            apiKeyConfigured: services.football.footballDataOrgConfigured,
             competitions: FOOTBALL_COMPETITIONS.map((c) => c.code),
+          },
+          freePlan: {
+            dailyLimit: activeQuotaStore.dailyLimit,
+            quotaStoreEnabled: Boolean(activeQuotaStore.storeFilePath),
           },
           readiness: {
             flightBookingReady:
@@ -890,6 +914,7 @@ export function createApp({
             aiCouncilReadyCount,
             aiIntentReady: services.agentIntent.isConfigured,
             footballDataReady: services.football.isConfigured,
+            freePlanQuotaReady: true,
           },
         });
       }
@@ -1167,7 +1192,70 @@ export function createApp({
         return sendJson(res, 200, toPublicOrder(order));
       }
 
-      // 5) Optional 5-platform AI Council backend endpoint
+      // Free Plan 20/day unified quota & entitlement endpoints
+      if (req.method === 'GET' && pathname === '/v1/quota') {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const subject = resolveQuotaSubject(req, clientIp);
+        const snapshot = activeQuotaStore.getStatus(subject);
+        return sendJson(res, 200, { ok: true, ...snapshot });
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/quota/consume') {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const subject = resolveQuotaSubject(req, clientIp, body);
+        const requestId = String(req.headers['x-neon-request-id'] || body?.requestId || '').trim();
+        const moduleName = String(body?.module || 'general').trim();
+        const outcome = activeQuotaStore.consumeRequest({
+          rawSubject: subject,
+          requestId,
+          module: moduleName,
+        });
+        if (!outcome.allowed) {
+          const codeStatus = outcome.code === 'INVALID_REQUEST_ID' ? 400 : 429;
+          if (codeStatus === 429 && outcome.status?.resetAtIso) {
+            res.setHeader('Retry-After', String(Math.max(1, Math.ceil((Date.parse(outcome.status.resetAtIso) - now()) / 1000))));
+          }
+          return sendJson(res, codeStatus, {
+            error: outcome.error,
+            code: outcome.code,
+            ...(outcome.status || {}),
+          });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          duplicate: outcome.duplicate,
+          charged: outcome.charged,
+          ...outcome.status,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/quota/release') {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const subject = resolveQuotaSubject(req, clientIp, body);
+        const requestId = String(req.headers['x-neon-request-id'] || body?.requestId || '').trim();
+        const outcome = activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+        return sendJson(res, 200, {
+          ok: true,
+          released: outcome.released,
+          ...outcome.status,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/entitlements/tier') {
+        if (!requireAdminAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const targetSubject = String(body?.accountId || '').trim();
+        if (!targetSubject) {
+          return sendJson(res, 400, { error: 'accountId is required.' });
+        }
+        const updated = activeQuotaStore.setTier({ rawSubject: targetSubject, tier: body?.tier });
+        if (updated.error) return sendJson(res, 400, { error: updated.error });
+        return sendJson(res, 200, { ok: true, ...updated.status });
+      }
+
+      // 5) Optional 5-platform AI Council backend endpoint (shares unified Free Plan quota)
       if (req.method === 'POST' && pathname === '/v1/ai/council') {
         if (!allowAiRate(clientIp)) {
           res.setHeader('Retry-After', '60');
@@ -1177,11 +1265,39 @@ export function createApp({
         const body = parseJsonBody(await readBoundedBody(req));
         const { value, error } = validateAiCouncilRequest(body);
         if (error) return sendJson(res, 400, { error });
-        const result = await services.aiCouncil.runCouncil(value);
-        return sendJson(res, 200, result);
+
+        const subject = resolveQuotaSubject(req, clientIp, body);
+        const requestId = resolveQuotaRequestId(req, body);
+        const quota = activeQuotaStore.consumeRequest({
+          rawSubject: subject,
+          requestId,
+          module: 'ai_council',
+        });
+        if (!quota.allowed) {
+          if (quota.status?.resetAtIso) {
+            res.setHeader('Retry-After', String(Math.max(1, Math.ceil((Date.parse(quota.status.resetAtIso) - now()) / 1000))));
+          }
+          return sendJson(res, 429, {
+            error: quota.error,
+            code: quota.code,
+            ...quota.status,
+          });
+        }
+        try {
+          const result = await services.aiCouncil.runCouncil(value);
+          if (quota.charged && (!result || Number(result.completedCount || 0) === 0)) {
+            activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+          }
+          return sendJson(res, 200, result);
+        } catch (err) {
+          if (quota.charged) {
+            activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+          }
+          throw err;
+        }
       }
 
-      // 6) Backend Gemini structured JSON intent classification endpoint
+      // 6) Backend Gemini structured JSON intent classification endpoint (shares unified Free Plan quota)
       if (req.method === 'POST' && pathname === '/v1/ai/intent') {
         if (!allowAiRate(clientIp)) {
           res.setHeader('Retry-After', '60');
@@ -1191,16 +1307,45 @@ export function createApp({
         const body = parseJsonBody(await readBoundedBody(req));
         const { value, error } = validateAgentIntentRequest(body, { todayIso: getUtcTodayIso(now()) });
         if (error) return sendJson(res, 400, { error });
-        const result = await services.agentIntent.classifyIntent(value);
-        return sendJson(res, 200, result);
+
+        const subject = resolveQuotaSubject(req, clientIp, body);
+        const requestId = resolveQuotaRequestId(req, body);
+        const quota = activeQuotaStore.consumeRequest({
+          rawSubject: subject,
+          requestId,
+          module: 'agent_intent',
+        });
+        if (!quota.allowed) {
+          if (quota.status?.resetAtIso) {
+            res.setHeader('Retry-After', String(Math.max(1, Math.ceil((Date.parse(quota.status.resetAtIso) - now()) / 1000))));
+          }
+          return sendJson(res, 429, {
+            error: quota.error,
+            code: quota.code,
+            ...quota.status,
+          });
+        }
+        try {
+          const result = await services.agentIntent.classifyIntent(value);
+          if (quota.charged && !result?.intent) {
+            activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+          }
+          return sendJson(res, 200, result);
+        } catch (err) {
+          if (quota.charged) {
+            activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+          }
+          throw err;
+        }
       }
 
-      // 7) Live football data endpoints (football-data.org v4 proxy; never fabricates scores)
+      // 7) Live football data endpoints (WorldCup26 + OpenFootball zero-key + optional football-data.org)
       if (req.method === 'GET' && pathname === '/v1/football/competitions') {
         if (!requireClientAuth(req, res, activeConfig)) return;
         return sendJson(res, 200, {
           configured: services.football.isConfigured,
-          provider: 'football-data.org',
+          provider: services.football.provider,
+          apiKeyConfigured: services.football.footballDataOrgConfigured,
           competitions: FOOTBALL_COMPETITIONS,
         });
       }
@@ -1214,13 +1359,26 @@ export function createApp({
         return sendJson(res, 200, result);
       }
 
+      const matchEventsMatch = pathname.match(
+        /^\/v1\/football\/competitions\/([^/]+)\/matches\/([^/]+)\/events$/
+      );
+      if (req.method === 'GET' && matchEventsMatch) {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const code = safeDecodeSegment(matchEventsMatch[1]);
+        const matchId = safeDecodeSegment(matchEventsMatch[2]);
+        if (!code || !matchId) return sendJson(res, 400, { error: 'Invalid competition or matchId.' });
+        const result = await services.football.getMatchEvents(code, matchId);
+        return sendJson(res, 200, result);
+      }
+
       const matchesMatch = pathname.match(/^\/v1\/football\/competitions\/([^/]+)\/matches$/);
       if (req.method === 'GET' && matchesMatch) {
         if (!requireClientAuth(req, res, activeConfig)) return;
         const code = safeDecodeSegment(matchesMatch[1]);
         if (!code) return sendJson(res, 400, { error: 'Invalid competition code.' });
         const status = url.searchParams.get('status') || '';
-        const result = await services.football.getMatches(code, { status });
+        const season = url.searchParams.get('season') || 'current';
+        const result = await services.football.getMatches(code, { status, season });
         return sendJson(res, 200, result);
       }
 
@@ -1267,7 +1425,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === currentFile) {
     persistDir: dataDir,
     offerCacheTtlMs: bootConfig.offerCacheTtlMs,
   });
-  const server = createApp({ secretStore, store });
+  const quotaStore = createQuotaStore({
+    persistDir: dataDir,
+    dailyLimit: bootConfig.freeDailyLimit,
+  });
+  const server = createApp({ secretStore, store, quotaStore });
   server.listen(bootConfig.port, bootConfig.host, () => {
     console.log(
       JSON.stringify({
