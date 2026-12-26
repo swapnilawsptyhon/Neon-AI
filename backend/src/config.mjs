@@ -15,6 +15,7 @@ export function loadConfig(env = process.env) {
     appReturnScheme: sanitizeAppScheme(env.APP_RETURN_SCHEME || ''),
     orderStoreDir: String(env.ORDER_STORE_DIR || '').trim(),
     backendClientToken: String(env.BACKEND_CLIENT_TOKEN || '').trim(),
+    requireClientAuth: String(env.REQUIRE_CLIENT_AUTH || '').trim().toLowerCase() === 'true',
     authTokenSecret: String(env.AUTH_TOKEN_SECRET || '').trim(),
     adminApiToken: String(env.ADMIN_API_TOKEN || '').trim(),
     rateLimitPerMinute: parsePositiveInt(env.RATE_LIMIT_PER_MINUTE, 60, 1, 10000),

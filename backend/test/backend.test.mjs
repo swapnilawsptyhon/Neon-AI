@@ -2267,7 +2267,221 @@ test('Per-user signed session auth, order IDOR isolation, and production 503 err
     });
     assert.equal(alicePoll.status, 200);
     assert.equal((await alicePoll.json()).orderId, orderId);
+
+    // 6. Headerless request with shared token MUST NOT bypass order ownership (closes IDOR)
+    const sharedWithoutOwner = await fetch(`${baseUrl}/v1/flights/orders/${orderId}`, {
+      headers: { Authorization: 'Bearer shared_client_token_123456' },
+    });
+    assert.equal(sharedWithoutOwner.status, 403);
   });
+});
+
+test('Fail-closed REQUIRE_CLIENT_AUTH, claimed vault adminAuthConfigured, Gemini 2.5 thought-part filtering, and two-user concurrent Free Plan isolation', async () => {
+  // 1. REQUIRE_CLIENT_AUTH=true fails closed with 503 when neither token nor secret is configured
+  await withServer(
+    {
+      config: makeBaseConfig({
+        REQUIRE_CLIENT_AUTH: 'true',
+        BACKEND_CLIENT_TOKEN: '',
+        AUTH_TOKEN_SECRET: '',
+      }),
+    },
+    async (baseUrl) => {
+      const status = await (await fetch(`${baseUrl}/v1/status`)).json();
+      assert.equal(status.auth.clientAuthRequired, true);
+      assert.equal(status.auth.failClosedAuth, true);
+      assert.equal(status.auth.perUserSessionsReady, false);
+
+      const blocked = await fetch(`${baseUrl}/v1/quota`);
+      assert.equal(blocked.status, 503);
+    }
+  );
+
+  // 2. Claimed secretStore marks adminAuthConfigured=true in /v1/status even without ADMIN_API_TOKEN env
+  const vaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-vault-status-'));
+  try {
+    const { createSecretStore } = await import('../src/secretStore.mjs');
+    const secretStore = createSecretStore({
+      vaultDir,
+      baseEnv: {
+        NODE_ENV: 'production',
+        FREE_DAILY_LIMIT: '20',
+        RATE_LIMIT_PER_MINUTE: '500',
+      },
+      now: () => TEST_NOW_MS,
+    });
+    const session = secretStore.claimAdmin('strong-passphrase-12345');
+    assert.ok(session.token);
+    secretStore.updateSecrets({
+      BACKEND_CLIENT_TOKEN: 'vault_client_secret_999',
+      AUTH_TOKEN_SECRET: 'vault_hmac_signing_secret_32_chars',
+      REQUIRE_CLIENT_AUTH: 'true',
+      GEMINI_API_KEY: 'gem_vault_test_key',
+      GEMINI_MODEL: 'gemini-2.5-flash',
+    });
+
+    const capturedRequests = [];
+    const mockGemini25Fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('generativelanguage.googleapis.com')) {
+        const reqBody = JSON.parse(String(init.body));
+        capturedRequests.push(reqBody);
+        if (reqBody.generationConfig?.responseSchema) {
+          // Intent request: include a thought=true part plus fenced JSON to test filtering
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      { thought: true, text: 'Internal reasoning should never break JSON.' },
+                      {
+                        text:
+                          '```json\n' +
+                          JSON.stringify({
+                            summary: 'Research clean energy',
+                            wantsResearch: true,
+                            researchTopic: 'Solar grid storage',
+                          }) +
+                          '\n```',
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        // Council Gemini request: thought=true part must be stripped from reply
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { thought: true, text: 'SECRET_COT_REASONING' },
+                    { text: 'Verified Gemini 2.5 answer.' },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const quotaStore = createQuotaStore({ persistDir: vaultDir, now: () => TEST_NOW_MS });
+    await withServer({ secretStore, quotaStore, fetchImpl: mockGemini25Fetch, now: () => TEST_NOW_MS }, async (baseUrl) => {
+      const status = await (await fetch(`${baseUrl}/v1/status`)).json();
+      assert.equal(status.auth.clientAuthRequired, true);
+      assert.equal(status.auth.perUserSessionsReady, true);
+      assert.equal(status.auth.adminAuthConfigured, true);
+      assert.equal(status.flights.clientAuthEnabled, true);
+      assert.equal(status.aiIntent.configured, true);
+      assert.equal(status.aiIntent.model, 'gemini-2.5-flash');
+      assert.equal(status.readiness.aiCouncilReadyCount, 1);
+
+      // Mint user tokens for two separate users
+      const tokA = (
+        await (
+          await fetch(`${baseUrl}/v1/auth/session`, {
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer vault_client_secret_999',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ accountId: 'user_multi_alpha' }),
+          })
+        ).json()
+      ).token;
+      const tokB = (
+        await (
+          await fetch(`${baseUrl}/v1/auth/session`, {
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer vault_client_secret_999',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ accountId: 'user_multi_beta' }),
+          })
+        ).json()
+      ).token;
+
+      // Verify Gemini 2.5 Flash thought-part filtering & thinkingConfig=0 on /v1/ai/intent and /v1/ai/council
+      const sharedAgentHeaders = {
+        Authorization: `Bearer ${tokA}`,
+        'Content-Type': 'application/json',
+        'X-Neon-Request-Id': 'req_agent_multi_01',
+      };
+      const intentRes = await (
+        await fetch(`${baseUrl}/v1/ai/intent`, {
+          method: 'POST',
+          headers: sharedAgentHeaders,
+          body: JSON.stringify({ goal: 'Research solar grid storage', todayIso: '2026-12-25' }),
+        })
+      ).json();
+      assert.equal(intentRes.source, 'backend_gemini');
+      assert.equal(intentRes.intent.wantsResearch, true);
+      assert.equal(capturedRequests[0].generationConfig.thinkingConfig.thinkingBudget, 0);
+      assert.equal(capturedRequests[0].generationConfig.maxOutputTokens, 4096);
+
+      const councilRes = await (
+        await fetch(`${baseUrl}/v1/ai/council`, {
+          method: 'POST',
+          headers: sharedAgentHeaders,
+          body: JSON.stringify({ prompt: 'Summarize solar storage', platforms: ['gemini'] }),
+        })
+      ).json();
+      assert.equal(councilRes.completedCount, 1);
+      assert.equal(councilRes.responses[0].reply, 'Verified Gemini 2.5 answer.');
+      assert.equal(councilRes.responses[0].reply.includes('SECRET_COT_REASONING'), false);
+      assert.equal(capturedRequests[1].generationConfig.thinkingConfig.thinkingBudget, 0);
+
+      // User A spent only 1 task across both internal agent calls
+      const qA1 = await (
+        await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tokA}` } })
+      ).json();
+      assert.equal(qA1.used, 1);
+      assert.equal(qA1.remaining, 19);
+
+      // Concurrent flood for User A (25 requests) + User B (5 requests) simultaneously
+      const userARequests = Array.from({ length: 25 }, (_, idx) =>
+        fetch(`${baseUrl}/v1/quota/consume`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tokA}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestId: `alpha_conc_${idx}`, module: 'chat' }),
+        })
+      );
+      const userBRequests = Array.from({ length: 5 }, (_, idx) =>
+        fetch(`${baseUrl}/v1/quota/consume`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tokB}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestId: `beta_conc_${idx}`, module: 'coding' }),
+        })
+      );
+      const [alphaRes, betaRes] = await Promise.all([
+        Promise.all(userARequests),
+        Promise.all(userBRequests),
+      ]);
+
+      // Alpha had 19 slots left -> strictly 19 succeed (200), 6 blocked (429)
+      assert.equal(alphaRes.filter((r) => r.status === 200).length, 19);
+      assert.equal(alphaRes.filter((r) => r.status === 429).length, 6);
+      // Beta is completely isolated -> all 5 succeed (15 remaining)
+      assert.equal(betaRes.filter((r) => r.status === 200).length, 5);
+
+      const qB = await (
+        await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tokB}` } })
+      ).json();
+      assert.equal(qB.used, 5);
+      assert.equal(qB.remaining, 15);
+    });
+  } finally {
+    fs.rmSync(vaultDir, { recursive: true, force: true });
+  }
 });
 
 

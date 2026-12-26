@@ -327,6 +327,7 @@ export function createAgentIntentService({ aiConfig, fetchImpl = globalThis.fetc
       aiConfig.geminiModel
     )}:generateContent`;
 
+    const isGemini25 = aiConfig.geminiModel.toLowerCase().startsWith('gemini-2.5');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let data;
@@ -345,7 +346,8 @@ export function createAgentIntentService({ aiConfig, fetchImpl = globalThis.fetc
           generationConfig: {
             responseMimeType: 'application/json',
             responseSchema: AGENT_INTENT_RESPONSE_SCHEMA,
-            maxOutputTokens: 2048,
+            maxOutputTokens: 4096,
+            ...(isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
           },
         }),
       });
@@ -373,10 +375,14 @@ export function createAgentIntentService({ aiConfig, fetchImpl = globalThis.fetc
       clearTimeout(timer);
     }
 
-    const rawText = (data?.candidates?.[0]?.content?.parts || [])
-      .filter((p) => typeof p?.text === 'string')
+    const rawJoined = (data?.candidates?.[0]?.content?.parts || [])
+      .filter((p) => p && !p.thought && typeof p.text === 'string')
       .map((p) => p.text)
       .join('')
+      .trim();
+    const rawText = rawJoined
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
       .trim();
 
     if (!rawText) {

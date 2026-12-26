@@ -204,6 +204,7 @@ async function queryGemini({ fetchImpl, aiConfig, prompt, systemPrompt, maxToken
   const endpoint = `${aiConfig.geminiBaseUrl}/v1beta/models/${encodeURIComponent(
     aiConfig.geminiModel
   )}:generateContent`;
+  const isGemini25 = aiConfig.geminiModel.toLowerCase().startsWith('gemini-2.5');
   const data = await fetchJsonWithTimeout(
     fetchImpl,
     endpoint,
@@ -217,7 +218,10 @@ async function queryGemini({ fetchImpl, aiConfig, prompt, systemPrompt, maxToken
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: { maxOutputTokens: maxTokens },
+        generationConfig: {
+          maxOutputTokens: maxTokens,
+          ...(isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+        },
       }),
     },
     timeoutMs
@@ -225,7 +229,7 @@ async function queryGemini({ fetchImpl, aiConfig, prompt, systemPrompt, maxToken
   const parts = data?.candidates?.[0]?.content?.parts;
   const reply = Array.isArray(parts)
     ? parts
-        .filter((p) => typeof p?.text === 'string')
+        .filter((p) => p && !p.thought && typeof p.text === 'string')
         .map((p) => p.text)
         .join('\n')
         .trim()

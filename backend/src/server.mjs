@@ -425,13 +425,7 @@ export function createRequestHandler({
   function canAccessOrder(req, order) {
     if (!order?.ownerSubject) return true;
     const callerOwner = resolveExplicitOwnerSubject(req);
-    if (req.authContext?.mode === 'user_token') {
-      return callerOwner === order.ownerSubject;
-    }
-    if (callerOwner) {
-      return callerOwner === order.ownerSubject;
-    }
-    return true;
+    return Boolean(callerOwner) && callerOwner === order.ownerSubject;
   }
 
   function resolveQuotaRequestId(req, body = null) {
@@ -511,7 +505,11 @@ export function createRequestHandler({
       };
       return true;
     }
-    if (!activeConfig.backendClientToken) {
+    if (activeConfig.requireClientAuth && !activeConfig.backendClientToken && !activeConfig.authTokenSecret) {
+      sendJson(res, 503, { error: 'Client authentication is required (REQUIRE_CLIENT_AUTH=true) but server tokens are not configured.' });
+      return false;
+    }
+    if (!activeConfig.backendClientToken && !activeConfig.requireClientAuth) {
       req.authContext = { mode: 'open', accountId: '' };
       return true;
     }
@@ -963,6 +961,12 @@ export function createRequestHandler({
         const aiCouncilStatus = services.aiCouncil.getStatus();
         const aiCouncilReadyCount = Object.values(aiCouncilStatus).filter(Boolean).length;
         const publicUrlOk = Boolean(validatePublicHttpsUrl(activeConfig.publicBaseUrl));
+        const perUserSessionsReady = Boolean(
+          activeConfig.authTokenSecret && activeConfig.authTokenSecret.length >= 16
+        );
+        const clientAuthEnabled = Boolean(
+          activeConfig.backendClientToken || (activeConfig.requireClientAuth && perUserSessionsReady)
+        );
         return sendJson(res, 200, {
           ok: true,
           service: 'neon-ai-backend',
@@ -971,9 +975,10 @@ export function createRequestHandler({
           serverTimeIso: new Date(now()).toISOString(),
           vaultState: secretStore ? secretStore.getVaultState() : 'disabled',
           auth: {
-            clientAuthRequired: Boolean(activeConfig.backendClientToken),
-            perUserSessionsReady: Boolean(activeConfig.authTokenSecret),
-            adminAuthConfigured: Boolean(activeConfig.adminApiToken),
+            clientAuthRequired: clientAuthEnabled || Boolean(activeConfig.requireClientAuth),
+            failClosedAuth: Boolean(activeConfig.requireClientAuth),
+            perUserSessionsReady,
+            adminAuthConfigured: Boolean(activeConfig.adminApiToken || secretStore?.isClaimed()),
           },
           flights: {
             duffelConfigured: services.duffel.isConfigured,
@@ -982,7 +987,7 @@ export function createRequestHandler({
             duffelWebhookConfigured: Boolean(activeConfig.duffel.webhookSecret),
             publicBaseUrlConfigured: publicUrlOk,
             persistentStoreEnabled: Boolean(activeStore.storeFilePath),
-            clientAuthEnabled: Boolean(activeConfig.backendClientToken),
+            clientAuthEnabled,
           },
           aiCouncil: aiCouncilStatus,
           aiIntent: {
@@ -1195,6 +1200,13 @@ export function createRequestHandler({
         }
         if (!requireClientAuth(req, res, activeConfig)) return;
         const body = parseJsonBody(await readBoundedBody(req));
+        if (
+          req.authContext?.mode === 'user_token' &&
+          body?.accountId &&
+          String(body.accountId).trim() !== req.authContext.accountId
+        ) {
+          return sendJson(res, 403, { error: 'Account identity mismatch.' });
+        }
         const idempotencyHeader = req.headers['idempotency-key'];
         const { value, error } = validateCheckoutRequest(body, idempotencyHeader, {
           todayIso: getUtcTodayIso(now()),
