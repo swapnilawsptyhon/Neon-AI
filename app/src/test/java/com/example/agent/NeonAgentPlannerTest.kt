@@ -557,4 +557,36 @@ class NeonAgentPlannerTest {
         }
         assertTrue(NeonAgentPlanner.parallelBatch(blocked).isEmpty())
     }
+
+    @Test
+    fun parseAgentIntentJson_handlesNumericFlightAdultsAndMatchesTab() {
+        val raw = """
+            {
+              "summary": "Find Premier League matches and flights for 2 adults",
+              "wantsFlight": true,
+              "flightOriginCode": "SFO",
+              "flightDestCode": "LHR",
+              "flightDateIso": "2027-02-10",
+              "flightAdults": 2.0,
+              "wantsCheckout": false,
+              "wantsPlannerTask": false,
+              "wantsFootballKingdom": true,
+              "footballTab": "MATCHES",
+              "wantsSaveMemory": false,
+              "wantsResearch": false,
+              "wantsCoding": false,
+              "wantsDocument": false
+            }
+        """.trimIndent()
+
+        val plan = NeonAiEngine.parseAgentIntentJson(raw)
+        assertEquals(2, plan.flight?.adults)
+        assertEquals("SFO", plan.flight?.originCode)
+        assertEquals("LHR", plan.flight?.destCode)
+        assertEquals("MATCHES", plan.football?.targetTab)
+
+        val rawInt = raw.replace("2.0", "3")
+        val planInt = NeonAiEngine.parseAgentIntentJson(rawInt)
+        assertEquals(3, planInt.flight?.adults)
+    }
 }

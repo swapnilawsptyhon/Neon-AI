@@ -86,7 +86,7 @@ function createShortTtlCache({ ttlMs = 60_000, maxEntries = 80, now = () => Date
   };
 }
 
-export function normalizeStandingsResponse(raw, competitionCode) {
+export function normalizeStandingsResponse(raw, competitionCode, freshnessIso = new Date().toISOString()) {
   const competition = COMPETITION_BY_CODE.get(competitionCode) || {
     code: competitionCode,
     name: String(raw?.competition?.name || competitionCode),
@@ -133,11 +133,11 @@ export function normalizeStandingsResponse(raw, competitionCode) {
     matchday: toNullableScore(raw?.season?.currentMatchday),
     table,
     source: 'football-data.org',
-    freshnessIso: new Date().toISOString(),
+    freshnessIso,
   };
 }
 
-export function normalizeMatchesResponse(raw, competitionCode, statusFilter = '') {
+export function normalizeMatchesResponse(raw, competitionCode, statusFilter = '', freshnessIso = new Date().toISOString()) {
   const competition = COMPETITION_BY_CODE.get(competitionCode) || {
     code: competitionCode,
     name: String(raw?.competition?.name || competitionCode),
@@ -186,7 +186,7 @@ export function normalizeMatchesResponse(raw, competitionCode, statusFilter = ''
     season: 'current',
     matches,
     source: 'football-data.org',
-    freshnessIso: new Date().toISOString(),
+    freshnessIso,
   };
 }
 
@@ -465,7 +465,7 @@ export function normalizeWorldCup26MatchEventsPayload(rawSummary, rawPlays, comp
 export function normalizeOpenFootballMatches(
   raw,
   competitionCode,
-  { statusFilter = '', season = '2026-27', sourceLabel = '' } = {}
+  { statusFilter = '', season = '2026-27', sourceLabel = '', freshnessIso = new Date().toISOString() } = {}
 ) {
   const competition = COMPETITION_BY_CODE.get(competitionCode) || {
     code: competitionCode,
@@ -554,7 +554,7 @@ export function normalizeOpenFootballMatches(
     season,
     matches: filtered.slice(0, 40),
     source: sourceLabel || `openfootball.github.io (${season})`,
-    freshnessIso: new Date().toISOString(),
+    freshnessIso,
   };
 }
 
@@ -738,7 +738,7 @@ export function createFootballDataClient({
     if (footballDataOrgConfigured) {
       try {
         const raw = await requestFootballDataOrg(`/competitions/${encodeURIComponent(code)}/standings`);
-        const normalized = normalizeStandingsResponse(raw, code);
+        const normalized = normalizeStandingsResponse(raw, code, new Date(now()).toISOString());
         cache.set(cacheKey, normalized);
         return { ...normalized, cached: false };
       } catch (err) {
@@ -833,6 +833,7 @@ export function createFootballDataClient({
         statusFilter: normalizedStatus,
         season: normalizedSeason,
         sourceLabel: `openfootball.github.io (${normalizedSeason})`,
+        freshnessIso: new Date(now()).toISOString(),
       });
       cache.set(cacheKey, normalized);
       return { ...normalized, cached: false };
@@ -847,7 +848,7 @@ export function createFootballDataClient({
         const raw = await requestFootballDataOrg(
           `/competitions/${encodeURIComponent(code)}/matches${query}`
         );
-        const normalized = normalizeMatchesResponse(raw, code, normalizedStatus);
+        const normalized = normalizeMatchesResponse(raw, code, normalizedStatus, new Date(now()).toISOString());
         cache.set(cacheKey, normalized);
         return { ...normalized, cached: false };
       } catch (err) {
@@ -904,6 +905,7 @@ export function createFootballDataClient({
           statusFilter: normalizedStatus,
           season: '2026-27',
           sourceLabel: 'openfootball.github.io (2026-27 fallback)',
+          freshnessIso: new Date(now()).toISOString(),
         });
         cache.set(cacheKey, normalized);
         return { ...normalized, cached: false };

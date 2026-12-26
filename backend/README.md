@@ -28,7 +28,7 @@ Zero-dependency **Node.js 22+** HTTPS backend matching the Android `FlightBookin
 | `POST /v1/quota/release` | Optional Bearer + `X-Neon-Account-Id` | Idempotently refunds 1 consumed `requestId` on failed/cancelled execution |
 | `POST /v1/entitlements/tier` | `ADMIN_API_TOKEN` | Updates an account's membership tier (`FREE`, `PRO`, `ULTRA`) |
 
-> **Shared Request Identity:** Passing the same `X-Neon-Account-Id` and `X-Neon-Request-Id` across `/v1/quota/consume`, `/v1/ai/intent`, and `/v1/ai/council` ensures one multi-step user task is charged only **1** Free Plan request (configurable via `FREE_DAILY_LIMIT=20` in `backend/.env.example`).
+> **Shared Request Identity & Fail-Closed Auth:** Passing the same `X-Neon-Account-Id` and `X-Neon-Request-Id` across `/v1/quota/consume`, `/v1/ai/intent`, and `/v1/ai/council` ensures one multi-step user task is charged only **1** Free Plan request (configurable via `FREE_DAILY_LIMIT=20` in `backend/.env.example`). Set `REQUIRE_CLIENT_AUTH=true` in production so private routes fail closed (`HTTP 503`) if neither `BACKEND_CLIENT_TOKEN` nor `AUTH_TOKEN_SECRET` is configured. Idempotent checkout replays verify order ownership (`HTTP 403`), upstream timeouts return `HTTP 504`, and provider error messages redact secret prefixes (`[REDACTED]`).
 
 | `GET /setup` | First-run claim / Passphrase | Web UI to configure keys in an AES-256-GCM encrypted vault (no env vars required) |
 | `GET /api/setup/status` | Public | Vault state and per-key configured flags/sources (never exposes secrets) |

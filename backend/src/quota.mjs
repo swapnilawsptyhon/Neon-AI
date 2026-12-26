@@ -219,6 +219,7 @@ export function createQuotaStore({
       status: 'reserved',
       atIso: new Date(currentMs).toISOString(),
     };
+    pruneReleasedRequests(entry);
     persist();
 
     return {
@@ -227,6 +228,18 @@ export function createQuotaStore({
       charged: true,
       status: buildStatus(entry, currentMs),
     };
+  }
+
+  function pruneReleasedRequests(entry, maxEntries = 200) {
+    const keys = Object.keys(entry.requests);
+    if (keys.length <= maxEntries) return;
+    const released = keys
+      .filter((k) => entry.requests[k]?.status === 'released')
+      .sort((a, b) => String(entry.requests[a]?.atIso || '').localeCompare(String(entry.requests[b]?.atIso || '')));
+    const excess = keys.length - maxEntries;
+    for (let i = 0; i < Math.min(excess, released.length); i++) {
+      delete entry.requests[released[i]];
+    }
   }
 
   function releaseRequest({ rawSubject, requestId } = {}) {
@@ -248,6 +261,7 @@ export function createQuotaStore({
     if (entry.used > 0) {
       entry.used -= 1;
     }
+    pruneReleasedRequests(entry);
     persist();
     return { released: true, status: buildStatus(entry, currentMs) };
   }

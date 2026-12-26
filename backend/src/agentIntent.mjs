@@ -1,3 +1,4 @@
+import { redactSecrets } from './crypto.mjs';
 import { getUtcTodayIso, isValidIsoDate } from './validation.mjs';
 
 const IATA_REGEX = /^[A-Z]{3}$/;
@@ -358,8 +359,9 @@ export function createAgentIntentService({ aiConfig, fetchImpl = globalThis.fetc
         data = null;
       }
       if (!response.ok) {
-        const msg =
-          data?.error?.message || `Gemini intent classification failed (HTTP ${response.status}).`;
+        const msg = redactSecrets(
+          data?.error?.message || `Gemini intent classification failed (HTTP ${response.status}).`
+        );
         const err = new Error(msg);
         err.statusCode = response.status >= 400 && response.status < 500 ? 400 : 502;
         throw err;

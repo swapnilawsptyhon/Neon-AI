@@ -8,6 +8,13 @@ export function constantTimeEqualString(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+const SECRET_VALUE_REGEX =
+  /(?:sk_live_|sk_test_|rk_live_|rk_test_|duffel_live_|duffel_test_|whsec_|xai-|AIza|sk-|ghp_|gsk_)[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{16,}/g;
+
+export function redactSecrets(value) {
+  return String(value ?? '').replace(SECRET_VALUE_REGEX, '[REDACTED]');
+}
+
 export function generateOrderId() {
   return `ord_${crypto.randomBytes(9).toString('base64url').replace(/[^A-Za-z0-9_-]/g, '')}`;
 }

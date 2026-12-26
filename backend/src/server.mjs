@@ -11,6 +11,7 @@ import {
   constantTimeEqualString,
   generateOrderId,
   isValidUserAccountId,
+  redactSecrets,
   signUserSessionToken,
   verifyDuffelWebhookSignature,
   verifyStripeWebhookSignature,
@@ -1221,6 +1222,9 @@ export function createRequestHandler({
 
         try {
           let order = key ? activeStore.getOrderByIdempotencyKey(key) : null;
+          if (order && !canAccessOrder(req, order)) {
+            return sendJson(res, 403, { error: 'You are not authorized to access this flight order.' });
+          }
           if (order && (order.offerId !== value.offerId ||
               Object.keys({ ...order.traveler, ...value.traveler }).some((field) =>
                 order.traveler?.[field] !== value.traveler[field]))) {
@@ -1539,10 +1543,7 @@ export function createRequestHandler({
           ? err.statusCode
           : 500;
       const rawMessage = String(err?.message || 'Unexpected server error.');
-      const redactedMessage = rawMessage.replace(
-        /(?:sk_live_|sk_test_|rk_live_|rk_test_|duffel_live_|duffel_test_|whsec_|xai-|AIza|sk-|ghp_|gsk_)[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{16,}/g,
-        '[REDACTED]'
-      );
+      const redactedMessage = redactSecrets(rawMessage);
       const safeMessage =
         status === 500 && activeConfig.nodeEnv === 'production'
           ? 'Internal server error.'

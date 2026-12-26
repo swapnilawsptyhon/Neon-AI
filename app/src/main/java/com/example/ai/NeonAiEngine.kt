@@ -188,7 +188,7 @@ class NeonAiEngine(
                 ),
                 "wantsFootballKingdom" to Schema.boolean(description = "True if the user wants to practice football/soccer skills, drills, quizzes, challenges, or open Football Kingdom"),
                 "footballTab" to Schema.enumeration(
-                    values = listOf("HOME", "CHALLENGES", "SKILLS", "QUIZ", "BADGES", "COACH"),
+                    values = listOf("HOME", "MATCHES", "CHALLENGES", "SKILLS", "QUIZ", "BADGES", "COACH"),
                     description = "Most relevant Football Kingdom view"
                 ),
                 "wantsSaveMemory" to Schema.boolean(description = "True if the user wants Neon AI to remember a lasting personal preference or fact"),
@@ -828,7 +828,7 @@ class NeonAiEngine(
                     wantsCheckout = json.opt("wantsCheckout") == true,
                     returnDateIso = json.optNullableString("flightReturnDateIso"),
                     wantsRoundTrip = json.opt("wantsRoundTrip") == true,
-                    adults = json.opt("flightAdults") as? Int
+                    adults = (json.opt("flightAdults") as? Number)?.toInt()
                 )
             } else {
                 null

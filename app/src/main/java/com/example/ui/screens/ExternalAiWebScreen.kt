@@ -406,11 +406,17 @@ fun ExternalAiWebScreen(
                         }
 
                         webViewRef = this
-                        loadUrl(target.url)
+                        val initialUri = Uri.parse(target.url)
+                        if (isAllowedInAppUrl(initialUri)) {
+                            loadUrl(target.url)
+                        } else {
+                            isLoading = false
+                            loadErrorMessage = "Blocked untrusted link. Open only verified HTTPS AI platforms."
+                        }
                     }
                 },
                 update = { wv ->
-                    if (wv.url.isNullOrBlank()) {
+                    if (wv.url.isNullOrBlank() && isAllowedInAppUrl(Uri.parse(target.url))) {
                         wv.loadUrl(target.url)
                     }
                 },

@@ -13,8 +13,9 @@ import vercelHandler, {
   isServerlessRuntime,
   resolveWritableDataDir,
 } from '../src/server.mjs';
+import { createFootballDataClient } from '../src/footballData.mjs';
 import { createOrderStore } from '../src/store.mjs';
-import { createQuotaStore } from '../src/quota.mjs';
+import { createQuotaStore, normalizeQuotaSubject } from '../src/quota.mjs';
 import { runLiveSmokeCheck } from '../scripts/smoke-live.mjs';
 import {
   validateCheckoutRequest,
@@ -2483,6 +2484,225 @@ test('Fail-closed REQUIRE_CLIENT_AUTH, claimed vault adminAuthConfigured, Gemini
     fs.rmSync(vaultDir, { recursive: true, force: true });
   }
 });
+
+test('final hardening: idempotency replay enforces ownership, timeouts map to 504, provider errors redact secrets, quota prunes released entries, and football freshness uses injected clock', async () => {
+  const { signUserSessionToken } = await import('../src/crypto.mjs');
+
+  // 1) Cross-account Idempotency-Key checkout replay returns 403
+  const store = createOrderStore();
+  store.cacheOffer({
+    offerId: 'off_idem_owner_1',
+    carrierCode: 'UA',
+    carrierName: 'United',
+    originCode: 'SFO',
+    destCode: 'LHR',
+    departureDate: '2027-02-15',
+    totalAmountCents: 65000,
+    currency: 'USD',
+    checkoutSupported: true,
+    expiresAtIso: '2027-02-14T00:00:00.000Z',
+  });
+  store.saveOrder({
+    orderId: 'ord_owner_alpha_1',
+    offerId: 'off_idem_owner_1',
+    idempotencyKey: 'idem-shared-key-001',
+    ownerSubject: normalizeQuotaSubject('user_alpha_owner'),
+    status: 'PENDING_PAYMENT',
+    checkoutUrl: 'https://checkout.stripe.com/c/pay/cs_test_owner_secret',
+    amountCents: 65000,
+    currency: 'USD',
+    traveler: {
+      firstName: 'Alice',
+      lastName: 'Runner',
+      email: 'alice@example.com',
+      phone: '+14155550101',
+      dateOfBirth: '1992-05-10',
+      gender: 'f',
+      title: 'ms',
+    },
+    offer: store.getCachedOffer('off_idem_owner_1'),
+  });
+
+  let timeoutTarget = 'none';
+  const stubFetch = async (url) => {
+    const u = String(url);
+    if (timeoutTarget === 'duffel' && u.includes('api.duffel.com')) {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      throw err;
+    }
+    if (timeoutTarget === 'stripe' && u.includes('api.stripe.com')) {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      throw err;
+    }
+    if (u.includes('api.openai.com')) {
+      if (timeoutTarget === 'council') {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      return new Response(
+        JSON.stringify({ error: { message: 'Invalid key sk-fakeleakvalue1234567890' } }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (u.includes('generativelanguage.googleapis.com')) {
+      return new Response(
+        JSON.stringify({ error: { message: 'Bad key AIzaFakeLeakKeyForIntent987654321' } }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const config = makeBaseConfig({
+    AUTH_TOKEN_SECRET: 'hardening_test_secret_1234567890',
+    REQUIRE_CLIENT_AUTH: 'true',
+    OPENAI_API_KEY: 'sk-openai-configured-test',
+    GEMINI_API_KEY: 'AIzaTestIntentConfigured12345',
+  });
+
+  await withServer({ config, store, now: () => TEST_NOW_MS, fetchImpl: stubFetch }, async (baseUrl) => {
+    const tokAlpha = signUserSessionToken({
+      accountId: 'user_alpha_owner',
+      secret: config.authTokenSecret,
+      nowMs: TEST_NOW_MS,
+    }).token;
+    const tokBeta = signUserSessionToken({
+      accountId: 'user_beta_intruder',
+      secret: config.authTokenSecret,
+      nowMs: TEST_NOW_MS,
+    }).token;
+
+    const checkoutPayload = {
+      offerId: 'off_idem_owner_1',
+      traveler: {
+        firstName: 'Alice',
+        lastName: 'Runner',
+        email: 'alice@example.com',
+        phone: '+14155550101',
+        dateOfBirth: '1992-05-10',
+        gender: 'f',
+        title: 'ms',
+      },
+    };
+
+    const intruderRes = await fetch(`${baseUrl}/v1/flights/checkout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokBeta}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'idem-shared-key-001',
+      },
+      body: JSON.stringify(checkoutPayload),
+    });
+    assert.equal(intruderRes.status, 403);
+    assert.equal((await intruderRes.text()).includes('cs_test_owner_secret'), false);
+
+    // 2) Duffel & Stripe AbortError map to HTTP 504
+    timeoutTarget = 'duffel';
+    const duffelTimeout = await fetch(`${baseUrl}/v1/flights/offers/search`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokAlpha}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ originCode: 'SFO', destCode: 'LHR', departureDate: '2027-02-15', adults: 1 }),
+    });
+    assert.equal(duffelTimeout.status, 504);
+
+    timeoutTarget = 'stripe';
+    const stripeTimeout = await fetch(`${baseUrl}/v1/flights/checkout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokAlpha}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'idem-stripe-timeout-001',
+      },
+      body: JSON.stringify(checkoutPayload),
+    });
+    assert.equal(stripeTimeout.status, 504);
+
+    // 3) AI Council error redacts secret prefixes & maps timeout cleanly
+    timeoutTarget = 'none';
+    const councilErr = await (
+      await fetch(`${baseUrl}/v1/ai/council`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokAlpha}`,
+          'Content-Type': 'application/json',
+          'X-Neon-Request-Id': 'req_council_redact_1',
+        },
+        body: JSON.stringify({ prompt: 'Test redaction', platforms: ['chatgpt'] }),
+      })
+    ).json();
+    assert.equal(councilErr.responses[0].status, 'error');
+    assert.equal(councilErr.responses[0].error.includes('sk-fakeleakvalue'), false);
+    assert.ok(councilErr.responses[0].error.includes('[REDACTED]'));
+
+    timeoutTarget = 'council';
+    const councilTimeout = await (
+      await fetch(`${baseUrl}/v1/ai/council`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokAlpha}`,
+          'Content-Type': 'application/json',
+          'X-Neon-Request-Id': 'req_council_timeout_1',
+        },
+        body: JSON.stringify({ prompt: 'Test timeout', platforms: ['chatgpt'] }),
+      })
+    ).json();
+    assert.match(councilTimeout.responses[0].error, /timed out/i);
+
+    // 4) Gemini intent error redacts secret prefix
+    const intentErrRes = await fetch(`${baseUrl}/v1/ai/intent`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokAlpha}`,
+        'Content-Type': 'application/json',
+        'X-Neon-Request-Id': 'req_intent_redact_1',
+      },
+      body: JSON.stringify({ goal: 'Search flights', todayIso: '2026-12-26' }),
+    });
+    const intentErrBody = await intentErrRes.text();
+    assert.equal(intentErrBody.includes('AIzaFakeLeakKeyForIntent'), false);
+    assert.ok(intentErrBody.includes('[REDACTED]'));
+  });
+
+  // 5) quota.mjs prunes excess released entries > 200 without losing reserved entries or used count
+  const tmpQuotaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-quota-prune-'));
+  try {
+    const qStore = createQuotaStore({ persistDir: tmpQuotaDir, now: () => TEST_NOW_MS });
+    const keep1 = qStore.consumeRequest({ rawSubject: 'user_prune', requestId: 'keep_reserved_1', module: 'chat' });
+    assert.equal(keep1.allowed, true);
+    for (let i = 0; i < 230; i++) {
+      const rid = `released_loop_${i}`;
+      qStore.consumeRequest({ rawSubject: 'user_prune', requestId: rid, module: 'chat' });
+      qStore.releaseRequest({ rawSubject: 'user_prune', requestId: rid });
+    }
+    const status = qStore.getStatus('user_prune');
+    assert.equal(status.used, 1);
+    const persisted = JSON.parse(fs.readFileSync(path.join(tmpQuotaDir, 'neon-quota-store.json'), 'utf8'));
+    const acct = Object.values(persisted.accounts)[0];
+    assert.ok(Object.keys(acct.requests).length <= 200);
+    assert.equal(acct.requests.keep_reserved_1.status, 'reserved');
+  } finally {
+    fs.rmSync(tmpQuotaDir, { recursive: true, force: true });
+  }
+
+  // 6) footballData.mjs uses injected now() for freshnessIso
+  const fixedNowMs = Date.parse('2026-08-15T12:34:56.000Z');
+  const fdClient = createFootballDataClient({
+    config: { apiKey: 'fd_key_test', worldcup26Enabled: false, openFootballEnabled: false },
+    now: () => fixedNowMs,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({ competition: { name: 'Premier League' }, standings: [{ type: 'TOTAL', table: [] }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      ),
+  });
+  const fdStandings = await fdClient.getStandings('PL');
+  assert.equal(fdStandings.freshnessIso, '2026-08-15T12:34:56.000Z');
+});
+
 
 
 

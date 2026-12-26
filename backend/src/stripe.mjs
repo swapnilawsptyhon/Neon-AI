@@ -45,6 +45,13 @@ export function createStripeClient({ config, fetchImpl = globalThis.fetch, timeo
         throw err;
       }
       return parsed;
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        const timeoutErr = new Error('Stripe API request timed out.');
+        timeoutErr.statusCode = 504;
+        throw timeoutErr;
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
     }

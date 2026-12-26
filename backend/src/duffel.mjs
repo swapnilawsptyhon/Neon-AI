@@ -200,6 +200,13 @@ export function createDuffelClient({ config, fetchImpl = globalThis.fetch, timeo
         throw err;
       }
       return parsed;
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        const timeoutErr = new Error('Duffel API request timed out.');
+        timeoutErr.statusCode = 504;
+        throw timeoutErr;
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
     }

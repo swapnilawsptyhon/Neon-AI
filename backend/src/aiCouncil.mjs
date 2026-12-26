@@ -1,3 +1,5 @@
+import { redactSecrets } from './crypto.mjs';
+
 const COUNCIL_PLATFORMS = Object.freeze({
   grok: {
     id: 'grok',
@@ -128,6 +130,13 @@ async function fetchJsonWithTimeout(fetchImpl, url, options, timeoutMs) {
       throw new Error(msg);
     }
     return data;
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr = new Error('Upstream AI provider request timed out.');
+      timeoutErr.statusCode = 504;
+      throw timeoutErr;
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -321,7 +330,7 @@ export function createAiCouncilService({ aiConfig, fetchImpl = globalThis.fetch,
         strengths: meta.strengths,
         status: 'error',
         latencyMs: Date.now() - startMs,
-        error: err?.message || 'Upstream AI request failed.',
+        error: redactSecrets(err?.message || 'Upstream AI request failed.'),
       };
     }
   }
@@ -373,7 +382,7 @@ export function createAiCouncilService({ aiConfig, fetchImpl = globalThis.fetch,
         status: 'error',
         provider: synthMeta.id,
         providerName: synthMeta.name,
-        error: err?.message || 'Could not synthesize consensus summary.',
+        error: redactSecrets(err?.message || 'Could not synthesize consensus summary.'),
         sourcesCount: okResponses.length,
       };
     }
