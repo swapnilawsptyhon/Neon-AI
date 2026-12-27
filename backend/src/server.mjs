@@ -259,7 +259,9 @@ function parseJsonBody(rawBuffer) {
   const text = rawBuffer.toString('utf8').trim();
   if (!text) return {};
   try {
-    return JSON.parse(text);
+    return JSON.parse(text, (key, value) =>
+      key === '__proto__' || key === 'constructor' || key === 'prototype' ? undefined : value
+    );
   } catch {
     const err = new Error('Invalid JSON request body.');
     err.statusCode = 400;
@@ -273,6 +275,10 @@ function applySecurityAndCorsHeaders(req, res, config) {
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
   res.setHeader('Cache-Control', 'no-store');
 
   const origin = req.headers.origin;
@@ -573,7 +579,7 @@ export function createRequestHandler({
       return activeStore.saveOrder({
         ...order,
         status: 'PAID_ISSUING',
-        issuanceError: err?.message || 'Airline order creation failed after payment.',
+        issuanceError: redactSecrets(err?.message || 'Airline order creation failed after payment.'),
         statusMessage:
           'Payment received. Airline ticketing is pending retry — contact support or retry issuance with your order ID.',
       });
@@ -897,8 +903,15 @@ export function createRequestHandler({
 
       const url = new URL(req.url || '/', 'http://localhost');
       const pathname = url.pathname;
+      const forwardedList = String(req.headers?.['x-forwarded-for'] || '')
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean);
+      const trustForwarded = Boolean(activeConfig.trustProxy) || isServerlessRuntime(process.env);
       const clientIp =
-        String(req.headers?.['x-forwarded-for'] || '').split(',')[0].trim() ||
+        (trustForwarded && forwardedList.length > 0
+          ? forwardedList[forwardedList.length - 1]
+          : '') ||
         req.socket?.remoteAddress ||
         'unknown';
 
@@ -945,6 +958,10 @@ export function createRequestHandler({
       }
 
       if (req.method === 'POST' && pathname === '/api/setup/secrets') {
+        if (!allowAuthRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many setup requests. Please wait a minute.' });
+        }
         if (!requireSetupSession(req, res, activeConfig)) return;
         const body = parseJsonBody(await readBoundedBody(req));
         const result = secretStore.updateSecrets(body?.updates);
@@ -952,6 +969,10 @@ export function createRequestHandler({
       }
 
       if (req.method === 'POST' && pathname === '/api/setup/lock') {
+        if (!allowAuthRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many setup requests. Please wait a minute.' });
+        }
         if (!requireSetupSession(req, res, activeConfig)) return;
         secretStore.lockVault();
         return sendJson(res, 200, { ok: true, vaultState: secretStore.getVaultState() });
@@ -1557,13 +1578,19 @@ export function createRequestHandler({
 
 export function createApp(options = {}) {
   const requestHandler = createRequestHandler(options);
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     requestHandler(req, res).catch(() => {
       if (!res.headersSent) {
         sendJson(res, 500, { error: 'Internal server error.' });
       }
     });
   });
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 5_000;
+  server.maxHeadersCount = 64;
+  server.maxRequestsPerSocket = 100;
+  return server;
 }
 
 export function isServerlessRuntime(env = process.env) {

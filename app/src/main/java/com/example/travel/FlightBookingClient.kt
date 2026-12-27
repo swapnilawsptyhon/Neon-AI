@@ -73,21 +73,21 @@ object HttpsFlightTransport : FlightHttpTransport {
     }
 
     private fun readBounded(stream: java.io.InputStream): String {
-        val buffer = StringBuilder()
-        var totalChars = 0
-        BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-            val chunk = CharArray(4096)
+        val output = java.io.ByteArrayOutputStream()
+        var totalBytes = 0
+        stream.use { input ->
+            val chunk = ByteArray(8192)
             while (true) {
-                val read = reader.read(chunk)
+                val read = input.read(chunk)
                 if (read == -1) break
-                totalChars += read
-                if (totalChars > MAX_RESPONSE_BYTES) {
+                totalBytes += read
+                if (totalBytes > MAX_RESPONSE_BYTES) {
                     throw IllegalStateException("Flight server response exceeded safe size limit.")
                 }
-                buffer.append(chunk, 0, read)
+                output.write(chunk, 0, read)
             }
         }
-        return buffer.toString()
+        return output.toString(Charsets.UTF_8.name())
     }
 }
 

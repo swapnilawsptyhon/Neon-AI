@@ -114,6 +114,8 @@ export function createSecretStore({
   let activeEncKey = null;
   let unlockedSecrets = null; // Plain object when unlocked, null when locked
   const sessions = new Map(); // token -> expiresAtMs
+  let failedUnlockCount = 0;
+  let unlockCooldownUntilMs = 0;
 
   function readMeta() {
     if (!metaPath || !fs.existsSync(metaPath)) return null;
@@ -142,8 +144,13 @@ export function createSecretStore({
     return 'unclaimed';
   }
 
-  function createSession() {
+  function createSession(maxSessions = 50) {
     pruneSessions();
+    while (sessions.size >= maxSessions) {
+      const oldestToken = sessions.keys().next().value;
+      if (oldestToken === undefined) break;
+      sessions.delete(oldestToken);
+    }
     const token = crypto.randomBytes(32).toString('base64url');
     sessions.set(token, now() + SESSION_TTL_MS);
     return { token, expiresInSeconds: Math.floor(SESSION_TTL_MS / 1000) };
@@ -255,6 +262,13 @@ export function createSecretStore({
       err.statusCode = 409;
       throw err;
     }
+    const currentMs = now();
+    if (unlockCooldownUntilMs > currentMs) {
+      const retrySec = Math.max(1, Math.ceil((unlockCooldownUntilMs - currentMs) / 1000));
+      const err = new Error(`Too many failed unlock attempts. Wait ${retrySec}s and try again.`);
+      err.statusCode = 429;
+      throw err;
+    }
     const clean = String(passphrase || '');
     if (!clean) {
       const err = new Error('Passphrase is required.');
@@ -264,10 +278,17 @@ export function createSecretStore({
     const saltBuf = Buffer.from(meta.saltHex, 'hex');
     const { passwordHashHex, encKey } = deriveKeys(clean, saltBuf, meta.params || SCRYPT_PARAMS);
     if (!constantTimeEqualString(passwordHashHex, meta.passwordHashHex)) {
+      failedUnlockCount += 1;
+      if (failedUnlockCount >= 5) {
+        unlockCooldownUntilMs = now() + 60_000;
+        failedUnlockCount = 0;
+      }
       const err = new Error('Incorrect vault passphrase.');
       err.statusCode = 401;
       throw err;
     }
+    failedUnlockCount = 0;
+    unlockCooldownUntilMs = 0;
     const decrypted = readEncryptedVault(encKey);
     activeEncKey = encKey;
     unlockedSecrets = decrypted;

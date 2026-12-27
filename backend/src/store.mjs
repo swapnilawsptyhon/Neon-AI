@@ -6,7 +6,13 @@ import path from 'node:path';
  * In-memory order/offer/webhook store with optional atomic file persistence.
  * Never stores raw payment card numbers or CVCs.
  */
-export function createOrderStore({ persistDir = '', offerCacheTtlMs = 15 * 60 * 1000, now = () => Date.now() } = {}) {
+export function createOrderStore({
+  persistDir = '',
+  offerCacheTtlMs = 15 * 60 * 1000,
+  maxCachedOffers = 500,
+  maxProcessedEvents = 5000,
+  now = () => Date.now(),
+} = {}) {
   const orders = new Map();
   const idempotencyIndex = new Map();
   const stripeSessionIndex = new Map();
@@ -51,7 +57,7 @@ export function createOrderStore({ persistDir = '', offerCacheTtlMs = 15 * 60 * 
         version: 1,
         savedAt: new Date(now()).toISOString(),
         orders: Array.from(orders.values()),
-        processedEvents: Array.from(processedEvents).slice(-5000),
+        processedEvents: Array.from(processedEvents).slice(-maxProcessedEvents),
       },
       null,
       2
@@ -63,11 +69,21 @@ export function createOrderStore({ persistDir = '', offerCacheTtlMs = 15 * 60 * 
 
   function cacheOffer(internalOffer) {
     if (!internalOffer || !internalOffer.offerId) return;
+    if (offerCache.has(internalOffer.offerId)) {
+      offerCache.delete(internalOffer.offerId);
+    }
     offerCache.set(internalOffer.offerId, {
       offer: internalOffer,
       cachedAtMs: now(),
     });
-    pruneExpiredOffers();
+    if (offerCache.size > maxCachedOffers) {
+      pruneExpiredOffers();
+      while (offerCache.size > maxCachedOffers) {
+        const oldestKey = offerCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        offerCache.delete(oldestKey);
+      }
+    }
   }
 
   function getCachedOffer(offerId) {
@@ -135,6 +151,11 @@ export function createOrderStore({ persistDir = '', offerCacheTtlMs = 15 * 60 * 
   function markEventProcessed(eventId) {
     if (!eventId) return;
     processedEvents.add(eventId);
+    while (processedEvents.size > maxProcessedEvents) {
+      const oldestEvent = processedEvents.values().next().value;
+      if (oldestEvent === undefined) break;
+      processedEvents.delete(oldestEvent);
+    }
     persist();
   }
 

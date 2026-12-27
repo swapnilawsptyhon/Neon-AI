@@ -87,4 +87,16 @@ class BackendConnectionManagerTest {
         assertFalse(manager.hasSessionToken.value)
         assertTrue(manager.statusState.value is BackendStatusUiState.NotConfigured)
     }
+
+    @Test
+    fun quotaHeadersFor_stripsControlCharactersAndCrlf() {
+        val headers = BackendConnectionManager.quotaHeadersFor(
+            token = "tok_abc\r\nX-Injected: evil",
+            accountId = "acct_123\n\u0000foo",
+            requestId = "req_456\rbar"
+        )
+        assertEquals("Bearer tok_abcX-Injected: evil", headers["Authorization"])
+        assertEquals("acct_123foo", headers["X-Neon-Account-Id"])
+        assertEquals("req_456bar", headers["X-Neon-Request-Id"])
+    }
 }

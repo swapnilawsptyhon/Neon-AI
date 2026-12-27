@@ -18,6 +18,7 @@ export function loadConfig(env = process.env) {
     requireClientAuth: String(env.REQUIRE_CLIENT_AUTH || '').trim().toLowerCase() === 'true',
     authTokenSecret: String(env.AUTH_TOKEN_SECRET || '').trim(),
     adminApiToken: String(env.ADMIN_API_TOKEN || '').trim(),
+    trustProxy: String(env.TRUST_PROXY || '').trim().toLowerCase() === 'true',
     rateLimitPerMinute: parsePositiveInt(env.RATE_LIMIT_PER_MINUTE, 60, 1, 10000),
     freeDailyLimit: parsePositiveInt(env.FREE_DAILY_LIMIT, 20, 1, 1000),
     offerCacheTtlMs: parsePositiveInt(env.OFFER_CACHE_TTL_MS, 15 * 60 * 1000, 30_000, 60 * 60 * 1000),

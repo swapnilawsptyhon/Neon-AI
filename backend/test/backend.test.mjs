@@ -2701,7 +2701,103 @@ test('final hardening: idempotency replay enforces ownership, timeouts map to 50
   });
   const fdStandings = await fdClient.getStandings('PL');
   assert.equal(fdStandings.freshnessIso, '2026-08-15T12:34:56.000Z');
+
+  // 7) store.mjs bounds offerCache and in-memory processedEvents to prevent unbounded growth
+  const boundedStore = createOrderStore({
+    maxCachedOffers: 3,
+    maxProcessedEvents: 3,
+    now: () => fixedNowMs,
+  });
+  for (let i = 1; i <= 5; i++) {
+    boundedStore.cacheOffer({ offerId: `off_cap_${i}`, totalAmountCents: i * 100 });
+    boundedStore.markEventProcessed(`evt_cap_${i}`);
+  }
+  assert.equal(boundedStore.getCachedOffer('off_cap_1'), null);
+  assert.equal(boundedStore.getCachedOffer('off_cap_2'), null);
+  assert.ok(boundedStore.getCachedOffer('off_cap_5'));
+  assert.equal(boundedStore.hasProcessedEvent('evt_cap_1'), false);
+  assert.equal(boundedStore.hasProcessedEvent('evt_cap_2'), false);
+  assert.equal(boundedStore.hasProcessedEvent('evt_cap_5'), true);
 });
+
+test('maximum security hardening: strict isolation headers, global vault unlock cooldown, prototype-key stripping, and untrusted X-Forwarded-For ignored', async () => {
+  const vaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-sec-hardening-'));
+  let nowMs = TEST_NOW_MS;
+  try {
+    const secretStore = createSecretStore({
+      vaultDir,
+      baseEnv: { NODE_ENV: 'test', TRUST_PROXY: 'false' },
+      now: () => nowMs,
+    });
+    secretStore.claimAdmin('StrongVaultPassphrase!2026');
+    secretStore.lockVault();
+
+    const app = createApp({ secretStore, now: () => nowMs });
+    await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+    const port = app.address().port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      // Server timeout hardening applied on Node HTTP server
+      assert.equal(app.headersTimeout, 15_000);
+      assert.equal(app.requestTimeout, 30_000);
+      assert.equal(app.maxHeadersCount, 64);
+
+      // Strict isolation headers present on /health
+      const healthRes = await fetch(`${baseUrl}/health`);
+      assert.equal(healthRes.status, 200);
+      assert.equal(healthRes.headers.get('cross-origin-opener-policy'), 'same-origin');
+      assert.equal(healthRes.headers.get('cross-origin-resource-policy'), 'same-origin');
+      assert.equal(healthRes.headers.get('x-dns-prefetch-control'), 'off');
+      assert.equal(healthRes.headers.get('x-permitted-cross-domain-policies'), 'none');
+
+      // Prototype-pollution keys are stripped safely during JSON parsing
+      const protoRes = await fetch(`${baseUrl}/api/setup/unlock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"passphrase":"wrong","__proto__":{"polluted":true},"constructor":{"bad":1}}',
+      });
+      assert.equal(protoRes.status, 401);
+      assert.equal(({}).polluted, undefined);
+
+      // 4 more failed attempts from DIFFERENT spoofed X-Forwarded-For IPs still trigger global 429 cooldown
+      for (let i = 1; i <= 4; i++) {
+        const res = await fetch(`${baseUrl}/api/setup/unlock`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Forwarded-For': `203.0.113.${i}`,
+          },
+          body: JSON.stringify({ passphrase: `bad_attempt_${i}` }),
+        });
+        assert.equal(res.status, 401);
+      }
+
+      const lockedOut = await fetch(`${baseUrl}/api/setup/unlock`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '198.51.100.99',
+        },
+        body: JSON.stringify({ passphrase: 'StrongVaultPassphrase!2026' }),
+      });
+      assert.equal(lockedOut.status, 429);
+
+      // After cooldown expires, valid passphrase unlocks cleanly
+      nowMs += 61_000;
+      const recovered = await fetch(`${baseUrl}/api/setup/unlock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passphrase: 'StrongVaultPassphrase!2026' }),
+      });
+      assert.equal(recovered.status, 200);
+    } finally {
+      await new Promise((resolve) => app.close(resolve));
+    }
+  } finally {
+    fs.rmSync(vaultDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

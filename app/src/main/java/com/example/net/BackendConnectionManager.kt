@@ -175,8 +175,20 @@ class BackendConnectionManager(
     }
 
     companion object {
+        private fun sanitizeHeaderValue(raw: String?, maxLen: Int): String {
+            if (raw.isNullOrEmpty()) return ""
+            return buildString(raw.length.coerceAtMost(maxLen)) {
+                for (ch in raw.trim()) {
+                    if (ch >= ' ' && ch != '\u007F') {
+                        append(ch)
+                        if (length >= maxLen) break
+                    }
+                }
+            }
+        }
+
         fun authHeadersFor(token: String?): Map<String, String> {
-            val clean = token?.trim().orEmpty()
+            val clean = sanitizeHeaderValue(token, 4096)
             return if (clean.isNotEmpty()) mapOf("Authorization" to "Bearer $clean") else emptyMap()
         }
 
@@ -186,15 +198,15 @@ class BackendConnectionManager(
             requestId: String? = null
         ): Map<String, String> {
             val headers = linkedMapOf<String, String>()
-            val cleanToken = token?.trim().orEmpty()
+            val cleanToken = sanitizeHeaderValue(token, 4096)
             if (cleanToken.isNotEmpty()) {
                 headers["Authorization"] = "Bearer $cleanToken"
             }
-            val cleanAccount = accountId?.trim()?.take(128).orEmpty()
+            val cleanAccount = sanitizeHeaderValue(accountId, 128)
             if (cleanAccount.isNotEmpty()) {
                 headers["X-Neon-Account-Id"] = cleanAccount
             }
-            val cleanRequest = requestId?.trim()?.take(128).orEmpty()
+            val cleanRequest = sanitizeHeaderValue(requestId, 128)
             if (cleanRequest.isNotEmpty()) {
                 headers["X-Neon-Request-Id"] = cleanRequest
             }
