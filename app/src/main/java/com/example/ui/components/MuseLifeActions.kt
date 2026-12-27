@@ -53,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.ai.ExternalAiHandoff
 import com.example.commerce.CardValidator
 import com.example.model.MuseEmailPriority
@@ -677,6 +678,14 @@ fun MuseFlightsSection(
                     }
 
                     if (showAddCard) {
+                        if (!BuildConfig.DEBUG) {
+                            Text(
+                                text = "Production builds do not collect raw card numbers or CVCs. Live bookings and memberships run inside Stripe Hosted Checkout.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NeonMint,
+                                modifier = Modifier.testTag("muse_flight_release_hosted_notice")
+                            )
+                        } else {
                         val check = CardValidator.validate(cardholderName, cardNumber, expiry, cvc)
                         OutlinedTextField(
                             value = cardholderName,
@@ -738,6 +747,7 @@ fun MuseFlightsSection(
                             modifier = Modifier.fillMaxWidth().height(48.dp).testTag("muse_flight_save_card_button")
                         ) {
                             Text("Verify & Save Card to Wallet", fontWeight = FontWeight.SemiBold)
+                        }
                         }
                     }
 

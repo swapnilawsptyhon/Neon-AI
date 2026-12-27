@@ -315,19 +315,35 @@ class NeonQuotaDelegate(
         }
     }
 
-    suspend fun unlockMembershipTier(tier: NeonMembershipTier): NeonQuotaState = mutex.withLock {
-        unlockTierLocked(tier)
+    /**
+     * Updates the cached membership tier strictly from a server-verified entitlement result.
+     * Unverified local calls cannot self-elevate to PRO or ULTRA.
+     */
+    suspend fun unlockMembershipTier(
+        tier: NeonMembershipTier,
+        verifiedByServer: Boolean = false
+    ): NeonQuotaState = mutex.withLock {
+        if (!verifiedByServer && tier != NeonMembershipTier.FREE) {
+            return@withLock publishState(clockMsProvider())
+        }
+        applyVerifiedTierLocked(tier)
     }
 
-    fun unlockMembershipTierImmediate(tier: NeonMembershipTier): NeonQuotaState = unlockTierLocked(tier)
+    fun unlockMembershipTierImmediate(
+        tier: NeonMembershipTier,
+        verifiedByServer: Boolean = false
+    ): NeonQuotaState {
+        if (!verifiedByServer && tier != NeonMembershipTier.FREE) {
+            return publishState(clockMsProvider())
+        }
+        return applyVerifiedTierLocked(tier)
+    }
 
-    private fun unlockTierLocked(tier: NeonMembershipTier): NeonQuotaState {
+    private fun applyVerifiedTierLocked(tier: NeonMembershipTier): NeonQuotaState {
         val nowMs = clockMsProvider()
         rolloverIfUtcDayChanged(nowMs)
-        if (tier.ordinal > currentTier.ordinal) {
-            currentTier = tier
-            store?.saveMembershipTier(tier)
-        }
+        currentTier = tier
+        store?.saveMembershipTier(tier)
         return publishState(nowMs)
     }
 
@@ -429,14 +445,31 @@ class NeonQuotaDelegate(
                 )
             }
 
-            is QuotaRemoteOutcome.NotConfigured,
-            is QuotaRemoteOutcome.TransientError -> mutex.withLock {
+            is QuotaRemoteOutcome.NotConfigured -> mutex.withLock {
                 enforcedByServer = false
                 QuotaAuthorizationResult(
                     allowed = true,
                     requestId = cleanRequestId,
                     charged = true,
                     state = publishState(clockMsProvider())
+                )
+            }
+
+            is QuotaRemoteOutcome.TransientError -> mutex.withLock {
+                // Fail closed when a server backend is configured but unreachable/erroring
+                // so offline mode or network manipulation cannot bypass quota enforcement.
+                if (consumedRequestIds.remove(cleanRequestId) && usedToday > 0) {
+                    usedToday -= 1
+                    persistLocked()
+                }
+                enforcedByServer = true
+                val state = publishState(clockMsProvider())
+                QuotaAuthorizationResult(
+                    allowed = false,
+                    requestId = cleanRequestId,
+                    charged = false,
+                    errorMessage = "Unable to verify quota with the server right now. Please reconnect and try again. (${remote.message})",
+                    state = state
                 )
             }
         }
@@ -527,7 +560,8 @@ class NeonQuotaDelegate(
         markConsumedId: String? = null
     ) {
         val today = snapshot.dayKeyUtc.ifBlank { NeonQuotaState.utcDayKeyFor(nowMs) }
-        if (snapshot.tier.ordinal > currentTier.ordinal) {
+        // Always follow server-authoritative tier, including downgrades on expiry or cancellation.
+        if (snapshot.tier != currentTier) {
             currentTier = snapshot.tier
             store?.saveMembershipTier(currentTier)
         }

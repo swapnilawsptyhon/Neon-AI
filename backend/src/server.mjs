@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAgentIntentService, validateAgentIntentRequest } from './agentIntent.mjs';
 import { createAiCouncilService, validateAiCouncilRequest } from './aiCouncil.mjs';
-import { loadConfig } from './config.mjs';
+import { assertProductionConfig, loadConfig } from './config.mjs';
 import {
   constantTimeEqualString,
   generateOrderId,
@@ -18,6 +18,7 @@ import {
   verifyUserSessionToken,
 } from './crypto.mjs';
 import { createDuffelClient, getCarrierCheckInUrl, toPublicOffer } from './duffel.mjs';
+import { createFirebaseAuthVerifier } from './firebaseAuth.mjs';
 import { createFootballDataClient, FOOTBALL_COMPETITIONS } from './footballData.mjs';
 import { createQuotaStore, normalizeQuotaSubject } from './quota.mjs';
 import { createSecretStore } from './secretStore.mjs';
@@ -376,6 +377,7 @@ export function createRequestHandler({
   secretStore = null,
   store,
   quotaStore,
+  firebaseAuthVerifier = null,
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
 } = {}) {
@@ -400,12 +402,48 @@ export function createRequestHandler({
   const allowAuthRate = createRateLimiter({ limitPerMinute: 10, now });
   const allowAiRate = createRateLimiter({ limitPerMinute: Math.min(initialConfig.rateLimitPerMinute, 30), now });
   const allowCheckoutRate = createRateLimiter({ limitPerMinute: Math.min(initialConfig.rateLimitPerMinute, 15), now });
+  const allowAccountRate = createRateLimiter({ limitPerMinute: initialConfig.rateLimitPerMinute, now });
+  const allowAccountAiRate = createRateLimiter({ limitPerMinute: Math.min(initialConfig.rateLimitPerMinute, 30), now });
+  const allowAccountCheckoutRate = createRateLimiter({ limitPerMinute: Math.min(initialConfig.rateLimitPerMinute, 15), now });
   const searchCache = createShortTtlSearchCache({ ttlMs: 30_000, maxEntries: 100, now });
   const inFlightIssuance = new Set();
   const inFlightCheckoutKeys = new Set();
+  const revokedJtis = new Set();
 
-  function resolveQuotaSubject(req, clientIp, body = null) {
-    if (req.authContext?.mode === 'user_token') {
+  let cachedFirebaseProjectId = '';
+  let cachedFirebaseVerifier = firebaseAuthVerifier;
+
+  function getFirebaseVerifier(activeConfig) {
+    if (firebaseAuthVerifier) return firebaseAuthVerifier;
+    const projectId = String(activeConfig.firebaseProjectId || '').trim();
+    if (!cachedFirebaseVerifier || cachedFirebaseProjectId !== projectId) {
+      cachedFirebaseProjectId = projectId;
+      cachedFirebaseVerifier = createFirebaseAuthVerifier({
+        projectId,
+        fetchImpl,
+        timeoutMs: activeConfig.upstreamTimeoutMs,
+        now,
+      });
+    }
+    return cachedFirebaseVerifier;
+  }
+
+  function revokeJti(jti, maxEntries = 10_000) {
+    if (!jti) return;
+    revokedJtis.add(jti);
+    while (revokedJtis.size > maxEntries) {
+      const oldest = revokedJtis.values().next().value;
+      if (oldest === undefined) break;
+      revokedJtis.delete(oldest);
+    }
+  }
+
+  function isPerUserAuth(req) {
+    return req.authContext?.mode === 'user_token' || req.authContext?.mode === 'firebase_user';
+  }
+
+  function resolveQuotaSubject(req, clientIp, body = null, activeConfig = initialConfig) {
+    if (isPerUserAuth(req)) {
       const bodyAccount = String(body?.accountId || '').trim();
       if (bodyAccount && bodyAccount !== req.authContext.accountId) {
         const err = new Error('Account identity mismatch.');
@@ -414,6 +452,16 @@ export function createRequestHandler({
       }
       return req.authContext.accountId;
     }
+    if (req.authContext?.mode === 'shared_token') {
+      if (activeConfig.allowSharedTokenAccountHeader) {
+        const headerSubject = String(req.headers['x-neon-account-id'] || '').trim();
+        const bodySubject = String(body?.accountId || '').trim();
+        const chosen = headerSubject || bodySubject;
+        if (chosen) return chosen.slice(0, 128);
+      }
+      return 'shared_client';
+    }
+    // open mode is only reachable outside NODE_ENV=production
     const headerSubject = String(req.headers['x-neon-account-id'] || '').trim();
     const bodySubject = String(body?.accountId || '').trim();
     const chosen = headerSubject || bodySubject;
@@ -421,17 +469,25 @@ export function createRequestHandler({
     return `ip:${clientIp}`;
   }
 
-  function resolveExplicitOwnerSubject(req) {
-    if (req.authContext?.mode === 'user_token') {
+  function resolveExplicitOwnerSubject(req, activeConfig = initialConfig) {
+    if (isPerUserAuth(req)) {
       return normalizeQuotaSubject(req.authContext.accountId);
+    }
+    if (req.authContext?.mode === 'shared_token' && !activeConfig.allowSharedTokenAccountHeader) {
+      return '';
+    }
+    if (activeConfig.isProduction) {
+      return '';
     }
     const headerAccount = String(req.headers['x-neon-account-id'] || '').trim();
     return headerAccount ? normalizeQuotaSubject(headerAccount.slice(0, 128)) : '';
   }
 
-  function canAccessOrder(req, order) {
-    if (!order?.ownerSubject) return true;
-    const callerOwner = resolveExplicitOwnerSubject(req);
+  function canAccessOrder(req, order, activeConfig = initialConfig) {
+    if (!order?.ownerSubject) {
+      return !activeConfig.isProduction;
+    }
+    const callerOwner = resolveExplicitOwnerSubject(req, activeConfig);
     return Boolean(callerOwner) && callerOwner === order.ownerSubject;
   }
 
@@ -484,7 +540,7 @@ export function createRequestHandler({
     };
   }
 
-  function requireClientAuth(req, res, activeConfig) {
+  async function requireClientAuth(req, res, activeConfig) {
     const token = extractBearerToken(req);
     if (activeConfig.backendClientToken && constantTimeEqualString(token, activeConfig.backendClientToken)) {
       req.authContext = { mode: 'shared_token', accountId: '' };
@@ -494,6 +550,8 @@ export function createRequestHandler({
       const verified = verifyUserSessionToken({
         token,
         secret: activeConfig.authTokenSecret,
+        previousSecret: activeConfig.authTokenSecretPrevious,
+        revokedJtis,
         nowMs: now(),
       });
       if (!verified.valid) {
@@ -508,12 +566,44 @@ export function createRequestHandler({
       req.authContext = {
         mode: 'user_token',
         accountId: verified.accountId,
+        jti: verified.jti || '',
         expiresAtIso: verified.expiresAtIso,
       };
       return true;
     }
-    if (activeConfig.requireClientAuth && !activeConfig.backendClientToken && !activeConfig.authTokenSecret) {
-      sendJson(res, 503, { error: 'Client authentication is required (REQUIRE_CLIENT_AUTH=true) but server tokens are not configured.' });
+    const verifier = getFirebaseVerifier(activeConfig);
+    if (token && verifier.isConfigured && token.split('.').length === 3) {
+      const verified = await verifier.verifyIdToken(token);
+      if (verified.unavailable) {
+        sendJson(res, 503, { error: verified.reason || 'Authentication verification temporarily unavailable.' });
+        return false;
+      }
+      if (!verified.valid) {
+        sendJson(res, 401, { error: verified.reason || 'Invalid Firebase ID token.' });
+        return false;
+      }
+      const headerAccount = String(req.headers['x-neon-account-id'] || '').trim();
+      if (headerAccount && headerAccount !== verified.accountId && headerAccount !== verified.uid) {
+        sendJson(res, 403, { error: 'Account identity mismatch.' });
+        return false;
+      }
+      req.authContext = {
+        mode: 'firebase_user',
+        accountId: verified.accountId,
+        uid: verified.uid,
+        email: verified.email || '',
+        expiresAtIso: verified.expiresAtIso,
+      };
+      return true;
+    }
+    const hasAnyAuthMechanism = Boolean(
+      activeConfig.backendClientToken || activeConfig.authTokenSecret || verifier.isConfigured
+    );
+    if (activeConfig.requireClientAuth && !hasAnyAuthMechanism) {
+      sendJson(res, 503, {
+        error:
+          'Client authentication is required but no authentication mechanism (FIREBASE_PROJECT_ID, BACKEND_CLIENT_TOKEN, or AUTH_TOKEN_SECRET) is configured.',
+      });
       return false;
     }
     if (!activeConfig.backendClientToken && !activeConfig.requireClientAuth) {
@@ -521,6 +611,16 @@ export function createRequestHandler({
       return true;
     }
     sendJson(res, 401, { error: 'Unauthorized client token.' });
+    return false;
+  }
+
+  function hasValidAdminToken(req, activeConfig) {
+    const token = extractBearerToken(req);
+    if (!token) return false;
+    if (secretStore && secretStore.verifyAdminAuthToken(token)) return true;
+    if (activeConfig.adminApiToken && constantTimeEqualString(token, activeConfig.adminApiToken)) {
+      return true;
+    }
     return false;
   }
 
@@ -559,14 +659,22 @@ export function createRequestHandler({
   async function issueAirlineOrder(order, duffel) {
     if (order.status === 'TICKETED') return order;
     if (inFlightIssuance.has(order.orderId)) return order;
+    const attemptId = `iss_${crypto.randomUUID()}`;
+    const claim = activeStore.claimOrderForIssuance(order.orderId, attemptId);
+    if (!claim.claimed) {
+      return claim.order || order;
+    }
     inFlightIssuance.add(order.orderId);
+    let ticketed = false;
     try {
       const issued = await duffel.createOrder({
         offer: order.offer,
         traveler: order.traveler,
+        idempotencyKey: `duffel_issue_${order.orderId}`,
       });
+      ticketed = true;
       return activeStore.saveOrder({
-        ...order,
+        ...(claim.order || order),
         status: 'TICKETED',
         duffelOrderId: issued.duffelOrderId,
         pnrCode: issued.pnrCode,
@@ -574,16 +682,23 @@ export function createRequestHandler({
         checkInUrl: issued.checkInUrl || getCarrierCheckInUrl(order.offer?.carrierCode),
         statusMessage: 'Airline ticket confirmed and issued.',
         issuanceError: '',
+        issuanceAttemptId: '',
+        issuingStartedAtIso: '',
       });
     } catch (err) {
       return activeStore.saveOrder({
-        ...order,
+        ...(claim.order || order),
         status: 'PAID_ISSUING',
         issuanceError: redactSecrets(err?.message || 'Airline order creation failed after payment.'),
         statusMessage:
           'Payment received. Airline ticketing is pending retry — contact support or retry issuance with your order ID.',
+        issuanceAttemptId: '',
+        issuingStartedAtIso: '',
       });
     } finally {
+      if (!ticketed) {
+        activeStore.releaseOrderIssuanceClaim(order.orderId, attemptId);
+      }
       inFlightIssuance.delete(order.orderId);
     }
   }
@@ -677,6 +792,111 @@ export function createRequestHandler({
     }
 
     const obj = event?.data?.object || {};
+
+    // Subscription entitlement lifecycle webhooks (verified against Stripe API)
+    if (
+      eventType === 'customer.subscription.created' ||
+      eventType === 'customer.subscription.updated' ||
+      eventType === 'customer.subscription.deleted'
+    ) {
+      const subscriptionId = String(obj?.id || '').trim();
+      if (!services.stripe.isConfigured) {
+        return sendJson(res, 503, { error: 'Stripe verification unavailable; retry webhook.' });
+      }
+      let verifiedSub;
+      try {
+        verifiedSub = await services.stripe.retrieveSubscription(subscriptionId);
+      } catch {
+        return sendJson(res, 502, { error: 'Unable to verify subscription with Stripe; retry webhook.' });
+      }
+      const ownerSubject = String(
+        verifiedSub?.metadata?.owner_subject || obj?.metadata?.owner_subject || ''
+      ).trim();
+      const rawTier = String(verifiedSub?.metadata?.tier || obj?.metadata?.tier || '').trim().toUpperCase();
+      const subStatus = String(verifiedSub?.status || '').trim().toLowerCase();
+      const periodEndSec = Number(verifiedSub?.current_period_end);
+      const currentPeriodEndIso = Number.isFinite(periodEndSec) && periodEndSec > 0
+        ? new Date(periodEndSec * 1000).toISOString()
+        : '';
+      if (!ownerSubject) {
+        activeStore.markEventProcessed(eventId);
+        return sendJson(res, 200, { received: true, ignored: true, reason: 'missing_owner_subject' });
+      }
+      const targetTier =
+        eventType === 'customer.subscription.deleted'
+          ? 'FREE'
+          : rawTier === 'ULTRA' || rawTier === 'PRO'
+            ? rawTier
+            : 'FREE';
+      const entitlement = activeQuotaStore.setEntitlement({
+        rawSubject: ownerSubject,
+        tier: targetTier,
+        subscriptionId,
+        subscriptionStatus: eventType === 'customer.subscription.deleted' ? 'canceled' : subStatus,
+        currentPeriodEndIso,
+      });
+      activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, {
+        received: true,
+        subscriptionId,
+        tier: entitlement.status?.tier || 'FREE',
+      });
+    }
+
+    if (eventType === 'invoice.payment_failed' && obj?.subscription) {
+      const subscriptionId = String(obj.subscription || '').trim();
+      const ownerSubject = String(
+        obj?.subscription_details?.metadata?.owner_subject || obj?.metadata?.owner_subject || ''
+      ).trim();
+      if (ownerSubject) {
+        activeQuotaStore.setEntitlement({
+          rawSubject: ownerSubject,
+          tier: 'FREE',
+          subscriptionId,
+          subscriptionStatus: 'past_due',
+        });
+      }
+      activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, { received: true, subscriptionId, downgraded: Boolean(ownerSubject) });
+    }
+
+    if (eventType === 'checkout.session.completed' && obj?.mode === 'subscription') {
+      const ownerSubject = String(obj?.metadata?.owner_subject || obj?.client_reference_id || '').trim();
+      const subId = String(obj?.subscription || '').trim();
+      if (ownerSubject && subId) {
+        if (!services.stripe.isConfigured) {
+          return sendJson(res, 503, { error: 'Stripe verification unavailable; retry webhook.' });
+        }
+        let verifiedSub;
+        try {
+          verifiedSub = await services.stripe.retrieveSubscription(subId);
+        } catch {
+          return sendJson(res, 502, { error: 'Unable to verify subscription with Stripe; retry webhook.' });
+        }
+        const rawTier = String(verifiedSub?.metadata?.tier || obj?.metadata?.tier || '').trim().toUpperCase();
+        const subStatus = String(verifiedSub?.status || '').trim().toLowerCase();
+        const periodEndSec = Number(verifiedSub?.current_period_end);
+        const currentPeriodEndIso = Number.isFinite(periodEndSec) && periodEndSec > 0
+          ? new Date(periodEndSec * 1000).toISOString()
+          : '';
+        const entitlement = activeQuotaStore.setEntitlement({
+          rawSubject: ownerSubject,
+          tier: rawTier === 'ULTRA' || rawTier === 'PRO' ? rawTier : 'FREE',
+          subscriptionId: subId,
+          subscriptionStatus: subStatus,
+          currentPeriodEndIso,
+        });
+        activeStore.markEventProcessed(eventId);
+        return sendJson(res, 200, {
+          received: true,
+          subscriptionId: subId,
+          tier: entitlement.status?.tier || 'FREE',
+        });
+      }
+      activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, { received: true, ignored: true });
+    }
+
     const orderIdFromMeta = String(obj?.metadata?.order_id || obj?.client_reference_id || '').trim();
     const sessionId = String(obj?.id || '').trim();
     let order =
@@ -684,6 +904,11 @@ export function createRequestHandler({
       (sessionId ? activeStore.getOrderByStripeSessionId(sessionId) : null);
 
     if (!order) {
+      // If event references a valid flight order ID that is not yet persisted, let Stripe retry
+      // rather than permanently discarding the webhook event.
+      if (orderIdFromMeta && isValidOrderId(orderIdFromMeta)) {
+        return sendJson(res, 503, { error: 'Order not yet persisted; retry webhook.' });
+      }
       activeStore.markEventProcessed(eventId);
       return sendJson(res, 200, { received: true, ignored: true });
     }
@@ -935,26 +1160,39 @@ export function createRequestHandler({
 
       if (req.method === 'POST' && pathname === '/api/setup/claim') {
         if (!allowAuthRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
           return sendJson(res, 429, { error: 'Too many setup attempts. Please wait a minute.' });
         }
         if (!secretStore) {
           return sendJson(res, 503, { error: 'Local secret vault is not enabled on this server.' });
         }
         const body = parseJsonBody(await readBoundedBody(req));
-        const session = secretStore.claimAdmin(body?.passphrase);
+        const bootstrapToken =
+          String(req.headers['x-setup-bootstrap-token'] || '').trim() ||
+          extractBearerToken(req) ||
+          String(body?.bootstrapToken || '').trim();
+        const session = await secretStore.claimAdminAsync(body?.passphrase, { bootstrapToken });
         return sendJson(res, 201, session);
       }
 
       if (req.method === 'POST' && pathname === '/api/setup/unlock') {
         if (!allowAuthRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
           return sendJson(res, 429, { error: 'Too many unlock attempts. Please wait a minute.' });
         }
         if (!secretStore) {
           return sendJson(res, 503, { error: 'Local secret vault is not enabled on this server.' });
         }
         const body = parseJsonBody(await readBoundedBody(req));
-        const session = secretStore.unlockVault(body?.passphrase);
-        return sendJson(res, 200, session);
+        try {
+          const session = await secretStore.unlockVaultAsync(body?.passphrase, { sourceKey: clientIp });
+          return sendJson(res, 200, session);
+        } catch (err) {
+          if (err?.statusCode === 429 && err.retryAfterSeconds) {
+            res.setHeader('Retry-After', String(err.retryAfterSeconds));
+          }
+          throw err;
+        }
       }
 
       if (req.method === 'POST' && pathname === '/api/setup/secrets') {
@@ -983,11 +1221,15 @@ export function createRequestHandler({
         const aiCouncilStatus = services.aiCouncil.getStatus();
         const aiCouncilReadyCount = Object.values(aiCouncilStatus).filter(Boolean).length;
         const publicUrlOk = Boolean(validatePublicHttpsUrl(activeConfig.publicBaseUrl));
+        const minSecretLen = activeConfig.isProduction ? 32 : 16;
         const perUserSessionsReady = Boolean(
-          activeConfig.authTokenSecret && activeConfig.authTokenSecret.length >= 16
+          activeConfig.authTokenSecret && activeConfig.authTokenSecret.length >= minSecretLen
         );
+        const firebaseAuthReady = getFirebaseVerifier(activeConfig).isConfigured;
         const clientAuthEnabled = Boolean(
-          activeConfig.backendClientToken || (activeConfig.requireClientAuth && perUserSessionsReady)
+          activeConfig.backendClientToken ||
+            firebaseAuthReady ||
+            (activeConfig.requireClientAuth && perUserSessionsReady)
         );
         return sendJson(res, 200, {
           ok: true,
@@ -999,8 +1241,10 @@ export function createRequestHandler({
           auth: {
             clientAuthRequired: clientAuthEnabled || Boolean(activeConfig.requireClientAuth),
             failClosedAuth: Boolean(activeConfig.requireClientAuth),
+            firebaseAuthConfigured: firebaseAuthReady,
             perUserSessionsReady,
             adminAuthConfigured: Boolean(activeConfig.adminApiToken || secretStore?.isClaimed()),
+            vaultBootstrapConfigured: Boolean(secretStore?.hasBootstrapToken?.() || activeConfig.vaultBootstrapToken),
           },
           flights: {
             duffelConfigured: services.duffel.isConfigured,
@@ -1142,24 +1386,40 @@ export function createRequestHandler({
         return sendJson(res, 429, { error: 'Too many requests. Please slow down and try again.' });
       }
 
-      // Per-user signed session issuance & inspection
+      // Per-user signed session issuance, revocation & inspection
       if (req.method === 'POST' && pathname === '/v1/auth/session') {
         if (!allowAuthRate(clientIp)) {
           res.setHeader('Retry-After', '60');
           return sendJson(res, 429, { error: 'Too many session requests. Please wait a minute.' });
         }
-        if (!requireClientAuth(req, res, activeConfig)) return;
+        const isAdminCaller = hasValidAdminToken(req, activeConfig);
+        if (!isAdminCaller) {
+          if (!(await requireClientAuth(req, res, activeConfig))) return;
+          if (activeConfig.isProduction && req.authContext?.mode !== 'firebase_user' && req.authContext?.mode !== 'user_token') {
+            return sendJson(res, 403, {
+              error: 'In production, issuing a per-user session requires a verified Firebase ID token or admin authorization.',
+            });
+          }
+        }
         const body = parseJsonBody(await readBoundedBody(req));
-        const requestedAccount = String(req.headers['x-neon-account-id'] || body?.accountId || '').trim();
+        const requestedAccount = isAdminCaller
+          ? String(req.headers['x-neon-account-id'] || body?.accountId || '').trim()
+          : isPerUserAuth(req)
+            ? req.authContext.accountId
+            : String(req.headers['x-neon-account-id'] || body?.accountId || '').trim();
         if (!isValidUserAccountId(requestedAccount)) {
           return sendJson(res, 400, { error: 'accountId must be 4-128 safe characters.' });
         }
-        if (req.authContext?.mode === 'user_token' && requestedAccount !== req.authContext.accountId) {
-          return sendJson(res, 403, { error: 'Account identity mismatch.' });
+        if (isPerUserAuth(req)) {
+          const explicitBodyAcct = String(body?.accountId || '').trim();
+          if (explicitBodyAcct && explicitBodyAcct !== req.authContext.accountId && explicitBodyAcct !== req.authContext.uid) {
+            return sendJson(res, 403, { error: 'Account identity mismatch.' });
+          }
         }
-        if (!activeConfig.authTokenSecret || activeConfig.authTokenSecret.length < 16) {
+        const minSecretLen = activeConfig.isProduction ? 32 : 16;
+        if (!activeConfig.authTokenSecret || activeConfig.authTokenSecret.length < minSecretLen) {
           return sendJson(res, 503, {
-            error: 'Per-user session tokens require AUTH_TOKEN_SECRET (min 16 chars) on the server.',
+            error: `Per-user session tokens require AUTH_TOKEN_SECRET (min ${minSecretLen} chars) on the server.`,
           });
         }
         const issued = signUserSessionToken({
@@ -1167,13 +1427,27 @@ export function createRequestHandler({
           secret: activeConfig.authTokenSecret,
           nowMs: now(),
           ttlSeconds: body?.ttlSeconds,
+          isProduction: activeConfig.isProduction,
         });
         return sendJson(res, 200, { ok: true, tokenType: 'Bearer', ...issued });
       }
 
+      if (req.method === 'POST' && pathname === '/v1/auth/revoke') {
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        if (req.authContext?.mode !== 'user_token' || !req.authContext?.jti) {
+          return sendJson(res, 400, { error: 'Only revocable session tokens (nt1.*) can be revoked here.' });
+        }
+        revokeJti(req.authContext.jti);
+        return sendJson(res, 200, { ok: true, revoked: true });
+      }
+
       if (req.method === 'GET' && pathname === '/v1/auth/me') {
-        if (!requireClientAuth(req, res, activeConfig)) return;
-        const subject = resolveQuotaSubject(req, clientIp);
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        const subject = resolveQuotaSubject(req, clientIp, null, activeConfig);
+        if (!allowAccountRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many requests for this account.' });
+        }
         const quota = activeQuotaStore.getStatus(subject);
         return sendJson(res, 200, {
           ok: true,
@@ -1184,9 +1458,63 @@ export function createRequestHandler({
         });
       }
 
+      // Subscription checkout (server-configured Stripe prices only; bound to verified user identity)
+      if (req.method === 'POST' && pathname === '/v1/billing/subscription/checkout') {
+        if (!allowCheckoutRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many checkout requests. Please wait a minute.' });
+        }
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        if (!isPerUserAuth(req)) {
+          return sendJson(res, 403, { error: 'Verified per-user sign-in is required to subscribe.' });
+        }
+        const subject = req.authContext.accountId;
+        if (!allowAccountCheckoutRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many checkout requests for this account.' });
+        }
+        const body = parseJsonBody(await readBoundedBody(req));
+        const tier = String(body?.tier || '').trim().toUpperCase();
+        const priceId = tier === 'ULTRA' ? activeConfig.stripe.priceUltra : tier === 'PRO' ? activeConfig.stripe.pricePro : '';
+        if (tier !== 'PRO' && tier !== 'ULTRA') {
+          return sendJson(res, 400, { error: 'tier must be PRO or ULTRA.' });
+        }
+        if (!services.stripe.isConfigured || !priceId) {
+          return sendJson(res, 503, { error: `Stripe subscription billing for ${tier} is not configured.` });
+        }
+        const session = await services.stripe.createSubscriptionCheckoutSession({
+          ownerSubject: subject,
+          tier,
+          priceId,
+          publicBaseUrl: activeConfig.publicBaseUrl,
+          customerEmail: req.authContext.email || '',
+          idempotencyKey: String(req.headers['idempotency-key'] || '').trim().slice(0, 128),
+        });
+        return sendJson(res, 201, { ok: true, ...session });
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/billing/subscription/return') {
+        const status = url.searchParams.get('status') || '';
+        const isSuccess = status === 'success';
+        return sendHtml(
+          res,
+          200,
+          renderCheckoutResultPage({
+            title: isSuccess ? 'Subscription Received' : 'Subscription Checkout Closed',
+            subtitle: isSuccess
+              ? 'Return to Neon AI. Your plan updates automatically once Stripe confirms your subscription via webhook.'
+              : 'No subscription was activated. Return to Neon AI whenever you are ready.',
+            badgeText: isSuccess ? 'VERIFYING WITH STRIPE' : 'CHECKOUT PAUSED',
+            accent: isSuccess ? '#3DF5B0' : '#FFB347',
+            orderId: '',
+            appReturnScheme: activeConfig.appReturnScheme,
+          })
+        );
+      }
+
       // 1) Live flight offer search (short-TTL cache reduces duplicate upstream calls)
       if (req.method === 'POST' && pathname === '/v1/flights/offers/search') {
-        if (!requireClientAuth(req, res, activeConfig)) return;
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
         const body = parseJsonBody(await readBoundedBody(req));
         const { value, error } = validateSearchRequest(body, { todayIso: getUtcTodayIso(now()) });
         if (error) return sendJson(res, 400, { error });
@@ -1220,14 +1548,12 @@ export function createRequestHandler({
           res.setHeader('Retry-After', '60');
           return sendJson(res, 429, { error: 'Too many checkout requests. Please wait a minute before retrying.' });
         }
-        if (!requireClientAuth(req, res, activeConfig)) return;
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
         const body = parseJsonBody(await readBoundedBody(req));
-        if (
-          req.authContext?.mode === 'user_token' &&
-          body?.accountId &&
-          String(body.accountId).trim() !== req.authContext.accountId
-        ) {
-          return sendJson(res, 403, { error: 'Account identity mismatch.' });
+        const subject = resolveQuotaSubject(req, clientIp, body, activeConfig);
+        if (!allowAccountCheckoutRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many checkout requests for this account.' });
         }
         const idempotencyHeader = req.headers['idempotency-key'];
         const { value, error } = validateCheckoutRequest(body, idempotencyHeader, {
@@ -1243,7 +1569,7 @@ export function createRequestHandler({
 
         try {
           let order = key ? activeStore.getOrderByIdempotencyKey(key) : null;
-          if (order && !canAccessOrder(req, order)) {
+          if (order && !canAccessOrder(req, order, activeConfig)) {
             return sendJson(res, 403, { error: 'You are not authorized to access this flight order.' });
           }
           if (order && (order.offerId !== value.offerId ||
@@ -1284,7 +1610,7 @@ export function createRequestHandler({
             return sendJson(res, 409, { error: 'Could not recover this checkout. Contact support before starting another payment.' });
           }
           if (!order) {
-            const ownerSubject = resolveExplicitOwnerSubject(req);
+            const ownerSubject = resolveExplicitOwnerSubject(req, activeConfig);
             order = {
               orderId: generateOrderId(),
               offerId: offer.offerId,
@@ -1353,12 +1679,12 @@ export function createRequestHandler({
       // 4) Poll order status & confirmed PNR (reconciles pending orders directly with Stripe, PII scrubbed)
       const orderMatch = pathname.match(/^\/v1\/flights\/orders\/([^/]+)$/);
       if (req.method === 'GET' && orderMatch) {
-        if (!requireClientAuth(req, res, activeConfig)) return;
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
         const orderId = safeDecodeSegment(orderMatch[1]);
         if (!orderId || !isValidOrderId(orderId)) return sendJson(res, 400, { error: 'Invalid order identifier.' });
         let order = activeStore.getOrder(orderId);
         if (!order) return sendJson(res, 404, { error: 'Flight order not found.' });
-        if (!canAccessOrder(req, order)) {
+        if (!canAccessOrder(req, order, activeConfig)) {
           return sendJson(res, 403, { error: 'You are not authorized to access this flight order.' });
         }
         if (order.status === 'PENDING_PAYMENT') {
@@ -1369,16 +1695,24 @@ export function createRequestHandler({
 
       // Free Plan 20/day unified quota & entitlement endpoints
       if (req.method === 'GET' && pathname === '/v1/quota') {
-        if (!requireClientAuth(req, res, activeConfig)) return;
-        const subject = resolveQuotaSubject(req, clientIp);
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        const subject = resolveQuotaSubject(req, clientIp, null, activeConfig);
+        if (!allowAccountRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many requests for this account.' });
+        }
         const snapshot = activeQuotaStore.getStatus(subject);
         return sendJson(res, 200, { ok: true, ...snapshot });
       }
 
       if (req.method === 'POST' && pathname === '/v1/quota/consume') {
-        if (!requireClientAuth(req, res, activeConfig)) return;
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
         const body = parseJsonBody(await readBoundedBody(req));
-        const subject = resolveQuotaSubject(req, clientIp, body);
+        const subject = resolveQuotaSubject(req, clientIp, body, activeConfig);
+        if (!allowAccountRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many requests for this account.' });
+        }
         const requestId = String(req.headers['x-neon-request-id'] || body?.requestId || '').trim();
         const moduleName = String(body?.module || 'general').trim();
         const outcome = activeQuotaStore.consumeRequest({
@@ -1406,14 +1740,39 @@ export function createRequestHandler({
       }
 
       if (req.method === 'POST' && pathname === '/v1/quota/release') {
-        if (!requireClientAuth(req, res, activeConfig)) return;
+        const isAdminCaller = hasValidAdminToken(req, activeConfig);
+        if (!isAdminCaller) {
+          if (!activeConfig.allowClientQuotaRelease) {
+            if (!requireAdminAuth(req, res, activeConfig)) return;
+          } else if (!(await requireClientAuth(req, res, activeConfig))) {
+            return;
+          }
+        }
         const body = parseJsonBody(await readBoundedBody(req));
-        const subject = resolveQuotaSubject(req, clientIp, body);
+        const subject = isAdminCaller && body?.accountId
+          ? String(body.accountId).trim()
+          : resolveQuotaSubject(req, clientIp, body, activeConfig);
         const requestId = String(req.headers['x-neon-request-id'] || body?.requestId || '').trim();
         const outcome = activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+        if (
+          !outcome.released &&
+          (outcome.code === 'REQUEST_ALREADY_COMMITTED' || outcome.code === 'REQUEST_ALREADY_RELEASED')
+        ) {
+          return sendJson(res, 409, {
+            ok: false,
+            released: false,
+            code: outcome.code,
+            error:
+              outcome.code === 'REQUEST_ALREADY_COMMITTED'
+                ? 'Completed requests cannot be refunded.'
+                : 'Request was already released.',
+            ...outcome.status,
+          });
+        }
         return sendJson(res, 200, {
           ok: true,
           released: outcome.released,
+          ...(outcome.code ? { code: outcome.code } : {}),
           ...outcome.status,
         });
       }
@@ -1436,12 +1795,16 @@ export function createRequestHandler({
           res.setHeader('Retry-After', '60');
           return sendJson(res, 429, { error: 'Too many AI research requests. Please wait a minute.' });
         }
-        if (!requireClientAuth(req, res, activeConfig)) return;
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
         const body = parseJsonBody(await readBoundedBody(req));
         const { value, error } = validateAiCouncilRequest(body);
         if (error) return sendJson(res, 400, { error });
 
-        const subject = resolveQuotaSubject(req, clientIp, body);
+        const subject = resolveQuotaSubject(req, clientIp, body, activeConfig);
+        if (!allowAccountAiRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many AI requests for this account. Please wait a minute.' });
+        }
         const requestId = resolveQuotaRequestId(req, body);
         const quota = activeQuotaStore.consumeRequest({
           rawSubject: subject,
@@ -1460,8 +1823,12 @@ export function createRequestHandler({
         }
         try {
           const result = await services.aiCouncil.runCouncil(value);
-          if (quota.charged && (!result || Number(result.completedCount || 0) === 0)) {
-            activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+          if (quota.charged) {
+            if (!result || Number(result.completedCount || 0) === 0) {
+              activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+            } else {
+              activeQuotaStore.commitRequest({ rawSubject: subject, requestId });
+            }
           }
           return sendJson(res, 200, result);
         } catch (err) {
@@ -1478,12 +1845,16 @@ export function createRequestHandler({
           res.setHeader('Retry-After', '60');
           return sendJson(res, 429, { error: 'Too many AI intent requests. Please wait a minute.' });
         }
-        if (!requireClientAuth(req, res, activeConfig)) return;
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
         const body = parseJsonBody(await readBoundedBody(req));
         const { value, error } = validateAgentIntentRequest(body, { todayIso: getUtcTodayIso(now()) });
         if (error) return sendJson(res, 400, { error });
 
-        const subject = resolveQuotaSubject(req, clientIp, body);
+        const subject = resolveQuotaSubject(req, clientIp, body, activeConfig);
+        if (!allowAccountAiRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many AI requests for this account. Please wait a minute.' });
+        }
         const requestId = resolveQuotaRequestId(req, body);
         const quota = activeQuotaStore.consumeRequest({
           rawSubject: subject,
@@ -1502,8 +1873,12 @@ export function createRequestHandler({
         }
         try {
           const result = await services.agentIntent.classifyIntent(value);
-          if (quota.charged && !result?.intent) {
-            activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+          if (quota.charged) {
+            if (!result?.intent) {
+              activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+            } else {
+              activeQuotaStore.commitRequest({ rawSubject: subject, requestId });
+            }
           }
           return sendJson(res, 200, result);
         } catch (err) {
@@ -1516,7 +1891,7 @@ export function createRequestHandler({
 
       // 7) Live football data endpoints (WorldCup26 + OpenFootball zero-key + optional football-data.org)
       if (req.method === 'GET' && pathname === '/v1/football/competitions') {
-        if (!requireClientAuth(req, res, activeConfig)) return;
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
         return sendJson(res, 200, {
           configured: services.football.isConfigured,
           provider: services.football.provider,
@@ -1527,7 +1902,7 @@ export function createRequestHandler({
 
       const standingsMatch = pathname.match(/^\/v1\/football\/competitions\/([^/]+)\/standings$/);
       if (req.method === 'GET' && standingsMatch) {
-        if (!requireClientAuth(req, res, activeConfig)) return;
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
         const code = safeDecodeSegment(standingsMatch[1]);
         if (!code) return sendJson(res, 400, { error: 'Invalid competition code.' });
         const result = await services.football.getStandings(code);
@@ -1538,7 +1913,7 @@ export function createRequestHandler({
         /^\/v1\/football\/competitions\/([^/]+)\/matches\/([^/]+)\/events$/
       );
       if (req.method === 'GET' && matchEventsMatch) {
-        if (!requireClientAuth(req, res, activeConfig)) return;
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
         const code = safeDecodeSegment(matchEventsMatch[1]);
         const matchId = safeDecodeSegment(matchEventsMatch[2]);
         if (!code || !matchId) return sendJson(res, 400, { error: 'Invalid competition or matchId.' });
@@ -1548,7 +1923,7 @@ export function createRequestHandler({
 
       const matchesMatch = pathname.match(/^\/v1\/football\/competitions\/([^/]+)\/matches$/);
       if (req.method === 'GET' && matchesMatch) {
-        if (!requireClientAuth(req, res, activeConfig)) return;
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
         const code = safeDecodeSegment(matchesMatch[1]);
         if (!code) return sendJson(res, 400, { error: 'Invalid competition code.' });
         const status = url.searchParams.get('status') || '';
@@ -1642,7 +2017,17 @@ export function resolveWritableDataDir({
     : backendRoot
       ? path.resolve(backendRoot, 'data')
       : '';
-  return tryEnsureWritableDir(primary) || tryEnsureWritableDir(resolvedTmpFallback);
+  const writablePrimary = tryEnsureWritableDir(primary);
+  if (writablePrimary) return writablePrimary;
+
+  if (String(env.NODE_ENV || '').trim() === 'production') {
+    const err = new Error(
+      'Production requires a writable persistent ORDER_STORE_DIR; refusing ephemeral /tmp fallback.'
+    );
+    err.code = 'PERSISTENT_STORE_REQUIRED';
+    throw err;
+  }
+  return tryEnsureWritableDir(resolvedTmpFallback);
 }
 
 export function buildDefaultRuntime({
@@ -1738,7 +2123,18 @@ if (process.argv[1] && path.resolve(process.argv[1]) === currentFile) {
   });
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, () => {
-      server.close(() => process.exit(0));
+      try {
+        store.flush?.();
+        quotaStore.flush?.();
+      } catch {
+        // Best-effort flush during shutdown
+      }
+      const forceTimer = setTimeout(() => process.exit(1), 10_000);
+      if (typeof forceTimer.unref === 'function') forceTimer.unref();
+      server.close(() => {
+        clearTimeout(forceTimer);
+        process.exit(0);
+      });
     });
   }
 }

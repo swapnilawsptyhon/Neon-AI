@@ -160,7 +160,7 @@ export function toPublicOffer(internalOffer) {
 export function createDuffelClient({ config, fetchImpl = globalThis.fetch, timeoutMs = 15_000 }) {
   const isConfigured = Boolean(config.accessToken);
 
-  async function requestJson(method, path, body) {
+  async function requestJson(method, path, body, idempotencyKey = '') {
     if (!isConfigured) {
       const err = new Error('Duffel API token is not configured on the server.');
       err.code = 'NOT_CONFIGURED';
@@ -177,6 +177,7 @@ export function createDuffelClient({ config, fetchImpl = globalThis.fetch, timeo
           Authorization: `Bearer ${config.accessToken}`,
           'Duffel-Version': config.version,
           Accept: 'application/json',
+          ...(idempotencyKey ? { 'Idempotency-Key': String(idempotencyKey).slice(0, 128) } : {}),
           ...(body ? { 'Content-Type': 'application/json' } : {}),
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
@@ -265,7 +266,7 @@ export function createDuffelClient({ config, fetchImpl = globalThis.fetch, timeo
     return normalized;
   }
 
-  async function createOrder({ offer, traveler }) {
+  async function createOrder({ offer, traveler, idempotencyKey = '' }) {
     if (!Array.isArray(offer.duffelPassengerIds) || offer.duffelPassengerIds.length === 0) {
       const err = new Error('Offer is missing passenger references required for ticketing.');
       err.statusCode = 400;
@@ -280,31 +281,36 @@ export function createDuffelClient({ config, fetchImpl = globalThis.fetch, timeo
     }
 
     const passengerId = offer.duffelPassengerIds[0];
-    const data = await requestJson('POST', '/air/orders', {
-      data: {
-        type: 'instant',
-        selected_offers: [offer.offerId],
-        payments: [
-          {
-            type: 'balance',
-            currency: offer.currency,
-            amount: offer.rawTotalAmount,
-          },
-        ],
-        passengers: [
-          {
-            id: passengerId,
-            title: traveler.title || 'mr',
-            gender: traveler.gender || 'm',
-            given_name: traveler.firstName,
-            family_name: traveler.lastName,
-            born_on: traveler.dateOfBirth,
-            email: traveler.email,
-            phone_number: traveler.phone,
-          },
-        ],
+    const data = await requestJson(
+      'POST',
+      '/air/orders',
+      {
+        data: {
+          type: 'instant',
+          selected_offers: [offer.offerId],
+          payments: [
+            {
+              type: 'balance',
+              currency: offer.currency,
+              amount: offer.rawTotalAmount,
+            },
+          ],
+          passengers: [
+            {
+              id: passengerId,
+              title: traveler.title || 'mr',
+              gender: traveler.gender || 'm',
+              given_name: traveler.firstName,
+              family_name: traveler.lastName,
+              born_on: traveler.dateOfBirth,
+              email: traveler.email,
+              phone_number: traveler.phone,
+            },
+          ],
+        },
       },
-    });
+      idempotencyKey
+    );
 
     const orderData = data?.data || {};
     const bookingReference = String(orderData.booking_reference || '').trim().toUpperCase();

@@ -1725,28 +1725,39 @@ test('Free Plan quota enforces concurrency limits, refunds platform errors once,
       assert.equal(statusAfterFail.used, 0);
       assert.equal(statusAfterFail.remaining, 20);
 
-      // Explicit double-release only refunds once and cannot push used negative
+      // Public client release is blocked; admin-authorized double-release only refunds once and cannot push used negative
       await fetch(`${baseUrl}/v1/quota/consume`, {
         method: 'POST',
-        headers: errHeaders,
+        headers: { ...errHeaders, 'X-Neon-Request-Id': 'req_explicit_1' },
         body: JSON.stringify({ requestId: 'req_explicit_1', module: 'muse' }),
       });
-      const r1 = await (
-        await fetch(`${baseUrl}/v1/quota/release`, {
-          method: 'POST',
-          headers: errHeaders,
-          body: JSON.stringify({ requestId: 'req_explicit_1' }),
-        })
-      ).json();
+      const blockedClientRelease = await fetch(`${baseUrl}/v1/quota/release`, {
+        method: 'POST',
+        headers: errHeaders,
+        body: JSON.stringify({ requestId: 'req_explicit_1' }),
+      });
+      assert.equal(blockedClientRelease.status, 401);
+
+      const adminReleaseHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer admin_entitlement_secret',
+      };
+      const r1Res = await fetch(`${baseUrl}/v1/quota/release`, {
+        method: 'POST',
+        headers: adminReleaseHeaders,
+        body: JSON.stringify({ accountId: 'acct-platform-error-user', requestId: 'req_explicit_1' }),
+      });
+      assert.equal(r1Res.status, 200);
+      const r1 = await r1Res.json();
       assert.equal(r1.released, true);
       assert.equal(r1.used, 0);
-      const r2 = await (
-        await fetch(`${baseUrl}/v1/quota/release`, {
-          method: 'POST',
-          headers: errHeaders,
-          body: JSON.stringify({ requestId: 'req_explicit_1' }),
-        })
-      ).json();
+      const r2Res = await fetch(`${baseUrl}/v1/quota/release`, {
+        method: 'POST',
+        headers: adminReleaseHeaders,
+        body: JSON.stringify({ accountId: 'acct-platform-error-user', requestId: 'req_explicit_1' }),
+      });
+      assert.equal(r2Res.status, 409);
+      const r2 = await r2Res.json();
       assert.equal(r2.released, false);
       assert.equal(r2.used, 0);
 
@@ -2074,25 +2085,23 @@ test('Vercel serverless default export, read-only ./data -> /tmp fallback, GET /
       const healthRes = await fetch(`${baseUrl}/health`);
       assert.equal(healthRes.status, 200);
 
+      // In NODE_ENV=production, unauthenticated private endpoints MUST fail closed (503 when no auth mechanism configured)
       const quotaRes = await fetch(`${baseUrl}/v1/quota/consume`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Neon-Account-Id': 'vercel_test_acct' },
         body: JSON.stringify({ requestId: 'vercel_req_001', module: 'chat' }),
       });
-      assert.equal(quotaRes.status, 200);
-      const quotaJson = await quotaRes.json();
-      assert.equal(quotaJson.used, 1);
-      assert.equal(quotaJson.remaining, 19);
+      assert.equal(quotaRes.status, 503);
 
-      // Simulate pre-parsed body wrapper where readableEnded=true and req.body is already populated
+      // Simulate pre-parsed body wrapper hitting /health where readableEnded=true and req.body is already populated
       let responseStatus = 0;
       let responseText = '';
       const mockReq = {
-        method: 'POST',
-        url: '/v1/quota/consume',
-        headers: { 'content-type': 'application/json', 'x-neon-account-id': 'vercel_test_acct' },
+        method: 'GET',
+        url: '/health',
+        headers: {},
         readableEnded: true,
-        body: { requestId: 'vercel_req_002', module: 'agent' },
+        body: {},
       };
       const mockRes = {
         statusCode: 0,
@@ -2111,7 +2120,6 @@ test('Vercel serverless default export, read-only ./data -> /tmp fallback, GET /
       assert.equal(responseStatus, 200);
       const parsed = JSON.parse(responseText);
       assert.equal(parsed.ok, true);
-      assert.equal(parsed.used, 1);
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
@@ -2168,10 +2176,21 @@ test('Per-user signed session auth, order IDOR isolation, and production 503 err
     });
     assert.equal(unauthSession.status, 401);
 
-    const mintAlice = await fetch(`${baseUrl}/v1/auth/session`, {
+    // Shared bearer token must NOT mint arbitrary per-user session tokens in production (403)
+    const sharedMintAttempt = await fetch(`${baseUrl}/v1/auth/session`, {
       method: 'POST',
       headers: {
         Authorization: 'Bearer shared_client_token_123456',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ accountId: 'user_alice_01' }),
+    });
+    assert.equal(sharedMintAttempt.status, 403);
+
+    const mintAlice = await fetch(`${baseUrl}/v1/auth/session`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.adminApiToken}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ accountId: 'user_alice_01' }),
@@ -2183,7 +2202,7 @@ test('Per-user signed session auth, order IDOR isolation, and production 503 err
     const mintBob = await fetch(`${baseUrl}/v1/auth/session`, {
       method: 'POST',
       headers: {
-        Authorization: 'Bearer shared_client_token_123456',
+        Authorization: `Bearer ${config.adminApiToken}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ accountId: 'user_bob_02' }),
@@ -2306,12 +2325,16 @@ test('Fail-closed REQUIRE_CLIENT_AUTH, claimed vault adminAuthConfigured, Gemini
       vaultDir,
       baseEnv: {
         NODE_ENV: 'production',
+        VAULT_BOOTSTRAP_TOKEN: 'bootstrap_test_token_123456',
         FREE_DAILY_LIMIT: '20',
         RATE_LIMIT_PER_MINUTE: '500',
       },
       now: () => TEST_NOW_MS,
     });
-    const session = secretStore.claimAdmin('strong-passphrase-12345');
+    assert.throws(() => secretStore.claimAdmin('strong-passphrase-12345'), /VAULT_BOOTSTRAP_TOKEN/);
+    const session = secretStore.claimAdmin('strong-passphrase-12345', {
+      bootstrapToken: 'bootstrap_test_token_123456',
+    });
     assert.ok(session.token);
     secretStore.updateSecrets({
       BACKEND_CLIENT_TOKEN: 'vault_client_secret_999',
@@ -2385,13 +2408,13 @@ test('Fail-closed REQUIRE_CLIENT_AUTH, claimed vault adminAuthConfigured, Gemini
       assert.equal(status.aiIntent.model, 'gemini-2.5-flash');
       assert.equal(status.readiness.aiCouncilReadyCount, 1);
 
-      // Mint user tokens for two separate users
+      // Mint user tokens for two separate users using the claimed admin vault session token
       const tokA = (
         await (
           await fetch(`${baseUrl}/v1/auth/session`, {
             method: 'POST',
             headers: {
-              Authorization: 'Bearer vault_client_secret_999',
+              Authorization: `Bearer ${session.token}`,
               'Content-Type': 'application/json',
             },
             body: JSON.stringify({ accountId: 'user_multi_alpha' }),
@@ -2403,7 +2426,7 @@ test('Fail-closed REQUIRE_CLIENT_AUTH, claimed vault adminAuthConfigured, Gemini
           await fetch(`${baseUrl}/v1/auth/session`, {
             method: 'POST',
             headers: {
-              Authorization: 'Bearer vault_client_secret_999',
+              Authorization: `Bearer ${session.token}`,
               'Content-Type': 'application/json',
             },
             body: JSON.stringify({ accountId: 'user_multi_beta' }),
@@ -2796,6 +2819,576 @@ test('maximum security hardening: strict isolation headers, global vault unlock 
   } finally {
     fs.rmSync(vaultDir, { recursive: true, force: true });
   }
+});
+
+test('C1/H2/H3/H4/H5/H6/M1/M3/M7 security remediation regression suite', async () => {
+  const { createFirebaseAuthVerifier } = await import('../src/firebaseAuth.mjs');
+  const { signUserSessionToken, verifyUserSessionToken } = await import('../src/crypto.mjs');
+  const { assertProductionConfig } = await import('../src/config.mjs');
+  const { createSecretStore } = await import('../src/secretStore.mjs');
+
+  // --- C1: assertProductionConfig catches missing auth & short secrets ---
+  const badProd = assertProductionConfig(
+    loadConfig({ NODE_ENV: 'production', AUTH_TOKEN_SECRET: 'short' }),
+    { vaultEnabled: true }
+  );
+  assert.equal(badProd.ok, false);
+  assert.ok(badProd.errors.length >= 2);
+
+  // --- C1: Firebase RS256 ID token verifier validates real RSA key signature & rejects tampering ---
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
+  const nowSec = Math.floor(TEST_NOW_MS / 1000);
+  const makeJwt = (header, payload, key = privateKey) => {
+    const h = Buffer.from(JSON.stringify(header)).toString('base64url');
+    const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const sig = crypto.createSign('RSA-SHA256').update(`${h}.${p}`).end().sign(key).toString('base64url');
+    return `${h}.${p}.${sig}`;
+  };
+  const verifier = createFirebaseAuthVerifier({
+    projectId: 'neon-test-proj',
+    certsProvider: async () => ({ 'kid-1': publicPem }),
+    now: () => TEST_NOW_MS,
+  });
+  const validFbToken = makeJwt(
+    { alg: 'RS256', kid: 'kid-1' },
+    {
+      iss: 'https://securetoken.google.com/neon-test-proj',
+      aud: 'neon-test-proj',
+      sub: 'uid_alice_firebase',
+      email: 'alice@example.com',
+      iat: nowSec - 10,
+      auth_time: nowSec - 10,
+      exp: nowSec + 3600,
+    }
+  );
+  const expiredFbToken = makeJwt(
+    { alg: 'RS256', kid: 'kid-1' },
+    {
+      iss: 'https://securetoken.google.com/neon-test-proj',
+      aud: 'neon-test-proj',
+      sub: 'uid_alice_firebase',
+      iat: nowSec - 7200,
+      exp: nowSec - 60,
+    }
+  );
+  const badAudToken = makeJwt(
+    { alg: 'RS256', kid: 'kid-1' },
+    {
+      iss: 'https://securetoken.google.com/neon-test-proj',
+      aud: 'other-project',
+      sub: 'uid_alice_firebase',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    }
+  );
+  const wrongKey = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+  const forgedFbToken = makeJwt(
+    { alg: 'RS256', kid: 'kid-1' },
+    {
+      iss: 'https://securetoken.google.com/neon-test-proj',
+      aud: 'neon-test-proj',
+      sub: 'uid_attacker',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    },
+    wrongKey
+  );
+  assert.equal((await verifier.verifyIdToken(validFbToken)).valid, true);
+  assert.equal((await verifier.verifyIdToken(expiredFbToken)).valid, false);
+  assert.equal((await verifier.verifyIdToken(badAudToken)).valid, false);
+  assert.equal((await verifier.verifyIdToken(forgedFbToken)).valid, false);
+
+  // --- M3: Token rotation with previousSecret + jti revocation ---
+  const oldSecret = 'old_hmac_secret_at_least_32_characters_long';
+  const newSecret = 'new_hmac_secret_at_least_32_characters_long';
+  const oldTok = signUserSessionToken({
+    accountId: 'user_rotate_01',
+    secret: oldSecret,
+    nowMs: TEST_NOW_MS,
+    isProduction: true,
+  });
+  assert.equal(oldTok.expiresInSeconds, 3600);
+  assert.equal(
+    verifyUserSessionToken({
+      token: oldTok.token,
+      secret: newSecret,
+      previousSecret: oldSecret,
+      nowMs: TEST_NOW_MS,
+    }).valid,
+    true
+  );
+  assert.equal(
+    verifyUserSessionToken({
+      token: oldTok.token,
+      secret: newSecret,
+      previousSecret: '',
+      nowMs: TEST_NOW_MS,
+    }).valid,
+    false
+  );
+  assert.equal(
+    verifyUserSessionToken({
+      token: oldTok.token,
+      secret: newSecret,
+      previousSecret: oldSecret,
+      revokedJtis: new Set([oldTok.jti]),
+      nowMs: TEST_NOW_MS,
+    }).valid,
+    false
+  );
+
+  // --- H4: Production vault claim fails without valid bootstrap token & progressive backoff ---
+  let backoffNow = TEST_NOW_MS;
+  const vaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-h4-'));
+  try {
+    const prodNoBoot = createSecretStore({
+      vaultDir,
+      baseEnv: { NODE_ENV: 'production' },
+      now: () => backoffNow,
+    });
+    assert.throws(() => prodNoBoot.claimAdmin('VeryStrongPass!999'), /VAULT_BOOTSTRAP_TOKEN/);
+
+    const prodWithBoot = createSecretStore({
+      vaultDir,
+      baseEnv: { NODE_ENV: 'production', VAULT_BOOTSTRAP_TOKEN: 'boot_secret_token_987654' },
+      now: () => backoffNow,
+    });
+    assert.throws(
+      () => prodWithBoot.claimAdmin('VeryStrongPass!999', { bootstrapToken: 'wrong' }),
+      /VAULT_BOOTSTRAP_TOKEN/
+    );
+    const claimed = prodWithBoot.claimAdmin('VeryStrongPass!999', {
+      bootstrapToken: 'boot_secret_token_987654',
+    });
+    assert.ok(claimed.token);
+    assert.throws(
+      () => prodWithBoot.claimAdmin('AnotherPassphrase!888', { bootstrapToken: 'boot_secret_token_987654' }),
+      /already been claimed/
+    );
+    prodWithBoot.lockVault();
+    for (let i = 0; i < 5; i++) {
+      assert.throws(() => prodWithBoot.unlockVault('wrong-pass'));
+    }
+    assert.throws(() => prodWithBoot.unlockVault('VeryStrongPass!999'), /Wait 60s/);
+    backoffNow += 61_000;
+    for (let i = 0; i < 5; i++) {
+      assert.throws(() => prodWithBoot.unlockVault('wrong-pass'));
+    }
+    assert.throws(() => prodWithBoot.unlockVault('VeryStrongPass!999'), /Wait 120s/);
+  } finally {
+    fs.rmSync(vaultDir, { recursive: true, force: true });
+  }
+
+  // --- H5: Non-serverless production refuses /tmp fallback ---
+  assert.throws(
+    () =>
+      resolveWritableDataDir({
+        requestedDir: '/nonexistent_root_path_readonly/data',
+        env: { NODE_ENV: 'production' },
+      }),
+    /refusing ephemeral \/tmp fallback/
+  );
+
+  // --- H5 + M1: Durable issuance claim prevents duplicate calls & Duffel receives Idempotency-Key ---
+  const capturedDuffelHeaders = [];
+  const durableStore = createOrderStore({ now: () => TEST_NOW_MS });
+  const seededOrder = durableStore.saveOrder({
+    orderId: 'ord_durable_01',
+    status: 'PAID_ISSUING',
+    paymentVerified: true,
+    amountCents: 89050,
+    amountPaidCents: 89050,
+    currency: 'USD',
+    offer: {
+      offerId: 'off_dur_1',
+      carrierCode: 'UA',
+      currency: 'USD',
+      rawTotalAmount: '890.50',
+      duffelPassengerIds: ['pas_1'],
+    },
+    traveler: {
+      firstName: 'Alice',
+      lastName: 'Tester',
+      dateOfBirth: '1992-05-10',
+      email: 'alice@example.com',
+      phone: '+14155550199',
+    },
+  });
+  const firstClaim = durableStore.claimOrderForIssuance(seededOrder.orderId, 'attempt_1');
+  const secondClaim = durableStore.claimOrderForIssuance(seededOrder.orderId, 'attempt_2');
+  assert.equal(firstClaim.claimed, true);
+  assert.equal(secondClaim.claimed, false);
+  assert.equal(secondClaim.reason, 'IN_PROGRESS');
+  durableStore.releaseOrderIssuanceClaim(seededOrder.orderId, 'attempt_1');
+
+  const configProd = makeBaseConfig({
+    NODE_ENV: 'production',
+    FIREBASE_PROJECT_ID: 'neon-test-proj',
+    AUTH_TOKEN_SECRET: 'hmac_signing_secret_at_least_32_chars_long',
+    STRIPE_WEBHOOK_SECRET: 'whsec_test_sub_secret_123',
+    STRIPE_PRICE_PRO: 'price_pro_test_001',
+    GEMINI_API_KEY: 'gem_test_key',
+    RATE_LIMIT_PER_MINUTE: '100',
+  });
+  let subStatusRemote = 'active';
+  let subPeriodEndSec = Math.floor(TEST_NOW_MS / 1000) + 30 * 86_400;
+  let clockNow = TEST_NOW_MS;
+  const subFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes('/air/orders')) {
+      capturedDuffelHeaders.push(init.headers);
+      return new Response(
+        JSON.stringify({ data: { id: 'ord_duf_99', booking_reference: 'ABC123', documents: [] } }),
+        { status: 201 }
+      );
+    }
+    if (s.includes('/v1/subscriptions/sub_test_pro_1')) {
+      return new Response(
+        JSON.stringify({
+          id: 'sub_test_pro_1',
+          status: subStatusRemote,
+          current_period_end: subPeriodEndSec,
+          metadata: { owner_subject: 'fb_uid_alice_firebase', tier: 'PRO' },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes('generativelanguage.googleapis.com')) {
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify({ summary: 'Check news', wantsResearch: false }) }],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+  const quotaStore = createQuotaStore({ dailyLimit: 20, now: () => clockNow });
+
+  await withServer(
+    {
+      config: configProd,
+      store: durableStore,
+      quotaStore,
+      firebaseAuthVerifier: verifier,
+      fetchImpl: subFetch,
+      now: () => clockNow,
+    },
+    async (baseUrl) => {
+      // M1: Admin retry-issue sends deterministic Duffel Idempotency-Key
+      const retryRes = await fetch(`${baseUrl}/v1/flights/orders/ord_durable_01/retry-issue`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${configProd.adminApiToken}` },
+      });
+      assert.equal(retryRes.status, 200);
+      assert.equal(capturedDuffelHeaders.length, 1);
+      assert.equal(capturedDuffelHeaders[0]['Idempotency-Key'], 'duffel_issue_ord_durable_01');
+
+      // H6: Completed AI request is COMMITTED and cannot be refunded; public release blocked in prod
+      const intentRes = await fetch(`${baseUrl}/v1/ai/intent`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${validFbToken}`,
+          'Content-Type': 'application/json',
+          'X-Neon-Request-Id': 'req_committed_01',
+        },
+        body: JSON.stringify({ goal: 'Check news', todayIso: '2026-12-25' }),
+      });
+      assert.equal(intentRes.status, 200);
+      const clientReleaseBlocked = await fetch(`${baseUrl}/v1/quota/release`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${validFbToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ requestId: 'req_committed_01' }),
+      });
+      assert.equal(clientReleaseBlocked.status, 401);
+
+      const adminReleaseCommitted = await fetch(`${baseUrl}/v1/quota/release`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${configProd.adminApiToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ accountId: 'fb_uid_alice_firebase', requestId: 'req_committed_01' }),
+      });
+      assert.equal(adminReleaseCommitted.status, 409);
+      assert.equal((await adminReleaseCommitted.json()).code, 'REQUEST_ALREADY_COMMITTED');
+
+      // C1: Firebase user can exchange verified ID token for nt1.* session strictly for their own UID, then revoke it
+      const exchanged = await fetch(`${baseUrl}/v1/auth/session`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${validFbToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(exchanged.status, 200);
+      const exchangedJson = await exchanged.json();
+      assert.equal(exchangedJson.accountId, 'fb_uid_alice_firebase');
+
+      const revokeRes = await fetch(`${baseUrl}/v1/auth/revoke`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${exchangedJson.token}` },
+      });
+      assert.equal(revokeRes.status, 200);
+      const afterRevoke = await fetch(`${baseUrl}/v1/auth/me`, {
+        headers: { Authorization: `Bearer ${exchangedJson.token}` },
+      });
+      assert.equal(afterRevoke.status, 401);
+
+      // M7: Signed Stripe webhook for unpersisted flight order returns retryable 503 (never permanently ignored)
+      const missingOrderBody = JSON.stringify({
+        id: 'evt_missing_ord_01',
+        type: 'checkout.session.completed',
+        data: { object: { id: 'cs_not_saved_yet', metadata: { order_id: 'ord_missing1234' }, payment_status: 'paid' } },
+      });
+      const signStripe = (raw) => {
+        const ts = Math.floor(clockNow / 1000);
+        const sig = crypto
+          .createHmac('sha256', configProd.stripe.webhookSecret)
+          .update(`${ts}.${raw}`)
+          .digest('hex');
+        return `t=${ts},v1=${sig}`;
+      };
+      const missingRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Stripe-Signature': signStripe(missingOrderBody),
+        },
+        body: missingOrderBody,
+      });
+      assert.equal(missingRes.status, 503);
+      assert.equal(durableStore.hasProcessedEvent('evt_missing_ord_01'), false);
+
+      // H2: Stripe subscription webhook upgrades to PRO, then expiry automatically downgrades back to FREE
+      const subActiveBody = JSON.stringify({
+        id: 'evt_sub_active_01',
+        type: 'customer.subscription.created',
+        data: {
+          object: {
+            id: 'sub_test_pro_1',
+            status: 'active',
+            metadata: { owner_subject: 'fb_uid_alice_firebase', tier: 'PRO' },
+          },
+        },
+      });
+      const subActiveRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signStripe(subActiveBody) },
+        body: subActiveBody,
+      });
+      assert.equal(subActiveRes.status, 200);
+      assert.equal(quotaStore.getStatus('fb_uid_alice_firebase').tier, 'PRO');
+
+      clockNow = (subPeriodEndSec + 10) * 1000;
+      assert.equal(quotaStore.getStatus('fb_uid_alice_firebase').tier, 'FREE');
+
+      // H2: Subscription deleted webhook forces FREE even if period not ended
+      subPeriodEndSec = Math.floor(clockNow / 1000) + 86_400;
+      subStatusRemote = 'canceled';
+      const subCancelBody = JSON.stringify({
+        id: 'evt_sub_cancel_01',
+        type: 'customer.subscription.deleted',
+        data: {
+          object: {
+            id: 'sub_test_pro_1',
+            status: 'canceled',
+            metadata: { owner_subject: 'fb_uid_alice_firebase', tier: 'PRO' },
+          },
+        },
+      });
+      const subCancelRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signStripe(subCancelBody) },
+        body: subCancelBody,
+      });
+      assert.equal(subCancelRes.status, 200);
+      assert.equal(quotaStore.getStatus('fb_uid_alice_firebase').tier, 'FREE');
+    }
+  );
+});
+
+test('H4/M3/M4/security regression: per-source vault cooldown, bootstrapUsed flag, excessive TTL clamp, production unowned-order denial, and upstream error secret redaction', async () => {
+  const { createSecretStore } = await import('../src/secretStore.mjs');
+  const { createFirebaseAuthVerifier } = await import('../src/firebaseAuth.mjs');
+
+  // --- H4: Per-source cooldown does not globally lock out admin; bootstrapUsed recorded ---
+  const vaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-h4-persource-'));
+  const nowMs = TEST_NOW_MS;
+  try {
+    const secretStore = createSecretStore({
+      vaultDir,
+      baseEnv: {
+        NODE_ENV: 'production',
+        TRUST_PROXY: 'true',
+        VAULT_BOOTSTRAP_TOKEN: 'boot_once_token_1234567890',
+      },
+      now: () => nowMs,
+    });
+    assert.equal(secretStore.hasBootstrapToken(), true);
+    secretStore.claimAdmin('StrongAdminPassphrase!2026', {
+      bootstrapToken: 'boot_once_token_1234567890',
+    });
+    assert.equal(secretStore.hasBootstrapToken(), false);
+    const savedMeta = JSON.parse(fs.readFileSync(path.join(vaultDir, 'vault.meta.json'), 'utf8'));
+    assert.equal(savedMeta.bootstrapUsed, true);
+    secretStore.lockVault();
+
+    const app = createApp({
+      config: makeBaseConfig({ NODE_ENV: 'production', TRUST_PROXY: 'true' }),
+      secretStore,
+      now: () => nowMs,
+    });
+    await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+    const baseUrl = `http://127.0.0.1:${app.address().port}`;
+    try {
+      for (let i = 0; i < 5; i++) {
+        const res = await fetch(`${baseUrl}/api/setup/unlock`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Forwarded-For': '203.0.113.10',
+          },
+          body: JSON.stringify({ passphrase: `wrong_${i}` }),
+        });
+        assert.equal(res.status, 401);
+      }
+      // Attacker source is locked out with 429
+      const attackerLocked = await fetch(`${baseUrl}/api/setup/unlock`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '203.0.113.10',
+        },
+        body: JSON.stringify({ passphrase: 'StrongAdminPassphrase!2026' }),
+      });
+      assert.equal(attackerLocked.status, 429);
+
+      // Admin from a different source IP is NOT globally locked out
+      const adminOk = await fetch(`${baseUrl}/api/setup/unlock`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '198.51.100.5',
+        },
+        body: JSON.stringify({ passphrase: 'StrongAdminPassphrase!2026' }),
+      });
+      assert.equal(adminOk.status, 200);
+    } finally {
+      await new Promise((resolve) => app.close(resolve));
+    }
+  } finally {
+    fs.rmSync(vaultDir, { recursive: true, force: true });
+  }
+
+  // --- M3/M4/Secret redaction in NODE_ENV=production ---
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
+  const nowSec = Math.floor(nowMs / 1000);
+  const h = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'kid-r' })).toString('base64url');
+  const p = Buffer.from(
+    JSON.stringify({
+      iss: 'https://securetoken.google.com/neon-prod-reg',
+      aud: 'neon-prod-reg',
+      sub: 'uid_reg_user',
+      iat: nowSec - 10,
+      auth_time: nowSec - 10,
+      exp: nowSec + 3600,
+    })
+  ).toString('base64url');
+  const sig = crypto.createSign('RSA-SHA256').update(`${h}.${p}`).end().sign(privateKey).toString('base64url');
+  const fbToken = `${h}.${p}.${sig}`;
+  const verifier = createFirebaseAuthVerifier({
+    projectId: 'neon-prod-reg',
+    certsProvider: async () => ({ 'kid-r': publicPem }),
+    now: () => nowMs,
+  });
+
+  const legacyStore = createOrderStore({ now: () => nowMs });
+  legacyStore.saveOrder({
+    orderId: 'ord_legacy_unowned',
+    ownerSubject: '',
+    status: 'TICKETED',
+    amountCents: 12000,
+    currency: 'USD',
+    offer: { offerId: 'off_leg_1', carrierCode: 'UA' },
+  });
+
+  const prodCfg = makeBaseConfig({
+    NODE_ENV: 'production',
+    FIREBASE_PROJECT_ID: 'neon-prod-reg',
+    AUTH_TOKEN_SECRET: 'prod_regression_hmac_secret_at_least_32_chars',
+    GEMINI_API_KEY: 'AIzaSyFakeKeyForRedactionCheck99999',
+  });
+
+  const fakeStripeLeak = 'sk_live_' + '9999999999abcdef';
+  const fakeWhsecLeak = 'whsec_' + '8888888888abcdef';
+  const fakeDuffelLeak = 'duffel_live_' + '7777777777abcdef';
+  const fakeGeminiLeak = 'AIza' + 'SyFakeKeyForRedactionCheck99999';
+
+  const leakyFetch = async () =>
+    new Response(
+      JSON.stringify({
+        error: {
+          message: `Upstream boom ${fakeStripeLeak} ${fakeWhsecLeak} ${fakeDuffelLeak} ${fakeGeminiLeak}`,
+        },
+      }),
+      { status: 500, headers: { 'Content-Type': 'application/json' } }
+    );
+
+  await withServer(
+    {
+      config: prodCfg,
+      store: legacyStore,
+      firebaseAuthVerifier: verifier,
+      fetchImpl: leakyFetch,
+      now: () => nowMs,
+    },
+    async (baseUrl) => {
+      // M4: Excessive caller-requested ttlSeconds is clamped to 86400 in production
+      const sessionRes = await fetch(`${baseUrl}/v1/auth/session`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${fbToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ ttlSeconds: 999_999_999 }),
+      });
+      assert.equal(sessionRes.status, 200);
+      const sessionBody = await sessionRes.json();
+      assert.equal(sessionBody.expiresInSeconds, 86_400);
+
+      // M3: Legacy/unowned order is denied (403) to normal user in production
+      const legacyRes = await fetch(`${baseUrl}/v1/flights/orders/ord_legacy_unowned`, {
+        headers: { Authorization: `Bearer ${fbToken}` },
+      });
+      assert.equal(legacyRes.status, 403);
+
+      // Secret redaction: upstream 500 echoing secrets never leaks raw tokens in API response
+      const errRes = await fetch(`${baseUrl}/v1/ai/intent`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${fbToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ goal: 'Test redaction', todayIso: '2026-12-25' }),
+      });
+      assert.ok(errRes.status >= 500);
+      const rawErrText = await errRes.text();
+      assert.equal(rawErrText.includes(fakeStripeLeak), false);
+      assert.equal(rawErrText.includes(fakeWhsecLeak), false);
+      assert.equal(rawErrText.includes(fakeDuffelLeak), false);
+      assert.equal(rawErrText.includes(fakeGeminiLeak), false);
+    }
+  );
 });
 
 

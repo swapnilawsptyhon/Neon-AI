@@ -159,8 +159,46 @@ export function createOrderStore({
     persist();
   }
 
+  function claimOrderForIssuance(orderId, attemptId, staleAfterMs = 2 * 60_000) {
+    const order = orders.get(orderId);
+    if (!order) return { claimed: false, reason: 'NOT_FOUND', order: null };
+    if (order.status === 'TICKETED') {
+      return { claimed: false, reason: 'ALREADY_TICKETED', order };
+    }
+    const currentMs = now();
+    const existingClaimMs = order.issuingStartedAtIso ? Date.parse(order.issuingStartedAtIso) : NaN;
+    if (
+      order.issuanceAttemptId &&
+      order.issuanceAttemptId !== attemptId &&
+      Number.isFinite(existingClaimMs) &&
+      currentMs - existingClaimMs < staleAfterMs
+    ) {
+      return { claimed: false, reason: 'IN_PROGRESS', order };
+    }
+    const updated = saveOrder({
+      ...order,
+      issuanceAttemptId: attemptId,
+      issuingStartedAtIso: new Date(currentMs).toISOString(),
+    });
+    return { claimed: true, reason: 'CLAIMED', order: updated };
+  }
+
+  function releaseOrderIssuanceClaim(orderId, attemptId) {
+    const order = orders.get(orderId);
+    if (!order || order.issuanceAttemptId !== attemptId) return order || null;
+    return saveOrder({
+      ...order,
+      issuanceAttemptId: '',
+      issuingStartedAtIso: '',
+    });
+  }
+
   function listOrders() {
     return Array.from(orders.values());
+  }
+
+  function flush() {
+    persist();
   }
 
   return {
@@ -171,9 +209,12 @@ export function createOrderStore({
     getOrderByIdempotencyKey,
     getOrderByStripeSessionId,
     getOrderByDuffelOrderId,
+    claimOrderForIssuance,
+    releaseOrderIssuanceClaim,
     hasProcessedEvent,
     markEventProcessed,
     listOrders,
+    flush,
     storeFilePath,
   };
 }

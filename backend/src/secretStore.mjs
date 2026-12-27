@@ -31,7 +31,7 @@ export const SECRET_DEFINITIONS = Object.freeze([
   { key: 'META_AI_MODEL', label: 'Meta AI Model', group: '5-Platform AI Council', isSecret: false, placeholder: 'Llama-4-Maverick-17B-128E-Instruct-FP8' },
   { key: 'META_AI_BASE_URL', label: 'Meta AI Base URL', group: '5-Platform AI Council', isSecret: false, placeholder: 'https://api.llama.com' },
   { key: 'GEMINI_API_KEY', label: 'Gemini (Google) API Key', group: '5-Platform AI Council', isSecret: true, placeholder: 'Optional server-side Gemini key' },
-  { key: 'GEMINI_MODEL', label: 'Gemini Model', group: '5-Platform AI Council', isSecret: false, placeholder: 'gemini-2.5-flash' },
+  { key: 'GEMINI_MODEL', label: 'Gemini Model', group: '5-Platform AI Council', isSecret: false, placeholder: 'gemini-3.5-flash-lite' },
   { key: 'FOOTBALL_DATA_API_KEY', label: 'Football Data API Key (football-data.org)', group: 'Football Data API', isSecret: true, placeholder: 'Free or paid v4 X-Auth-Token' },
   { key: 'FOOTBALL_DATA_API_BASE_URL', label: 'Football Data Base URL', group: 'Football Data API', isSecret: false, placeholder: 'https://api.football-data.org/v4' },
 ]);
@@ -65,6 +65,27 @@ function deriveKeys(passphrase, saltBuf, params = SCRYPT_PARAMS) {
   const encKey = derived.subarray(32, 64);
   const passwordHashHex = crypto.createHash('sha256').update(authKey).digest('hex');
   return { passwordHashHex, encKey };
+}
+
+function deriveKeysAsync(passphrase, saltBuf, params = SCRYPT_PARAMS) {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(
+      passphrase,
+      saltBuf,
+      SCRYPT_KEY_LEN,
+      { N: params.N, r: params.r, p: params.p },
+      (err, derived) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        const authKey = derived.subarray(0, 32);
+        const encKey = derived.subarray(32, 64);
+        const passwordHashHex = crypto.createHash('sha256').update(authKey).digest('hex');
+        resolve({ passwordHashHex, encKey });
+      }
+    );
+  });
 }
 
 function readSecretFromFileDirs(key, fileDirs) {
@@ -114,8 +135,28 @@ export function createSecretStore({
   let activeEncKey = null;
   let unlockedSecrets = null; // Plain object when unlocked, null when locked
   const sessions = new Map(); // token -> expiresAtMs
-  let failedUnlockCount = 0;
-  let unlockCooldownUntilMs = 0;
+  const MAX_UNLOCK_BUCKETS = 10_000;
+  const unlockBuckets = new Map(); // sourceKey -> { failedCount, backoffStage, cooldownUntilMs, lastSeenMs }
+
+  function normalizeSourceKey(sourceKey) {
+    const raw = String(sourceKey || '').trim().slice(0, 128);
+    return raw || 'global';
+  }
+
+  function pruneUnlockBuckets(currentMs) {
+    if (unlockBuckets.size < MAX_UNLOCK_BUCKETS) return;
+    for (const [key, entry] of unlockBuckets.entries()) {
+      if (entry.cooldownUntilMs <= currentMs && currentMs - entry.lastSeenMs > 15 * 60_000) {
+        unlockBuckets.delete(key);
+      }
+      if (unlockBuckets.size < MAX_UNLOCK_BUCKETS) return;
+    }
+    while (unlockBuckets.size >= MAX_UNLOCK_BUCKETS) {
+      const oldestKey = unlockBuckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      unlockBuckets.delete(oldestKey);
+    }
+  }
 
   function readMeta() {
     if (!metaPath || !fs.existsSync(metaPath)) return null;
@@ -215,7 +256,13 @@ export function createSecretStore({
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   }
 
-  function claimAdmin(passphrase) {
+  function getBootstrapToken() {
+    const fileVal = readSecretFromFileDirs('VAULT_BOOTSTRAP_TOKEN', secretFileDirs);
+    if (fileVal) return fileVal;
+    return String(baseEnv.VAULT_BOOTSTRAP_TOKEN || '').trim();
+  }
+
+  function validateClaimPreconditions(passphrase, bootstrapToken = '') {
     if (!resolvedVaultDir || !metaPath) {
       const err = new Error('Local secret vault is not enabled on this server.');
       err.statusCode = 503;
@@ -231,21 +278,40 @@ export function createSecretStore({
       err.statusCode = 409;
       throw err;
     }
+    const isProduction = String(baseEnv.NODE_ENV || '').trim() === 'production';
+    const expectedBootstrap = getBootstrapToken();
+    if (isProduction && expectedBootstrap.length < 16) {
+      const err = new Error(
+        'First-run vault claim in production requires VAULT_BOOTSTRAP_TOKEN (min 16 chars) or ADMIN_API_TOKEN.'
+      );
+      err.statusCode = 503;
+      throw err;
+    }
+    if (expectedBootstrap) {
+      const provided = String(bootstrapToken || '').trim();
+      if (!provided || !constantTimeEqualString(provided, expectedBootstrap)) {
+        const err = new Error('Valid VAULT_BOOTSTRAP_TOKEN is required to claim this vault.');
+        err.statusCode = 403;
+        throw err;
+      }
+    }
     const clean = String(passphrase || '');
     if (clean.length < MIN_PASSPHRASE_LEN || clean.length > 256) {
       const err = new Error(`Passphrase must be between ${MIN_PASSPHRASE_LEN} and 256 characters.`);
       err.statusCode = 400;
       throw err;
     }
+    return clean;
+  }
 
-    const saltBuf = crypto.randomBytes(16);
-    const { passwordHashHex, encKey } = deriveKeys(clean, saltBuf, SCRYPT_PARAMS);
+  function finishClaim(saltBuf, passwordHashHex, encKey, bootstrapUsed = false) {
     const meta = {
       version: 1,
       kdf: 'scrypt',
       params: SCRYPT_PARAMS,
       saltHex: saltBuf.toString('hex'),
       passwordHashHex,
+      bootstrapUsed: Boolean(bootstrapUsed),
       claimedAt: new Date(now()).toISOString(),
     };
     writeFileAtomic(metaPath, JSON.stringify(meta, null, 2));
@@ -255,18 +321,37 @@ export function createSecretStore({
     return createSession();
   }
 
-  function unlockVault(passphrase) {
+  function claimAdmin(passphrase, { bootstrapToken = '' } = {}) {
+    const clean = validateClaimPreconditions(passphrase, bootstrapToken);
+    const usedBootstrap = Boolean(getBootstrapToken());
+    const saltBuf = crypto.randomBytes(16);
+    const { passwordHashHex, encKey } = deriveKeys(clean, saltBuf, SCRYPT_PARAMS);
+    return finishClaim(saltBuf, passwordHashHex, encKey, usedBootstrap);
+  }
+
+  async function claimAdminAsync(passphrase, { bootstrapToken = '' } = {}) {
+    const clean = validateClaimPreconditions(passphrase, bootstrapToken);
+    const usedBootstrap = Boolean(getBootstrapToken());
+    const saltBuf = crypto.randomBytes(16);
+    const { passwordHashHex, encKey } = await deriveKeysAsync(clean, saltBuf, SCRYPT_PARAMS);
+    return finishClaim(saltBuf, passwordHashHex, encKey, usedBootstrap);
+  }
+
+  function validateUnlockPreconditions(passphrase, sourceKey = 'global') {
     const meta = readMeta();
     if (!meta) {
       const err = new Error('Vault has not been claimed yet.');
       err.statusCode = 409;
       throw err;
     }
+    const key = normalizeSourceKey(sourceKey);
     const currentMs = now();
-    if (unlockCooldownUntilMs > currentMs) {
-      const retrySec = Math.max(1, Math.ceil((unlockCooldownUntilMs - currentMs) / 1000));
+    const bucket = unlockBuckets.get(key);
+    if (bucket && bucket.cooldownUntilMs > currentMs) {
+      const retrySec = Math.max(1, Math.ceil((bucket.cooldownUntilMs - currentMs) / 1000));
       const err = new Error(`Too many failed unlock attempts. Wait ${retrySec}s and try again.`);
       err.statusCode = 429;
+      err.retryAfterSeconds = retrySec;
       throw err;
     }
     const clean = String(passphrase || '');
@@ -275,24 +360,52 @@ export function createSecretStore({
       err.statusCode = 400;
       throw err;
     }
-    const saltBuf = Buffer.from(meta.saltHex, 'hex');
-    const { passwordHashHex, encKey } = deriveKeys(clean, saltBuf, meta.params || SCRYPT_PARAMS);
+    return { meta, clean, sourceKey: key };
+  }
+
+  function finishUnlock(meta, passwordHashHex, encKey, sourceKey = 'global') {
+    const key = normalizeSourceKey(sourceKey);
+    const currentMs = now();
     if (!constantTimeEqualString(passwordHashHex, meta.passwordHashHex)) {
-      failedUnlockCount += 1;
-      if (failedUnlockCount >= 5) {
-        unlockCooldownUntilMs = now() + 60_000;
-        failedUnlockCount = 0;
+      pruneUnlockBuckets(currentMs);
+      const bucket = unlockBuckets.get(key) || {
+        failedCount: 0,
+        backoffStage: 0,
+        cooldownUntilMs: 0,
+        lastSeenMs: currentMs,
+      };
+      bucket.failedCount += 1;
+      bucket.lastSeenMs = currentMs;
+      if (bucket.failedCount >= 5) {
+        const cooldownMs = Math.min(15 * 60_000, 60_000 * Math.pow(2, bucket.backoffStage));
+        bucket.cooldownUntilMs = currentMs + cooldownMs;
+        bucket.backoffStage = Math.min(bucket.backoffStage + 1, 4);
+        bucket.failedCount = 0;
       }
+      unlockBuckets.set(key, bucket);
       const err = new Error('Incorrect vault passphrase.');
       err.statusCode = 401;
       throw err;
     }
-    failedUnlockCount = 0;
-    unlockCooldownUntilMs = 0;
+    unlockBuckets.delete(key);
     const decrypted = readEncryptedVault(encKey);
     activeEncKey = encKey;
     unlockedSecrets = decrypted;
     return createSession();
+  }
+
+  function unlockVault(passphrase, { sourceKey = 'global' } = {}) {
+    const { meta, clean, sourceKey: key } = validateUnlockPreconditions(passphrase, sourceKey);
+    const saltBuf = Buffer.from(meta.saltHex, 'hex');
+    const { passwordHashHex, encKey } = deriveKeys(clean, saltBuf, meta.params || SCRYPT_PARAMS);
+    return finishUnlock(meta, passwordHashHex, encKey, key);
+  }
+
+  async function unlockVaultAsync(passphrase, { sourceKey = 'global' } = {}) {
+    const { meta, clean, sourceKey: key } = validateUnlockPreconditions(passphrase, sourceKey);
+    const saltBuf = Buffer.from(meta.saltHex, 'hex');
+    const { passwordHashHex, encKey } = await deriveKeysAsync(clean, saltBuf, meta.params || SCRYPT_PARAMS);
+    return finishUnlock(meta, passwordHashHex, encKey, key);
   }
 
   function lockVault() {
@@ -399,8 +512,11 @@ export function createSecretStore({
     getVaultState,
     isClaimed,
     hasEnvAdminOverride,
+    hasBootstrapToken: () => Boolean(getBootstrapToken()) && !isClaimed(),
     claimAdmin,
+    claimAdminAsync,
     unlockVault,
+    unlockVaultAsync,
     lockVault,
     updateSecrets,
     verifySessionToken,

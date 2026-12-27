@@ -1688,18 +1688,12 @@ class NeonViewModel(
         val itemsSummary = currentCart.joinToString(", ") { "${it.quantity}x ${it.product.name}" }
         val generatedTickets = buildDemoFlightTickets(currentCart, cardholderName)
 
-        // Activate highest purchased Neon AI membership tier
-        val unlockedTier = currentCart
-            .mapNotNull { it.product.membershipTier }
-            .maxByOrNull { it.ordinal }
-        if (unlockedTier != null && unlockedTier.ordinal > _membershipTier.value.ordinal) {
-            val nextState = quotaDelegate.unlockMembershipTierImmediate(unlockedTier)
-            syncQuotaMirrors(nextState)
-        }
-
+        // Paid membership tiers (PRO / ULTRA) are NEVER granted by offline/demo checkout.
+        // Entitlements only change after server-side payment verification via Stripe webhooks
+        // and syncing with /v1/quota.
         val receipt = NeonOrderReceipt(
-            orderId = "NEON-${UUID.randomUUID().toString().take(6).uppercase()}",
-            itemsSummary = itemsSummary,
+            orderId = "DEMO-${UUID.randomUUID().toString().take(6).uppercase()}",
+            itemsSummary = "$itemsSummary (Demo Receipt — No Charge)",
             totalCents = totalCents,
             cardNetwork = networkName,
             maskedLast4 = maskedLast4,

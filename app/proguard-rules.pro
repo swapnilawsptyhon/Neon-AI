@@ -12,10 +12,31 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Preserve line numbers for crash diagnostics while obfuscating source file names.
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep org.json classes used by backend/AI parsers.
+-keep class org.json.** { *; }
+
+# Keep Firebase AI Logic / App Check reflective models and tasks.
+-keep class com.google.firebase.** { *; }
+-dontwarn com.google.firebase.**
+
+# Keep Coil image loader internals referenced reflectively.
+-keep class coil.** { *; }
+-dontwarn coil.**
+
+# Keep Kotlin coroutines metadata & dispatchers.
+-keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
+-keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
+-dontwarn kotlinx.coroutines.**
+
+# Keep Neon-AI data models used with manual JSON serialization.
+-keep class com.example.model.** { *; }
+-keep class com.example.travel.** { *; }
+-keep class com.example.commerce.** { *; }
+-keep class com.example.football.** { *; }
+-keep class com.example.quota.** { *; }
+

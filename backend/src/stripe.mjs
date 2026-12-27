@@ -138,10 +138,91 @@ export function createStripeClient({ config, fetchImpl = globalThis.fetch, timeo
     );
   }
 
+  async function createSubscriptionCheckoutSession({
+    ownerSubject,
+    tier,
+    priceId,
+    publicBaseUrl,
+    customerEmail = '',
+    idempotencyKey = '',
+  }) {
+    const cleanBase = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
+    if (!validatePublicHttpsUrl(cleanBase)) {
+      const err = new Error(
+        'PUBLIC_BASE_URL must be configured as a public HTTPS URL before creating Stripe subscription sessions.'
+      );
+      err.statusCode = 503;
+      throw err;
+    }
+    const cleanTier = String(tier || '').trim().toUpperCase();
+    if (cleanTier !== 'PRO' && cleanTier !== 'ULTRA') {
+      const err = new Error('Subscription tier must be PRO or ULTRA.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const cleanPriceId = String(priceId || '').trim();
+    if (!cleanPriceId || !/^price_[A-Za-z0-9_]+$/.test(cleanPriceId)) {
+      const err = new Error(`Stripe price ID for ${cleanTier} is not configured on the server.`);
+      err.statusCode = 503;
+      throw err;
+    }
+    const params = new URLSearchParams();
+    params.set('mode', 'subscription');
+    params.set(
+      'success_url',
+      `${cleanBase}/v1/billing/subscription/return?status=success&session_id={CHECKOUT_SESSION_ID}`
+    );
+    params.set(
+      'cancel_url',
+      `${cleanBase}/v1/billing/subscription/return?status=cancel`
+    );
+    params.set('client_reference_id', ownerSubject);
+    if (customerEmail) params.set('customer_email', customerEmail);
+    params.set('line_items[0][quantity]', '1');
+    params.set('line_items[0][price]', cleanPriceId);
+    params.set('metadata[owner_subject]', ownerSubject);
+    params.set('metadata[tier]', cleanTier);
+    params.set('subscription_data[metadata][owner_subject]', ownerSubject);
+    params.set('subscription_data[metadata][tier]', cleanTier);
+
+    const session = await requestForm(
+      'POST',
+      '/v1/checkout/sessions',
+      params,
+      idempotencyKey || `sub_${ownerSubject}_${cleanTier}`
+    );
+    const safeCheckoutUrl = validateTrustedCheckoutUrl(session?.url);
+    if (!safeCheckoutUrl || typeof session?.id !== 'string' || !session.id.trim()) {
+      const err = new Error('Stripe did not return a valid subscription checkout session.');
+      err.statusCode = 502;
+      throw err;
+    }
+    return {
+      sessionId: String(session.id).trim(),
+      checkoutUrl: safeCheckoutUrl,
+      tier: cleanTier,
+      expiresAtIso: session.expires_at
+        ? new Date(Number(session.expires_at) * 1000).toISOString()
+        : '',
+    };
+  }
+
+  async function retrieveSubscription(subscriptionId) {
+    const cleanId = String(subscriptionId || '').trim();
+    if (!/^sub_[A-Za-z0-9_]+$/.test(cleanId)) {
+      const err = new Error('Invalid Stripe subscription identifier.');
+      err.statusCode = 400;
+      throw err;
+    }
+    return requestForm('GET', `/v1/subscriptions/${encodeURIComponent(cleanId)}`, null);
+  }
+
   return {
     isConfigured,
     createCheckoutSession,
     retrieveCheckoutSession,
+    createSubscriptionCheckoutSession,
+    retrieveSubscription,
   };
 }
 

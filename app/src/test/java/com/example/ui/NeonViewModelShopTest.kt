@@ -35,7 +35,7 @@ class NeonViewModelShopTest {
     }
 
     @Test
-    fun `cards wallet starts empty with no examples and unlocks full membership on checkout`() {
+    fun `cards wallet starts empty with no examples and demo checkout never unlocks paid membership`() {
         val vm = createViewModel()
         assertTrue(vm.savedCards.value.isEmpty())
         assertEquals(NeonMembershipTier.FREE, vm.membershipTier.value)
@@ -53,18 +53,15 @@ class NeonViewModelShopTest {
         vm.addToCart(proProduct)
         val ok = vm.completeCheckoutWithSelectedCard()
         assertTrue(ok)
-        assertEquals(NeonMembershipTier.PRO, vm.membershipTier.value)
-        assertFalse(vm.isFreeLimitReached())
+        // Offline demo checkout must never grant PRO or ULTRA entitlements without server payment verification
+        assertEquals(NeonMembershipTier.FREE, vm.membershipTier.value)
+        assertTrue(vm.orderReceipts.value.first().orderId.startsWith("DEMO-"))
+        assertTrue(vm.orderReceipts.value.first().itemsSummary.contains("No Charge"))
 
-        // Upgrading to ULTRA works and purchasing PRO again never downgrades ULTRA
         val ultraProduct = vm.neonShopCatalog.first { it.id == "membership_neon_ultra" }
         vm.addToCart(ultraProduct)
         assertTrue(vm.completeCheckoutWithSelectedCard())
-        assertEquals(NeonMembershipTier.ULTRA, vm.membershipTier.value)
-
-        vm.addToCart(proProduct)
-        assertTrue(vm.completeCheckoutWithSelectedCard())
-        assertEquals(NeonMembershipTier.ULTRA, vm.membershipTier.value)
+        assertEquals(NeonMembershipTier.FREE, vm.membershipTier.value)
     }
 
     @Test

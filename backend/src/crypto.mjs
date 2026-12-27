@@ -142,26 +142,30 @@ export function isValidUserAccountId(raw) {
 
 /**
  * Issues a signed stateless per-user Bearer token (`nt1.<payloadB64>.<sigB64>`)
- * using HMAC-SHA256 over base64url JSON claims `{ sub, iat, exp }`.
+ * using HMAC-SHA256 over base64url JSON claims `{ sub, jti, iat, exp }`.
  */
 export function signUserSessionToken({
   accountId,
   secret,
   nowMs = Date.now(),
-  ttlSeconds = 86_400,
+  ttlSeconds = 3600,
+  isProduction = false,
 }) {
   const cleanSub = String(accountId || '').trim();
   const cleanSecret = String(secret || '').trim();
+  const minSecretLen = isProduction ? 32 : 16;
+  const maxTtlSeconds = isProduction ? 86_400 : 30 * 86_400;
   if (!isValidUserAccountId(cleanSub)) {
     throw new Error('accountId must be 4-128 safe characters.');
   }
-  if (!cleanSecret || cleanSecret.length < 16) {
-    throw new Error('AUTH_TOKEN_SECRET must be at least 16 characters.');
+  if (!cleanSecret || cleanSecret.length < minSecretLen) {
+    throw new Error(`AUTH_TOKEN_SECRET must be at least ${minSecretLen} characters.`);
   }
-  const safeTtl = Math.max(60, Math.min(Number(ttlSeconds) || 86_400, 30 * 86_400));
+  const safeTtl = Math.max(60, Math.min(Number(ttlSeconds) || 3600, maxTtlSeconds));
   const iat = Math.floor(nowMs / 1000);
   const exp = iat + safeTtl;
-  const payloadB64 = Buffer.from(JSON.stringify({ sub: cleanSub, iat, exp }), 'utf8').toString('base64url');
+  const jti = crypto.randomBytes(12).toString('base64url');
+  const payloadB64 = Buffer.from(JSON.stringify({ sub: cleanSub, jti, iat, exp }), 'utf8').toString('base64url');
   const signingInput = `${USER_SESSION_PREFIX}.${payloadB64}`;
   const sigB64 = crypto
     .createHmac('sha256', `neon_auth_v1:${cleanSecret}`)
@@ -170,15 +174,22 @@ export function signUserSessionToken({
   return {
     token: `${signingInput}.${sigB64}`,
     accountId: cleanSub,
+    jti,
     expiresAtIso: new Date(exp * 1000).toISOString(),
     expiresInSeconds: safeTtl,
   };
 }
 
-export function verifyUserSessionToken({ token, secret, nowMs = Date.now() }) {
+export function verifyUserSessionToken({
+  token,
+  secret,
+  previousSecret = '',
+  revokedJtis = null,
+  nowMs = Date.now(),
+}) {
   const cleanToken = String(token || '').trim();
-  const cleanSecret = String(secret || '').trim();
-  if (!cleanSecret) {
+  const secrets = [String(secret || '').trim(), String(previousSecret || '').trim()].filter(Boolean);
+  if (secrets.length === 0) {
     return { valid: false, reason: 'Per-user session authentication is not configured.' };
   }
   const parts = cleanToken.split('.');
@@ -186,11 +197,14 @@ export function verifyUserSessionToken({ token, secret, nowMs = Date.now() }) {
     return { valid: false, reason: 'Malformed user session token.' };
   }
   const signingInput = `${parts[0]}.${parts[1]}`;
-  const expectedSig = crypto
-    .createHmac('sha256', `neon_auth_v1:${cleanSecret}`)
-    .update(signingInput, 'utf8')
-    .digest('base64url');
-  if (!constantTimeEqualString(parts[2], expectedSig)) {
+  const sigMatched = secrets.some((candidate) => {
+    const expectedSig = crypto
+      .createHmac('sha256', `neon_auth_v1:${candidate}`)
+      .update(signingInput, 'utf8')
+      .digest('base64url');
+    return constantTimeEqualString(parts[2], expectedSig);
+  });
+  if (!sigMatched) {
     return { valid: false, reason: 'Invalid user session signature.' };
   }
   let claims;
@@ -200,6 +214,7 @@ export function verifyUserSessionToken({ token, secret, nowMs = Date.now() }) {
     return { valid: false, reason: 'Malformed user session claims.' };
   }
   const sub = String(claims?.sub || '').trim();
+  const jti = typeof claims?.jti === 'string' ? claims.jti.trim() : '';
   const exp = Number(claims?.exp);
   if (!isValidUserAccountId(sub) || !Number.isFinite(exp)) {
     return { valid: false, reason: 'Invalid user session claims.' };
@@ -208,9 +223,13 @@ export function verifyUserSessionToken({ token, secret, nowMs = Date.now() }) {
   if (exp <= nowSec) {
     return { valid: false, reason: 'User session token expired.' };
   }
+  if (jti && revokedJtis && typeof revokedJtis.has === 'function' && revokedJtis.has(jti)) {
+    return { valid: false, reason: 'User session token has been revoked.' };
+  }
   return {
     valid: true,
     accountId: sub,
+    jti,
     expiresAtIso: new Date(exp * 1000).toISOString(),
   };
 }

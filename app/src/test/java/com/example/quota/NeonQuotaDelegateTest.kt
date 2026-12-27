@@ -220,8 +220,12 @@ class NeonQuotaDelegateTest {
         assertEquals(20, delegate.quotaState.value.usedToday)
         assertTrue(delegate.quotaState.value.enforcedByServer)
 
-        // Upgrading to PRO grants unlimited requests across all modules
-        val proState = delegate.unlockMembershipTier(NeonMembershipTier.PRO)
+        // Unverified local elevation must NOT grant paid tier
+        val ignoredUpgrade = delegate.unlockMembershipTier(NeonMembershipTier.PRO)
+        assertEquals(NeonMembershipTier.FREE, ignoredUpgrade.tier)
+
+        // Server-verified upgrade to PRO grants unlimited requests across all modules
+        val proState = delegate.unlockMembershipTier(NeonMembershipTier.PRO, verifiedByServer = true)
         assertEquals(NeonMembershipTier.PRO, proState.tier)
         assertNull(proState.dailyLimit)
         assertNull(proState.remainingToday)
@@ -230,5 +234,39 @@ class NeonQuotaDelegateTest {
         val proAuth = delegate.authorizeRequest("chat", "pro_req_1")
         assertTrue(proAuth.allowed)
         assertFalse(proAuth.charged)
+
+        // Server sync reporting FREE (e.g., expired or canceled subscription) downgrades cleanly
+        val syncedAfterExpiry = delegate.syncFromServer()
+        assertEquals(NeonMembershipTier.FREE, syncedAfterExpiry.tier)
+        assertEquals(20, syncedAfterExpiry.usedToday)
+        assertTrue(delegate.isFreeLimitReached())
+    }
+
+    @Test
+    fun configuredBackendTransientErrorFailsClosedAndRollsBackLocalReservation() = runBlocking {
+        val clockMs = 1_798_242_900_000L
+        val backing = InMemoryQuotaPrefs()
+        val offlineRemote = object : QuotaBackendClient {
+            override val isConfigured: Boolean = true
+            override suspend fun fetchStatus(accountId: String) =
+                QuotaRemoteOutcome.TransientError("Network timeout")
+            override suspend fun consume(accountId: String, module: String, requestId: String) =
+                QuotaRemoteOutcome.TransientError("Network timeout")
+            override suspend fun release(accountId: String, requestId: String) =
+                QuotaRemoteOutcome.TransientError("Network timeout")
+        }
+
+        val delegate = NeonQuotaDelegate(
+            store = backing,
+            backendClient = offlineRemote,
+            clockMsProvider = { clockMs }
+        )
+
+        val result = delegate.authorizeRequest("chat", "offline_req_1")
+        assertFalse(result.allowed)
+        assertFalse(result.charged)
+        assertEquals(0, delegate.quotaState.value.usedToday)
+        assertTrue(delegate.quotaState.value.enforcedByServer)
+        assertNotNull(result.errorMessage)
     }
 }

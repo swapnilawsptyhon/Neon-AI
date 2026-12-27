@@ -6,18 +6,33 @@ export function loadConfig(env = process.env) {
     .map((origin) => origin.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 
+  const nodeEnv = String(env.NODE_ENV || 'development').trim() || 'development';
+  const isProduction = nodeEnv === 'production';
+  const requireClientAuthEnv = String(env.REQUIRE_CLIENT_AUTH || '').trim().toLowerCase();
+  const requireClientAuth = isProduction ? true : requireClientAuthEnv === 'true';
+
   return Object.freeze({
     port,
     host: env.HOST || '0.0.0.0',
-    nodeEnv: env.NODE_ENV || 'development',
+    nodeEnv,
+    isProduction,
     publicBaseUrl,
     allowedOrigins,
     appReturnScheme: sanitizeAppScheme(env.APP_RETURN_SCHEME || ''),
     orderStoreDir: String(env.ORDER_STORE_DIR || '').trim(),
     backendClientToken: String(env.BACKEND_CLIENT_TOKEN || '').trim(),
-    requireClientAuth: String(env.REQUIRE_CLIENT_AUTH || '').trim().toLowerCase() === 'true',
+    requireClientAuth,
+    firebaseProjectId: String(env.FIREBASE_PROJECT_ID || '').trim(),
     authTokenSecret: String(env.AUTH_TOKEN_SECRET || '').trim(),
+    authTokenSecretPrevious: String(env.AUTH_TOKEN_SECRET_PREVIOUS || '').trim(),
     adminApiToken: String(env.ADMIN_API_TOKEN || '').trim(),
+    vaultBootstrapToken: String(env.VAULT_BOOTSTRAP_TOKEN || '').trim(),
+    allowSharedTokenAccountHeader:
+      !isProduction &&
+      String(env.ALLOW_SHARED_TOKEN_ACCOUNT_HEADER || '').trim().toLowerCase() === 'true',
+    allowClientQuotaRelease:
+      !isProduction &&
+      String(env.ALLOW_CLIENT_QUOTA_RELEASE || '').trim().toLowerCase() === 'true',
     trustProxy: String(env.TRUST_PROXY || '').trim().toLowerCase() === 'true',
     rateLimitPerMinute: parsePositiveInt(env.RATE_LIMIT_PER_MINUTE, 60, 1, 10000),
     freeDailyLimit: parsePositiveInt(env.FREE_DAILY_LIMIT, 20, 1, 1000),
@@ -33,6 +48,8 @@ export function loadConfig(env = process.env) {
       secretKey: String(env.STRIPE_SECRET_KEY || '').trim(),
       webhookSecret: String(env.STRIPE_WEBHOOK_SECRET || '').trim(),
       baseUrl: normalizeUpstreamBase(env.STRIPE_API_BASE_URL, 'https://api.stripe.com'),
+      pricePro: String(env.STRIPE_PRICE_PRO || '').trim(),
+      priceUltra: String(env.STRIPE_PRICE_ULTRA || '').trim(),
       paymentMethodTypes: String(env.STRIPE_PAYMENT_METHOD_TYPES || '')
         .split(',')
         .map((s) => s.trim())
@@ -52,7 +69,7 @@ export function loadConfig(env = process.env) {
       metaModel: String(env.META_AI_MODEL || 'Llama-4-Maverick-17B-128E-Instruct-FP8').trim(),
       metaBaseUrl: normalizeUpstreamBase(env.META_AI_BASE_URL, 'https://api.llama.com'),
       geminiApiKey: String(env.GEMINI_API_KEY || '').trim(),
-      geminiModel: String(env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+      geminiModel: String(env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim(),
       geminiBaseUrl: normalizeUpstreamBase(
         env.GEMINI_API_BASE_URL,
         'https://generativelanguage.googleapis.com'
@@ -122,4 +139,33 @@ function sanitizeAppScheme(raw) {
   return /^[a-z][a-z0-9+.-]{1,30}:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=-]*$/.test(value)
     ? value
     : '';
+}
+
+export function assertProductionConfig(config, { vaultEnabled = false, throwOnError = false } = {}) {
+  if (!config || config.nodeEnv !== 'production') {
+    return { ok: true, errors: [] };
+  }
+  const errors = [];
+  const hasAuthMechanism = Boolean(
+    config.firebaseProjectId || config.backendClientToken || config.authTokenSecret
+  );
+  if (!hasAuthMechanism) {
+    errors.push(
+      'Production requires at least one client authentication mechanism (FIREBASE_PROJECT_ID, BACKEND_CLIENT_TOKEN, or AUTH_TOKEN_SECRET).'
+    );
+  }
+  if (config.authTokenSecret && config.authTokenSecret.length < 32) {
+    errors.push('AUTH_TOKEN_SECRET must be at least 32 characters in production.');
+  }
+  if (vaultEnabled && !config.adminApiToken && config.vaultBootstrapToken.length < 16) {
+    errors.push(
+      'Production requires ADMIN_API_TOKEN or VAULT_BOOTSTRAP_TOKEN (min 16 chars) when the secret vault is enabled.'
+    );
+  }
+  if (throwOnError && errors.length > 0) {
+    const err = new Error(`Invalid production configuration: ${errors.join(' ')}`);
+    err.code = 'INVALID_PRODUCTION_CONFIG';
+    throw err;
+  }
+  return { ok: errors.length === 0, errors };
 }

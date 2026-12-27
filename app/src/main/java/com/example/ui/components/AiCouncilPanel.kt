@@ -143,6 +143,11 @@ fun AiCouncilPanel(
                     )
                 }
             }
+            Text(
+                text = "Your research prompt is sent to the selected external AI providers through the connected backend. Avoid submitting passwords, card numbers, or private secrets.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MistSlate.copy(alpha = 0.85f)
+            )
 
             when (state) {
                 AiCouncilUiState.Idle -> Unit

@@ -53,6 +53,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
 import com.example.commerce.CardNetwork
 import com.example.commerce.CardValidator
@@ -133,8 +134,45 @@ fun CardsWalletScreen(
                 }
             }
 
-            // Add Card Form (clean, zero sample/example values)
+            // Add Card Form (debug-only demo validator; release builds use Stripe Hosted Checkout)
             item {
+                if (!BuildConfig.DEBUG) {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = CyberSurfaceElevated.copy(alpha = 0.94f),
+                        border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("wallet_release_hosted_checkout_notice")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.VerifiedUser,
+                                    contentDescription = null,
+                                    tint = NeonMint,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = "SECURE HOSTED CHECKOUT",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = NeonMint
+                                )
+                            }
+                            Text(
+                                text = "For your security, production builds do not collect raw card numbers or CVCs inside the app. All flight bookings and paid memberships use Stripe Hosted Checkout.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = StarlightWhite
+                            )
+                        }
+                    }
+                } else {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = CyberSurfaceElevated.copy(alpha = 0.94f),
@@ -295,12 +333,18 @@ fun CardsWalletScreen(
                                 fontWeight = FontWeight.Bold
                             )
                         }
+                        Text(
+                            text = "Demo format validator only — does not charge cards or unlock paid memberships. Live bookings and subscriptions use Stripe Hosted Checkout.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NeonAmber
+                        )
                     }
+                }
                 }
             }
 
-            // Live Non-Luhn Card Validator inside Cards section
-            item {
+            // Live Non-Luhn Card Validator inside Cards section (debug-only demo)
+            if (BuildConfig.DEBUG) item {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = CyberSurface.copy(alpha = 0.92f),
