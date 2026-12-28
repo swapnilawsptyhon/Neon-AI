@@ -29,7 +29,12 @@ data class FlightBookingCallbacks(
     val currentTimestamp: () -> String,
     val hasReceipt: (String) -> Boolean,
     val onVerifiedReceipt: (NeonOrderReceipt) -> Unit,
-    val idempotencyKeyGenerator: () -> String = { UUID.randomUUID().toString() }
+    val idempotencyKeyGenerator: () -> String = { UUID.randomUUID().toString() },
+    val createCheckoutSessionForOffer: (suspend (
+        offer: LiveFlightOffer,
+        traveler: TravelerDetails,
+        idempotencyKey: String
+    ) -> LiveFlightResult<HostedCheckoutSession>)? = null
 )
 
 /**
@@ -152,7 +157,11 @@ class FlightBookingDelegate(
         checkoutJob?.cancel()
         _liveFlightCheckoutState.value = LiveFlightCheckoutUiState.CreatingSession
         checkoutJob = scope.launch {
-            val result = callbacks.createCheckoutSession(
+            val result = callbacks.createCheckoutSessionForOffer?.invoke(
+                offer,
+                traveler,
+                idempotencyKey
+            ) ?: callbacks.createCheckoutSession(
                 offer.offerId,
                 traveler,
                 idempotencyKey

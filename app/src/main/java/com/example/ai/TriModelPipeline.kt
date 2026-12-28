@@ -29,8 +29,8 @@ const val RESEARCH_FALLBACK_MODEL_ID = "gemini-3.5-flash-lite"
 const val ERROR_CHECK_PRIMARY_MODEL_ID = "gemini-4-hydrogen"
 const val ERROR_CHECK_FALLBACK_MODEL_ID = "gemini-3.5-flash-lite"
 
-private const val STAGE_PRIMARY_TIMEOUT_MS = 25_000L
-private const val STAGE_FALLBACK_TIMEOUT_MS = 35_000L
+private const val STAGE_PRIMARY_TIMEOUT_MS = 10_000L
+private const val STAGE_FALLBACK_TIMEOUT_MS = 8_000L
 
 private val STAGE_TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val STAGE_NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -131,7 +131,7 @@ class FirebasePipelineAgentClient : PipelineAgentClient {
         )
 
     private val researchPrimary by lazy {
-        createResearchModel(RESEARCH_PRIMARY_MODEL_ID, ThinkingLevel.LOW)
+        createResearchModel(RESEARCH_PRIMARY_MODEL_ID, ThinkingLevel.MINIMAL)
     }
 
     private val researchFallback by lazy {

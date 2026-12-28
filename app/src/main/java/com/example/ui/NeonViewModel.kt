@@ -19,8 +19,17 @@ import com.example.ai.DocumentReadResult
 import com.example.ai.NeonAiEngine
 import com.example.ai.TriModelPipeline
 import com.example.ai.decodeScaledBitmap
+import com.example.auth.BackendSessionExchangeClient
+import com.example.auth.FirebaseNeonAuthGateway
+import com.example.auth.NeonAuthGateway
+import com.example.auth.NeonAuthSessionCoordinator
+import com.example.auth.NeonAuthState
+import com.example.auth.NeonAuthUser
 import com.example.commerce.CardValidationResult
 import com.example.commerce.CardValidator
+import com.example.commerce.SubscriptionBillingClient
+import com.example.commerce.SubscriptionCheckoutOutcome
+import com.example.commerce.SubscriptionCheckoutSession
 import com.example.model.CartItem
 import com.example.model.ChatMessage
 import com.example.model.ChatStreamState
@@ -133,6 +142,25 @@ class NeonViewModel(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
         authTokenProvider = { backendConnectionManager.currentAuthToken() }
     )
+    private val sessionExchangeClient: BackendSessionExchangeClient = BackendSessionExchangeClient(
+        baseUrlProvider = { backendConnectionManager.currentBaseUrl() }
+    )
+    val subscriptionBillingClient: SubscriptionBillingClient = SubscriptionBillingClient(
+        baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
+        authTokenProvider = { backendConnectionManager.currentAuthToken() }
+    )
+    val authSessionCoordinator: NeonAuthSessionCoordinator = NeonAuthSessionCoordinator(
+        backendConnectionManager = backendConnectionManager,
+        sessionExchangeClient = sessionExchangeClient,
+        onBackendSessionUpdated = {
+            val state = this@NeonViewModel.quotaDelegate.syncFromServer()
+            syncQuotaMirrors(state)
+        }
+    )
+
+    val authState: StateFlow<NeonAuthState> = authSessionCoordinator.authState
+    private val _subscriptionCheckoutBusy = MutableStateFlow(false)
+    val subscriptionCheckoutBusy: StateFlow<Boolean> = _subscriptionCheckoutBusy.asStateFlow()
 
     val backendBaseUrl: StateFlow<String?> = backendConnectionManager.baseUrl
     val backendStatusState: StateFlow<BackendStatusUiState> = backendConnectionManager.statusState
@@ -430,6 +458,14 @@ class NeonViewModel(
                     idempotencyKey = idempotencyKey
                 )
             },
+            createCheckoutSessionForOffer = { offer, traveler, idempotencyKey ->
+                this@NeonViewModel.flightBookingClient.createCheckoutSession(
+                    offerId = offer.offerId,
+                    traveler = traveler,
+                    idempotencyKey = idempotencyKey,
+                    reviewedFare = offer
+                )
+            },
             getOrderStatus = { orderId -> this@NeonViewModel.flightBookingClient.getOrderStatus(orderId) },
             currentTimestamp = ::currentTimestamp,
             hasReceipt = { receiptId -> _orderReceipts.value.any { it.orderId == receiptId } },
@@ -537,7 +573,79 @@ class NeonViewModel(
     fun refreshBackendStatus() {
         viewModelScope.launch {
             backendConnectionManager.checkStatus()
+            val gateway = FirebaseNeonAuthGateway(appContext)
+            gateway.currentUser()?.let { user ->
+                authSessionCoordinator.onAuthenticatedUser(user, gateway)
+            }
             quotaDelegate.syncFromServer()
+        }
+    }
+
+    fun onGoogleUserSignedIn(
+        user: NeonAuthUser,
+        gateway: NeonAuthGateway = FirebaseNeonAuthGateway(appContext),
+        onResult: (NeonAuthState) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = authSessionCoordinator.onAuthenticatedUser(user, gateway)
+            onResult(result)
+        }
+    }
+
+    fun setAuthSigningIn() {
+        authSessionCoordinator.setSigningIn()
+    }
+
+    fun setAuthError(message: String) {
+        authSessionCoordinator.setError(message)
+    }
+
+    fun setAuthSignedOut() {
+        authSessionCoordinator.setSignedOut()
+    }
+
+    fun refreshBackendAuthSession(
+        gateway: NeonAuthGateway = FirebaseNeonAuthGateway(appContext),
+        onResult: (NeonAuthState) -> Unit = {}
+    ) {
+        val current = gateway.currentUser() ?: authSessionCoordinator.currentUser()
+        if (current == null) {
+            authSessionCoordinator.setSignedOut()
+            onResult(NeonAuthState.SignedOut)
+            return
+        }
+        viewModelScope.launch {
+            val result = authSessionCoordinator.onAuthenticatedUser(current, gateway)
+            onResult(result)
+        }
+    }
+
+    fun signOutGoogleAccount(
+        gateway: NeonAuthGateway = FirebaseNeonAuthGateway(appContext),
+        onComplete: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            authSessionCoordinator.signOut(gateway)
+            onComplete()
+        }
+    }
+
+    fun startSubscriptionCheckout(
+        tier: NeonMembershipTier,
+        onReady: (SubscriptionCheckoutSession) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (_subscriptionCheckoutBusy.value) return
+        viewModelScope.launch {
+            _subscriptionCheckoutBusy.value = true
+            try {
+                when (val outcome = subscriptionBillingClient.createCheckoutSession(tier)) {
+                    is SubscriptionCheckoutOutcome.Success -> onReady(outcome.session)
+                    is SubscriptionCheckoutOutcome.Error -> onError(outcome.message)
+                }
+            } finally {
+                _subscriptionCheckoutBusy.value = false
+            }
         }
     }
 

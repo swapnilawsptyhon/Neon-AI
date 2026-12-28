@@ -268,21 +268,19 @@ fun LiveFlightBookingCard(
                 )
             }
 
-            if (isBackendConfigured) {
-                FlightDatePickerField(
-                    value = returnDate,
-                    label = "Return date (optional)",
-                    onDateSelected = { returnDate = it; localError = null },
-                    minDateIso = departureDate,
-                    maxDateIso = FlightBookingValidator.defaultDepartureDate(365),
-                    isError = localError?.contains("return date", ignoreCase = true) == true,
-                    colors = liveFlightFieldColors(),
-                    fieldTestTag = "live_flight_return_date_input",
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (returnDate.isNotBlank()) {
-                    TextButton(onClick = { returnDate = ""; localError = null }) { Text("Make this one way") }
-                }
+            FlightDatePickerField(
+                value = returnDate,
+                label = "Return date (optional)",
+                onDateSelected = { returnDate = it; localError = null },
+                minDateIso = departureDate,
+                maxDateIso = FlightBookingValidator.defaultDepartureDate(365),
+                isError = localError?.contains("return date", ignoreCase = true) == true,
+                colors = liveFlightFieldColors(),
+                fieldTestTag = "live_flight_return_date_input",
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (returnDate.isNotBlank()) {
+                TextButton(onClick = { returnDate = ""; localError = null }) { Text("Make this one way") }
             }
 
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -389,13 +387,15 @@ fun LiveFlightBookingCard(
             } else {
                 Button(
                     onClick = {
+                        val cleanReturn = returnDate.trim().ifBlank { null }
                         val req = FlightSearchRequest(
                             originCode = origin,
                             destCode = dest,
                             departureDate = departureDate,
                             cabinClass = cabin,
                             adults = adults,
-                            preferredCarrierCode = selectedCarrierCode
+                            preferredCarrierCode = selectedCarrierCode,
+                            returnDate = cleanReturn
                         )
                         val err = FlightBookingValidator.validateSearchRequest(req)
                         if (err != null) {
@@ -407,7 +407,9 @@ fun LiveFlightBookingCard(
                                 destCode = dest,
                                 departureDate = departureDate,
                                 cabinClass = cabin,
-                                carrierCode = selectedCarrierCode
+                                carrierCode = selectedCarrierCode,
+                                returnDate = cleanReturn,
+                                adults = adults
                             )
                             if (!ExternalAiHandoff.launchCustomTabOrBrowser(context, url)) {
                                 localError = "No browser available to open Google Flights."

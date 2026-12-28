@@ -3391,6 +3391,161 @@ test('H4/M3/M4/security regression: per-source vault cooldown, bootstrapUsed fla
   );
 });
 
+test('real client end-to-end mock journey: Firebase ID token -> session exchange -> subscription checkout ignores spoofed price -> Stripe webhook activates PRO -> revoke invalidates session', async () => {
+  const { createFirebaseAuthVerifier } = await import('../src/firebaseAuth.mjs');
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
+  const nowMs = TEST_NOW_MS;
+  const nowSec = Math.floor(nowMs / 1000);
+  const h = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'kid-e2e' })).toString('base64url');
+  const p = Buffer.from(
+    JSON.stringify({
+      iss: 'https://securetoken.google.com/neon-e2e-proj',
+      aud: 'neon-e2e-proj',
+      sub: 'uid_e2e_real_user',
+      email: 'realuser@example.com',
+      iat: nowSec - 5,
+      auth_time: nowSec - 5,
+      exp: nowSec + 3600,
+    })
+  ).toString('base64url');
+  const sig = crypto.createSign('RSA-SHA256').update(`${h}.${p}`).end().sign(privateKey).toString('base64url');
+  const firebaseIdToken = `${h}.${p}.${sig}`;
+  const verifier = createFirebaseAuthVerifier({
+    projectId: 'neon-e2e-proj',
+    certsProvider: async () => ({ 'kid-e2e': publicPem }),
+    now: () => nowMs,
+  });
+
+  const config = makeBaseConfig({
+    NODE_ENV: 'production',
+    FIREBASE_PROJECT_ID: 'neon-e2e-proj',
+    AUTH_TOKEN_SECRET: 'e2e_hmac_signing_secret_minimum_32_characters',
+    STRIPE_SECRET_KEY: 'sk_test_e2e_mock_1234',
+    STRIPE_WEBHOOK_SECRET: 'whsec_test_e2e_mock_5678',
+    STRIPE_PRICE_PRO: 'price_server_pro_official',
+    STRIPE_PRICE_ULTRA: 'price_server_ultra_official',
+    PUBLIC_BASE_URL: 'https://api.neonai.example',
+  });
+
+  let capturedStripeCheckoutBody = '';
+  const mockFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes('/v1/checkout/sessions') && init.method === 'POST') {
+      capturedStripeCheckoutBody = String(init.body || '');
+      return new Response(
+        JSON.stringify({
+          id: 'cs_test_sub_e2e_1',
+          url: 'https://checkout.stripe.com/c/pay/cs_test_sub_e2e_1',
+          expires_at: nowSec + 1800,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (s.includes('/v1/subscriptions/sub_e2e_pro_1')) {
+      return new Response(
+        JSON.stringify({
+          id: 'sub_e2e_pro_1',
+          status: 'active',
+          current_period_end: nowSec + 30 * 86_400,
+          metadata: { owner_subject: 'fb_uid_e2e_real_user', tier: 'PRO' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const quotaStore = createQuotaStore({ dailyLimit: 20, now: () => nowMs });
+  await withServer(
+    { config, quotaStore, firebaseAuthVerifier: verifier, fetchImpl: mockFetch, now: () => nowMs },
+    async (baseUrl) => {
+      // 1. Exchange Firebase ID token for short-lived revocable nt1.* backend token
+      const sessionRes = await fetch(`${baseUrl}/v1/auth/session`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${firebaseIdToken}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(sessionRes.status, 200);
+      const session = await sessionRes.json();
+      assert.equal(session.accountId, 'fb_uid_e2e_real_user');
+      assert.ok(session.token.startsWith('nt1.'));
+
+      // 2. Inspect identity & initial FREE quota
+      const meRes = await fetch(`${baseUrl}/v1/auth/me`, {
+        headers: { Authorization: `Bearer ${session.token}` },
+      });
+      assert.equal(meRes.status, 200);
+      const me = await meRes.json();
+      assert.equal(me.accountId, 'fb_uid_e2e_real_user');
+      assert.equal(me.quota.tier, 'FREE');
+      assert.equal(me.quota.remaining, 20);
+
+      // 3. Start subscription checkout with spoofed client priceId/amountCents -> server MUST use STRIPE_PRICE_PRO
+      const checkoutRes = await fetch(`${baseUrl}/v1/billing/subscription/checkout`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'e2e_sub_pro_001',
+        },
+        body: JSON.stringify({ tier: 'PRO', priceId: 'price_evil_free', amountCents: 1 }),
+      });
+      assert.equal(checkoutRes.status, 201);
+      const checkoutJson = await checkoutRes.json();
+      assert.equal(checkoutJson.checkoutUrl, 'https://checkout.stripe.com/c/pay/cs_test_sub_e2e_1');
+      assert.ok(capturedStripeCheckoutBody.includes('price_server_pro_official'));
+      assert.equal(capturedStripeCheckoutBody.includes('price_evil_free'), false);
+
+      // 4. Signed Stripe webhook activates PRO for verified owner
+      const webhookRaw = JSON.stringify({
+        id: 'evt_e2e_sub_created',
+        type: 'customer.subscription.created',
+        data: {
+          object: {
+            id: 'sub_e2e_pro_1',
+            status: 'active',
+            metadata: { owner_subject: 'fb_uid_e2e_real_user', tier: 'PRO' },
+          },
+        },
+      });
+      const ts = Math.floor(nowMs / 1000);
+      const whSig = crypto
+        .createHmac('sha256', config.stripe.webhookSecret)
+        .update(`${ts}.${webhookRaw}`)
+        .digest('hex');
+      const whRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Stripe-Signature': `t=${ts},v1=${whSig}`,
+        },
+        body: webhookRaw,
+      });
+      assert.equal(whRes.status, 200);
+
+      // 5. Client polls quota -> now server-verified PRO
+      const quotaAfter = await (
+        await fetch(`${baseUrl}/v1/quota`, {
+          headers: { Authorization: `Bearer ${session.token}` },
+        })
+      ).json();
+      assert.equal(quotaAfter.tier, 'PRO');
+
+      // 6. Sign-out revokes nt1.* immediately
+      const revokeRes = await fetch(`${baseUrl}/v1/auth/revoke`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${session.token}` },
+      });
+      assert.equal(revokeRes.status, 200);
+      const afterRevoke = await fetch(`${baseUrl}/v1/quota`, {
+        headers: { Authorization: `Bearer ${session.token}` },
+      });
+      assert.equal(afterRevoke.status, 401);
+    }
+  );
+});
+
 
 
 

@@ -46,12 +46,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.rememberCoroutineScope
+import com.example.auth.NeonAuthState
+import com.example.auth.NeonAuthUser
+import com.example.auth.performInteractiveGoogleSignIn
 import com.example.net.BackendStatusSnapshot
 import com.example.net.BackendStatusUiState
 import com.example.ui.theme.LocalNeonPalette
 import com.example.ui.theme.NeonAmber
 import com.example.ui.theme.NeonCoral
 import com.example.ui.theme.NeonMint
+import kotlinx.coroutines.launch
 
 @Composable
 fun BackendSettingsSection(
@@ -62,6 +68,13 @@ fun BackendSettingsSection(
     onDisconnectBackend: () -> Unit,
     onRefreshStatus: () -> Unit,
     onFeedback: (String) -> Unit,
+    authState: NeonAuthState = NeonAuthState.SignedOut,
+    onGoogleSignInStarted: () -> Unit = {},
+    onGoogleSignInSuccess: (NeonAuthUser) -> Unit = {},
+    onGoogleSignInCancelled: () -> Unit = {},
+    onGoogleSignInError: (String) -> Unit = {},
+    onRefreshAuthSession: () -> Unit = {},
+    onSignOut: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = LocalNeonPalette.current
@@ -79,6 +92,20 @@ fun BackendSettingsSection(
             BackendStatusHeroCard(
                 statusState = statusState,
                 onRefresh = onRefreshStatus
+            )
+        }
+
+        item {
+            GoogleAccountSessionCard(
+                authState = authState,
+                backendConnected = currentBaseUrl != null,
+                onSignInStarted = onGoogleSignInStarted,
+                onSignInSuccess = onGoogleSignInSuccess,
+                onSignInCancelled = onGoogleSignInCancelled,
+                onSignInError = onGoogleSignInError,
+                onRefreshSession = onRefreshAuthSession,
+                onSignOut = onSignOut,
+                onFeedback = onFeedback
             )
         }
 
@@ -450,6 +477,164 @@ private fun CapabilityRow(
             color = if (ready) NeonMint else NeonAmber,
             fontWeight = FontWeight.SemiBold
         )
+    }
+}
+
+@Composable
+private fun GoogleAccountSessionCard(
+    authState: NeonAuthState,
+    backendConnected: Boolean,
+    onSignInStarted: () -> Unit,
+    onSignInSuccess: (NeonAuthUser) -> Unit,
+    onSignInCancelled: () -> Unit,
+    onSignInError: (String) -> Unit,
+    onRefreshSession: () -> Unit,
+    onSignOut: () -> Unit,
+    onFeedback: (String) -> Unit
+) {
+    val palette = LocalNeonPalette.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = palette.surfaceElevated,
+        border = BorderStroke(
+            1.dp,
+            if (authState is NeonAuthState.SignedIn && authState.hasBackendSession) NeonMint.copy(alpha = 0.55f)
+            else palette.outline
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("google_account_session_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Google Account & Verified Session",
+                style = MaterialTheme.typography.titleSmall,
+                color = palette.textPrimary,
+                fontWeight = FontWeight.Bold
+            )
+            when (authState) {
+                NeonAuthState.SignedOut -> {
+                    Text(
+                        text = "Sign in with Google to tie your 20/day Free Plan quota, live flight orders, and Stripe subscriptions to your verified identity.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
+                    )
+                    Button(
+                        onClick = {
+                            onSignInStarted()
+                            scope.launch {
+                                val res = performInteractiveGoogleSignIn(context)
+                                res.onSuccess { user ->
+                                    if (user == null) {
+                                        onSignInCancelled()
+                                    } else {
+                                        onSignInSuccess(user)
+                                        onFeedback("Signed in as ${user.email ?: user.uid}")
+                                    }
+                                }.onFailure { err ->
+                                    val msg = err.localizedMessage ?: "Google Sign-In failed."
+                                    onSignInError(msg)
+                                    onFeedback(msg)
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("google_sign_in_button")
+                    ) {
+                        Text("Sign in with Google", fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                NeonAuthState.SigningIn -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                        Text("Signing in with Google…", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                    }
+                }
+
+                is NeonAuthState.Error -> {
+                    Text(
+                        text = authState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NeonCoral
+                    )
+                    Button(
+                        onClick = {
+                            onSignInStarted()
+                            scope.launch {
+                                val res = performInteractiveGoogleSignIn(context)
+                                res.onSuccess { user ->
+                                    if (user == null) onSignInCancelled()
+                                    else onSignInSuccess(user)
+                                }.onFailure { err ->
+                                    onSignInError(err.localizedMessage ?: "Google Sign-In failed.")
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("google_sign_in_retry_button")
+                    ) {
+                        Text("Retry Google Sign-In", fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                is NeonAuthState.SignedIn -> {
+                    Text(
+                        text = authState.user.displayName ?: authState.user.email ?: authState.user.uid,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = authState.backendMessage ?: if (authState.hasBackendSession) "Verified backend session active." else "Connect backend to exchange session token.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (authState.hasBackendSession) NeonMint else NeonAmber
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (backendConnected) {
+                            OutlinedButton(
+                                onClick = onRefreshSession,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("refresh_backend_session_button")
+                            ) {
+                                Text(if (authState.hasBackendSession) "Refresh Session" else "Activate Session")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onSignOut()
+                                onFeedback("Signed out & revoked backend session")
+                            },
+                            border = BorderStroke(1.dp, NeonCoral),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("google_sign_out_button")
+                        ) {
+                            Text("Sign out", color = NeonCoral)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

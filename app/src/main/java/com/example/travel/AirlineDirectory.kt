@@ -91,7 +91,9 @@ object AirlineDirectory {
         destCode: String,
         departureDate: String,
         cabinClass: String,
-        carrierCode: String? = null
+        carrierCode: String? = null,
+        returnDate: String? = null,
+        adults: Int = 1
     ): String {
         val origin = originCode.filter { it.isLetter() }.uppercase().take(3)
         val dest = destCode.filter { it.isLetter() }.uppercase().take(3)
@@ -101,8 +103,13 @@ object AirlineDirectory {
         val date = departureDate.filter { it.isDigit() || it == '-' }.take(10)
             .takeIf { FlightBookingValidator.validateDepartureDate(it) == null }
             ?: FlightBookingValidator.defaultDepartureDate(7)
+        val cleanReturn = returnDate?.filter { it.isDigit() || it == '-' }?.take(10)
+            ?.takeIf { FlightBookingValidator.validateDepartureDate(it) == null && it >= date }
+        val safeAdults = adults.coerceIn(1, 6)
+        val returnSegment = if (cleanReturn != null) " returning $cleanReturn" else ""
+        val passengerSegment = if (safeAdults > 1) " for $safeAdults adults" else ""
         val carrierSuffix = carrierCode?.takeIf { it.isNotBlank() }?.let { " on ${findByCode(it).name}" }.orEmpty()
-        val rawQuery = "Flights from $origin to $dest on $date $cabinClass$carrierSuffix"
+        val rawQuery = "Flights from $origin to $dest on $date$returnSegment $cabinClass$passengerSegment$carrierSuffix"
         return "https://www.google.com/travel/flights?q=${percentEncode(rawQuery)}"
     }
 

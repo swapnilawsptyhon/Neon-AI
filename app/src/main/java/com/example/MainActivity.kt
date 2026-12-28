@@ -231,6 +231,8 @@ fun NeonAiApp(
     val backendBaseUrl by viewModel.backendBaseUrl.collectAsStateWithLifecycle()
     val backendStatusState by viewModel.backendStatusState.collectAsStateWithLifecycle()
     val hasBackendSessionToken by viewModel.hasBackendSessionToken.collectAsStateWithLifecycle()
+    val authState by viewModel.authState.collectAsStateWithLifecycle()
+    val subscriptionCheckoutBusy by viewModel.subscriptionCheckoutBusy.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -561,6 +563,28 @@ fun NeonAiApp(
                                 onStartLiveCheckout = viewModel::startLiveFlightCheckout,
                                 onVerifyLiveOrder = { viewModel.verifyPendingFlightOrder() },
                                 onDismissLiveCheckoutState = viewModel::dismissLiveFlightCheckoutState,
+                                hasBackendSession = authState is com.example.auth.NeonAuthState.SignedIn &&
+                                    (authState as com.example.auth.NeonAuthState.SignedIn).hasBackendSession,
+                                isStartingSubscription = subscriptionCheckoutBusy,
+                                onStartSubscriptionCheckout = { tier ->
+                                    viewModel.startSubscriptionCheckout(
+                                        tier = tier,
+                                        onReady = { session ->
+                                            if (!com.example.ai.ExternalAiHandoff.launchCustomTabOrBrowser(context, session.checkoutUrl)) {
+                                                scope.launch {
+                                                    snackbarHostState.showSnackbar("Unable to open secure Stripe Checkout window.")
+                                                }
+                                            }
+                                        },
+                                        onError = { msg ->
+                                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                                        }
+                                    )
+                                },
+                                onOpenAccountSettings = {
+                                    controlsInitialSection = ControlsSection.BACKEND
+                                    isControlsHubOpen = true
+                                },
                                 modifier = Modifier.weight(1f)
                             )
 
@@ -679,6 +703,13 @@ fun NeonAiApp(
             onConnectBackend = viewModel::connectBackend,
             onDisconnectBackend = viewModel::disconnectBackend,
             onRefreshBackendStatus = viewModel::refreshBackendStatus,
+            authState = authState,
+            onGoogleSignInStarted = viewModel::setAuthSigningIn,
+            onGoogleSignInSuccess = { user -> viewModel.onGoogleUserSignedIn(user) },
+            onGoogleSignInCancelled = viewModel::setAuthSignedOut,
+            onGoogleSignInError = viewModel::setAuthError,
+            onRefreshAuthSession = { viewModel.refreshBackendAuthSession() },
+            onSignOut = { viewModel.signOutGoogleAccount() },
             modifier = Modifier.fillMaxSize()
         )
     }

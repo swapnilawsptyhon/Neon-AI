@@ -41,8 +41,8 @@ data class MuseGoalPlanResult(
 
 private const val MUSE_PRIMARY_MODEL = "gemini-4-hydrogen"
 private const val MUSE_FALLBACK_MODEL = "gemini-3.5-flash-lite"
-private const val MUSE_PRIMARY_TIMEOUT_MS = 30_000L
-private const val MUSE_FALLBACK_TIMEOUT_MS = 40_000L
+private const val MUSE_PRIMARY_TIMEOUT_MS = 18_000L
+private const val MUSE_FALLBACK_TIMEOUT_MS = 12_000L
 
 class MuseAgentEngine {
 

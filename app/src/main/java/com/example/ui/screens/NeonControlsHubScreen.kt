@@ -123,6 +123,13 @@ fun NeonControlsHubScreen(
     onDisconnectBackend: () -> Unit = {},
     onRefreshBackendStatus: () -> Unit = {},
     onUpdateMemory: (String, String) -> String? = { _, _ -> null },
+    authState: com.example.auth.NeonAuthState = com.example.auth.NeonAuthState.SignedOut,
+    onGoogleSignInStarted: () -> Unit = {},
+    onGoogleSignInSuccess: (com.example.auth.NeonAuthUser) -> Unit = {},
+    onGoogleSignInCancelled: () -> Unit = {},
+    onGoogleSignInError: (String) -> Unit = {},
+    onRefreshAuthSession: () -> Unit = {},
+    onSignOut: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = LocalNeonPalette.current
@@ -262,6 +269,13 @@ fun NeonControlsHubScreen(
                     onDisconnectBackend = onDisconnectBackend,
                     onRefreshStatus = onRefreshBackendStatus,
                     onFeedback = onFeedback,
+                    authState = authState,
+                    onGoogleSignInStarted = onGoogleSignInStarted,
+                    onGoogleSignInSuccess = onGoogleSignInSuccess,
+                    onGoogleSignInCancelled = onGoogleSignInCancelled,
+                    onGoogleSignInError = onGoogleSignInError,
+                    onRefreshAuthSession = onRefreshAuthSession,
+                    onSignOut = onSignOut,
                     modifier = Modifier.weight(1f)
                 )
 

@@ -42,10 +42,10 @@ import java.io.IOException
 private const val TAG = "NeonAiEngine"
 internal const val PRIMARY_MODEL_NAME = "gemini-4-neon"
 internal const val FALLBACK_MODEL_NAME = "gemini-4-hydrogen"
-internal const val PRIMARY_TIMEOUT_MS = 55_000L
-private const val PRIMARY_RETRY_DELAY_MS = 3_000L
-private const val MAX_PRIMARY_RETRY_DELAY_MS = 10_000L
-internal const val FALLBACK_TIMEOUT_MS = 60_000L
+internal const val PRIMARY_TIMEOUT_MS = 18_000L
+private const val PRIMARY_RETRY_DELAY_MS = 1_000L
+private const val MAX_PRIMARY_RETRY_DELAY_MS = 2_000L
+internal const val FALLBACK_TIMEOUT_MS = 12_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -108,8 +108,8 @@ class NeonAiEngine(
 
     private fun primaryThinkingLevel(tier: NeonMembershipTier): ThinkingLevel = when (tier) {
         NeonMembershipTier.FREE -> ThinkingLevel.LOW
-        NeonMembershipTier.PRO -> ThinkingLevel.MEDIUM
-        NeonMembershipTier.ULTRA -> ThinkingLevel.HIGH
+        NeonMembershipTier.PRO -> ThinkingLevel.LOW
+        NeonMembershipTier.ULTRA -> ThinkingLevel.MEDIUM
     }
 
     private fun getOrCreateBlueprintModels(
@@ -367,7 +367,7 @@ class NeonAiEngine(
         primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
         fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
         primaryRetryDelayMs: Long = PRIMARY_RETRY_DELAY_MS,
-        perAttemptCapMs: Long = 25_000L,
+        perAttemptCapMs: Long = 9_000L,
         onAttemptEngine: (EngineUsed, Boolean, String?) -> Unit = { _, _, _ -> },
         runPrimary: suspend () -> T,
         runFallback: suspend () -> T

@@ -148,6 +148,10 @@ fun NeonShopScreen(
     onStartLiveCheckout: (LiveFlightOffer, TravelerDetails, (HostedCheckoutSession) -> Unit) -> Unit = { _, _, _ -> },
     onVerifyLiveOrder: () -> Unit = {},
     onDismissLiveCheckoutState: () -> Unit = {},
+    hasBackendSession: Boolean = false,
+    isStartingSubscription: Boolean = false,
+    onStartSubscriptionCheckout: (NeonMembershipTier) -> Unit = {},
+    onOpenAccountSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(enabled = isCheckoutOpen) {
@@ -229,6 +233,78 @@ fun NeonShopScreen(
                             membershipTier = membershipTier,
                             onOpenCardsTab = onOpenCardsTab
                         )
+                    }
+
+                    if (isLiveFlightBackendConfigured) {
+                        item(key = "stripe_subscription_card") {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = CyberSurfaceElevated.copy(alpha = 0.94f),
+                                border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("stripe_subscription_upgrade_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "LIVE MEMBERSHIP • STRIPE CHECKOUT",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = NeonMint
+                                    )
+                                    Text(
+                                        text = if (hasBackendSession) {
+                                            "Verified account connected. Paid upgrades activate automatically once Stripe confirms your subscription."
+                                        } else {
+                                            "Sign in with Google in Backend Settings to link live PRO or ULTRA subscriptions to your account."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MistSlate
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (hasBackendSession) {
+                                            Button(
+                                                onClick = { onStartSubscriptionCheckout(NeonMembershipTier.PRO) },
+                                                enabled = !isStartingSubscription && membershipTier == NeonMembershipTier.FREE,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .testTag("stripe_subscribe_pro_button")
+                                            ) {
+                                                Text(if (membershipTier == NeonMembershipTier.PRO) "PRO Active" else "Upgrade PRO")
+                                            }
+                                            OutlinedButton(
+                                                onClick = { onStartSubscriptionCheckout(NeonMembershipTier.ULTRA) },
+                                                enabled = !isStartingSubscription && membershipTier != NeonMembershipTier.ULTRA,
+                                                border = BorderStroke(1.dp, NeonCyan),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .testTag("stripe_subscribe_ultra_button")
+                                            ) {
+                                                Text(if (membershipTier == NeonMembershipTier.ULTRA) "ULTRA Active" else "Upgrade ULTRA", color = NeonCyan)
+                                            }
+                                        } else {
+                                            OutlinedButton(
+                                                onClick = onOpenAccountSettings,
+                                                border = BorderStroke(1.dp, NeonCyan),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(48.dp)
+                                                    .testTag("shop_open_account_settings_button")
+                                            ) {
+                                                Text("Sign in with Google", color = NeonCyan)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     item {
@@ -696,7 +772,7 @@ private fun NeonShopperCard(
                 NeonShopperState.Idle -> Unit
                 NeonShopperState.Loading -> {
                     Text(
-                        text = "Curating picks on Gemini 4 Neon (55s) with Gemini 4 Hydrogen (1m) backup…",
+                        text = "Curating picks on Gemini 4 Neon (18s) with Gemini 4 Hydrogen (12s) backup…",
                         style = MaterialTheme.typography.bodySmall,
                         color = MistSlate
                     )

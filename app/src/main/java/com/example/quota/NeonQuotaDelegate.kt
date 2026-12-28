@@ -170,7 +170,8 @@ class HttpQuotaBackendClient(
                 jsonBody = jsonBody
             )
             val root = runCatching { JSONObject(response.body) }.getOrNull()
-            val quotaJson = root?.optJSONObject("quota") ?: root?.takeIf { it.has("usedToday") }
+            val quotaJson = root?.optJSONObject("quota")
+                ?: root?.takeIf { it.has("usedToday") || it.has("used") }
             val snapshot = quotaJson?.let(::parseSnapshot)
 
             when {
@@ -199,11 +200,13 @@ class HttpQuotaBackendClient(
         val rawTier = obj.optString("tier", "FREE").trim().uppercase(Locale.US)
         val tier = NeonMembershipTier.entries.firstOrNull { it.name == rawTier } ?: NeonMembershipTier.FREE
         val limit = if (obj.isNull("dailyLimit")) null else obj.optInt("dailyLimit", 20).coerceAtLeast(1)
-        val used = obj.optInt("usedToday", 0).coerceAtLeast(0)
-        val remaining = if (obj.isNull("remainingToday")) {
-            null
+        val usedKey = if (obj.has("usedToday")) "usedToday" else "used"
+        val remainingKey = if (obj.has("remainingToday")) "remainingToday" else "remaining"
+        val used = obj.optInt(usedKey, 0).coerceAtLeast(0)
+        val remaining = if (!obj.has(remainingKey) || obj.isNull(remainingKey)) {
+            if (limit == null) null else (limit - used).coerceAtLeast(0)
         } else {
-            obj.optInt("remainingToday", ((limit ?: 20) - used).coerceAtLeast(0)).coerceAtLeast(0)
+            obj.optInt(remainingKey, ((limit ?: 20) - used).coerceAtLeast(0)).coerceAtLeast(0)
         }
         val dayKey = obj.optString("dayKeyUtc", "").trim()
         val resetIso = obj.optString("resetAtIso", "").trim()
