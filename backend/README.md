@@ -68,10 +68,10 @@ NEON_BACKEND_URL=https://<your-host> npm run smoke:live
 NEON_BACKEND_URL=https://<your-host> NEON_CLIENT_TOKEN=<token> SMOKE_EXPECT_AUTH=1 SMOKE_TEST_INTENT=1 SMOKE_TIMEOUT_MS=10000 npm run smoke:live
 ```
 
-## Deploy (Container / Oracle Cloud VM / Cloud Run / Railway / Vercel)
+## Deploy (No Oracle Cloud — Render / Fly.io / Railway / Docker)
 
-1. For persistent storage (orders, quota, `/setup` vault), build & run `backend/Dockerfile` on a container/VM host (Oracle Cloud VM, Cloud Run, Railway, Render, Fly.io) with `ORDER_STORE_DIR=/app/data` on a mounted disk.
-2. For **Vercel** Node.js serverless deployments pointing to `backend/src/server.mjs`: `server.mjs` exports a lazy default `(req, res)` handler and automatically falls back to `/tmp/neon-ai-data` when `/var/task` is read-only. Configure all secrets (`PUBLIC_BASE_URL`, `ADMIN_API_TOKEN`, Duffel/Stripe/AI keys) via Vercel Environment Variables since serverless `/tmp` is ephemeral.
+1. For persistent storage (orders, quota, `/setup` vault), deploy `backend/Dockerfile` with a persistent disk mounted at `/app/data` (`ORDER_STORE_DIR=/app/data`) using the included [`render.yaml`](./render.yaml), [`fly.toml`](./fly.toml), or [`railway.json`](./railway.json). See [`DEPLOYMENT.md`](./DEPLOYMENT.md).
+2. For **Vercel** Node.js serverless deployments pointing to `backend/src/server.mjs`: `server.mjs` exports a lazy default `(req, res)` handler and automatically falls back to `/tmp/neon-ai-data` when `/var/task` is read-only. Avoid ephemeral `/tmp` for real paid flight orders until migrating to a transactional database (Cloud Firestore / PostgreSQL).
 3. Configure environment variables from `backend/.env.example` in your host's Secrets manager (never commit `.env`).
 4. Set `PUBLIC_BASE_URL` to your deployed `https://...` URL.
 5. Register `POST https://<your-host>/v1/webhooks/stripe` in Stripe Dashboard for:

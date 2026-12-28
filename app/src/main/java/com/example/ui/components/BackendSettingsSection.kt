@@ -262,10 +262,11 @@ fun BackendSettingsSection(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "1. Deploy the included /backend folder (Node.js 22+ Dockerfile) to Cloud Run, Fly.io, Railway, or Render.\n" +
-                            "2. Open https://<your-host>/setup in a browser to lock your AES-256-GCM encrypted key vault.\n" +
-                            "3. Add Duffel, Stripe, football-data.org, and/or AI provider keys there — never inside the Android app.\n" +
-                            "4. Paste your https:// URL above and tap Test & Connect.",
+                        text = "AI chat, Google Sign-In, and direct Google Flights booking work right now with no server or Oracle Cloud.\n\n" +
+                            "For in-app Duffel ticketing, Stripe Checkout, and server-side quotas:\n" +
+                            "1. Deploy /backend to Render (render.yaml), Fly.io (fly.toml), or Railway (railway.json) with a persistent disk at /app/data.\n" +
+                            "2. Set your Duffel, Stripe, and auth keys in your host's environment variables (or open https://<your-host>/setup for the encrypted vault).\n" +
+                            "3. Paste your https:// URL above and tap Test & Connect.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary
                     )

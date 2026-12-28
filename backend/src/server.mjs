@@ -2101,7 +2101,7 @@ export default async function vercelHandler(req, res) {
   }
 }
 
-// Start standalone HTTP server when executed directly (Docker / Oracle Cloud VM / local dev).
+// Start standalone HTTP server when executed directly (Docker / Render / Fly.io / Railway / local dev).
 const currentFile = fileURLToPath(import.meta.url);
 if (process.argv[1] && path.resolve(process.argv[1]) === currentFile) {
   const runtime = getDefaultRuntime();

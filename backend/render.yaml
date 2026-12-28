@@ -1,0 +1,56 @@
+# Render Blueprint for Neon-AI backend (replaces Oracle Cloud VM — automatic HTTPS + persistent disk).
+# Deploy from Render Dashboard -> New -> Blueprint -> select this repo (root dir: backend).
+services:
+  - type: web
+    name: neon-ai-backend
+    runtime: docker
+    plan: starter
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    numInstances: 1
+    disk:
+      name: neon-ai-data
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: 8080
+      - key: ORDER_STORE_DIR
+        value: /app/data
+      - key: TRUST_PROXY
+        value: "true"
+      - key: REQUIRE_CLIENT_AUTH
+        value: "true"
+      - key: AUTH_TOKEN_SECRET
+        generateValue: true
+      - key: ADMIN_API_TOKEN
+        generateValue: true
+      - key: VAULT_BOOTSTRAP_TOKEN
+        generateValue: true
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: STRIPE_PRICE_PRO
+        sync: false
+      - key: STRIPE_PRICE_ULTRA
+        sync: false
+      - key: DUFFEL_ACCESS_TOKEN
+        sync: false
+      - key: DUFFEL_WEBHOOK_SECRET
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: FOOTBALL_DATA_API_KEY
+        sync: false

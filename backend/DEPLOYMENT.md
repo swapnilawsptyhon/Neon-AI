@@ -1,47 +1,102 @@
-# Neon-AI Backend Production Deployment Guide (Oracle Cloud VM)
+# Neon-AI Backend Deployment Guide (No Oracle Cloud)
 
-This backend is a zero-dependency Node.js 22+ HTTP service designed to run behind an HTTPS reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) on an Oracle Cloud Compute VM with a persistent volume.
+Neon-AI runs **without Oracle Cloud** by splitting responsibilities:
 
-## 1. Required Production Environment Variables
+| Feature | Where it runs | Extra server needed? |
+| --- | --- | --- |
+| Gemini AI Chat, Agent, Research & Error-Check (`<=30s` ceiling) | Directly on Android via **Firebase AI Logic** | **No** |
+| Google Sign-In | Directly on Android via **Firebase Auth + Credential Manager** | **No** |
+| Direct real flight search & ticket purchase | **Google Flights** & official airline HTTPS checkout | **No** |
+| Live football fixtures (public feeds) | Public zero-key APIs | **No** |
+| In-app Duffel ticketing, Stripe Hosted Checkout & subscriptions, server-side 20/day quota, 5-AI Council | Zero-dependency Node.js 22+ container (`backend/Dockerfile`) on **Render, Fly.io, or Railway** | Yes (managed HTTPS + persistent disk) |
 
-Never commit real secrets to Git. Set them in a `0600` env file (e.g., `/etc/neon-ai/backend.env`) or mounted secret files (`/run/secrets/<KEY>`):
+---
+
+## Option 1 — Render (Recommended, Easiest Managed HTTPS + Disk)
+
+Use the included [`render.yaml`](./render.yaml) Blueprint:
+1. Push this repo to GitHub.
+2. In Render Dashboard → **New** → **Blueprint** → select the repo (service root: `backend`).
+3. Render automatically creates:
+   - Docker service using `backend/Dockerfile` with TLS/HTTPS
+   - 1 GB persistent disk mounted at `/app/data` (`ORDER_STORE_DIR=/app/data`)
+   - Generated secrets for `AUTH_TOKEN_SECRET`, `ADMIN_API_TOKEN`, and `VAULT_BOOTSTRAP_TOKEN`
+4. Fill in your service keys in Render **Environment** (never commit them):
+   - `PUBLIC_BASE_URL` = `https://<your-service>.onrender.com`
+   - `FIREBASE_PROJECT_ID` = `gen-lang-client-0688905765` (or your own Firebase project ID)
+   - `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_ULTRA`
+   - `DUFFEL_ACCESS_TOKEN`, `DUFFEL_WEBHOOK_SECRET`
+   - Optional: `GEMINI_API_KEY` (for `/v1/ai/intent` & `/v1/ai/council`), `FOOTBALL_DATA_API_KEY`
+5. Keep `numInstances: 1` so atomic JSON stores stay consistent.
+
+---
+
+## Option 2 — Fly.io (Global Managed HTTPS + Persistent Volume)
+
+Use the included [`fly.toml`](./fly.toml):
+```bash
+cd backend
+fly launch --no-deploy --copy-config
+fly volumes create neon_data --size 1 --region sjc
+fly secrets set \
+  PUBLIC_BASE_URL="https://<your-app>.fly.dev" \
+  FIREBASE_PROJECT_ID="gen-lang-client-0688905765" \
+  AUTH_TOKEN_SECRET="$(openssl rand -base64 32)" \
+  ADMIN_API_TOKEN="$(openssl rand -base64 24)" \
+  VAULT_BOOTSTRAP_TOKEN="$(openssl rand -base64 24)" \
+  STRIPE_SECRET_KEY="..." \
+  STRIPE_WEBHOOK_SECRET="..." \
+  STRIPE_PRICE_PRO="..." \
+  STRIPE_PRICE_ULTRA="..." \
+  DUFFEL_ACCESS_TOKEN="..."
+fly deploy
+```
+Fly.io terminates TLS automatically and mounts `neon_data` at `/app/data`.
+
+---
+
+## Option 3 — Railway (Docker + Volume)
+
+Use the included [`railway.json`](./railway.json):
+1. Create a new Railway project from this GitHub repo with root directory `backend`.
+2. Attach a **Volume** mounted at `/app/data`.
+3. Set the same environment variables as Option 1 (`NODE_ENV=production`, `ORDER_STORE_DIR=/app/data`, `TRUST_PROXY=true`, `REQUIRE_CLIENT_AUTH=true`, plus your keys).
+4. Generate a public HTTPS domain in Railway Networking and set `PUBLIC_BASE_URL` to it.
+5. Keep **1 replica**.
+
+---
+
+## Required Production Environment Variables
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `NODE_ENV` | Yes | Must be `production`. Automatically enables fail-closed auth and refuses ephemeral `/tmp` storage. |
-| `ORDER_STORE_DIR` | Yes | Writable path on a **persistent disk** (e.g. `/var/lib/neon-ai/data`). Startup fails if not writable. |
-| `PUBLIC_BASE_URL` | Yes | Public `https://` origin used in Stripe Checkout return/cancel URLs. |
+| `NODE_ENV` | Yes | Must be `production` (enables fail-closed auth & refuses ephemeral `/tmp`). |
+| `ORDER_STORE_DIR` | Yes | Persistent writable path (`/app/data`). |
+| `PUBLIC_BASE_URL` | Yes | Public `https://` origin for Stripe Checkout return/cancel URLs. |
 | `FIREBASE_PROJECT_ID` | Recommended | Enables RS256 verification of Android Firebase Auth ID tokens. |
-| `AUTH_TOKEN_SECRET` | Yes (for `nt1.*`) | Random secret, **minimum 32 characters**. |
-| `AUTH_TOKEN_SECRET_PREVIOUS` | Optional | Previous secret accepted during zero-downtime key rotation. |
-| `ADMIN_API_TOKEN` | Recommended | Protects admin routes (`/v1/flights/orders/:id/retry-issue`, `/v1/entitlements/tier`, `/v1/quota/release`). |
-| `VAULT_BOOTSTRAP_TOKEN` | Required if using `/setup` without `ADMIN_API_TOKEN` | Random secret (min 16 chars) required on `POST /api/setup/claim` via `X-Setup-Bootstrap-Token` or `Authorization: Bearer`. |
-| `TRUST_PROXY` | If behind proxy | Set `true` **only** when behind a single trusted reverse proxy that appends client IP to `X-Forwarded-For`. |
-| `STRIPE_SECRET_KEY` | For payments | Live/test Stripe secret key. |
-| `STRIPE_WEBHOOK_SECRET` | For payments | Stripe webhook signing secret (`whsec_...`). |
-| `STRIPE_PRICE_PRO` / `STRIPE_PRICE_ULTRA` | For subscriptions | Server-side recurring Price IDs from Stripe Dashboard. |
-| `DUFFEL_ACCESS_TOKEN` | For flights | Live/test Duffel token. |
-| `DUFFEL_WEBHOOK_SECRET` | Optional | Duffel webhook signing secret. |
-| `GEMINI_API_KEY` | For `/v1/ai/intent` & council | Server-side Gemini key. |
+| `AUTH_TOKEN_SECRET` | Yes (for `nt1.*`) | Random secret, minimum 32 characters. |
+| `AUTH_TOKEN_SECRET_PREVIOUS` | Optional | Previous secret accepted during zero-downtime rotation. |
+| `ADMIN_API_TOKEN` | Recommended | Protects admin routes (`/retry-issue`, `/v1/entitlements/tier`, `/v1/quota/release`). |
+| `VAULT_BOOTSTRAP_TOKEN` | If using `/setup` | Random secret (min 16 chars) for one-time `POST /api/setup/claim`. |
+| `TRUST_PROXY` | Yes on PaaS | Set `true` behind Render, Fly.io, or Railway ingress proxies. |
+| `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` | For payments | Stripe API key & webhook signing secret (`whsec_...`). |
+| `STRIPE_PRICE_PRO` / `STRIPE_PRICE_ULTRA` | For subscriptions | Server-side recurring Price IDs. |
+| `DUFFEL_ACCESS_TOKEN` / `DUFFEL_WEBHOOK_SECRET` | For flights | Live/test Duffel credentials. |
+| `GEMINI_API_KEY` | Optional | Only for server-side `/v1/ai/intent` & `/v1/ai/council` (Android AI uses Firebase directly). |
 
-## 2. Reverse Proxy & HTTPS
+---
 
-- Bind Node.js to `HOST=127.0.0.1` and `PORT=8080`.
-- Terminate TLS 1.2+ at Caddy/Nginx and proxy requests to `http://127.0.0.1:8080`.
-- Set `TRUST_PROXY=true` only when the proxy is the sole ingress on port 80/443.
-- Do **not** expose port `8080` directly to the public internet.
-- Restrict `/setup` and `/api/setup/*` at the reverse proxy to operator IPs or SSH port-forwarding where possible.
+## Note on Serverless Hosts (Vercel / Cloud Run)
 
-## 3. Initial Vault Claim (When Using Encrypted Setup UI)
+Because this backend uses single-instance atomic JSON files for orders, webhooks, and daily quotas:
+- **Prefer Render, Fly.io, or Railway** (with a persistent disk mounted at `/app/data`).
+- Avoid ephemeral-only serverless storage (like Vercel `/tmp` or stateless Cloud Run) for **real paid flight orders or Stripe webhooks** until `store.mjs` and `quota.mjs` are migrated to a transactional database (Cloud Firestore or PostgreSQL).
 
-1. Generate a bootstrap secret: `openssl rand -base64 24`.
-2. Export it as `VAULT_BOOTSTRAP_TOKEN` (or mount `/run/secrets/VAULT_BOOTSTRAP_TOKEN`).
-3. Call `POST /api/setup/claim` with header `X-Setup-Bootstrap-Token: <token>` and JSON `{"passphrase":"<strong passphrase>"}`.
-4. After claiming, remove or rotate `VAULT_BOOTSTRAP_TOKEN`. Subsequent claims are permanently blocked (`409 Conflict`).
+---
 
-## 4. Stripe Webhooks
+## Stripe Webhook Setup
 
-Configure your Stripe webhook endpoint as `https://<your-domain>/v1/webhooks/stripe` with events:
+Configure `https://<your-host>/v1/webhooks/stripe` with events:
 - `checkout.session.completed`
 - `checkout.session.async_payment_succeeded`
 - `checkout.session.async_payment_failed`
@@ -51,32 +106,15 @@ Configure your Stripe webhook endpoint as `https://<your-domain>/v1/webhooks/str
 - `customer.subscription.deleted`
 - `invoice.payment_failed`
 
-If a signed flight checkout webhook arrives before its order record finishes persisting, the backend returns **HTTP 503** so Stripe automatically retries instead of discarding the event.
+If a signed flight webhook arrives before its order finishes persisting, the backend returns **HTTP 503** so Stripe automatically retries.
 
-## 5. Graceful Shutdown & Persistence
+---
 
-The server listens for `SIGTERM` and `SIGINT`, flushes both `neon-flight-store.json` and `neon-quota-store.json` atomically to `ORDER_STORE_DIR`, stops accepting new connections, and waits up to 10 seconds before forcing exit.
+## Verification Checklist
 
-### Backup & Recovery
-- Schedule daily encrypted snapshots of `ORDER_STORE_DIR` (block volume snapshots or `restic`/`rclone` to Object Storage).
-- Never run multiple Node.js instances against the same JSON file directory.
-
-## 6. Multi-Instance Database Migration Plan (Future Phase)
-
-Single-instance atomic JSON files are safe for one Oracle VM process with persistent storage. Before horizontally scaling to multiple instances, migrate `store.mjs` and `quota.mjs` to a managed transactional database (PostgreSQL with row-level locks or Cloud Firestore transactions):
-1. Deploy schema tables: `orders`, `webhook_events`, `quota_accounts`, `quota_requests`, `revoked_jtis`, and `subscriptions`.
-2. Dual-write behind a feature flag for 48 hours and compare counts/checksums.
-3. Flip reads to the database while keeping encrypted JSON backups for rollback.
-4. Keep the rollback flag ready to revert reads to the snapshot within 5 minutes if error rates spike.
-
-No paid database service is provisioned automatically. Provisioning requires explicit operator approval.
-
-## 7. Verification Checklist
-
-Run before enabling live traffic:
 ```bash
 node --test backend/test/backend.test.mjs
-curl -fsS https://<your-domain>/v1/status
+curl -fsS https://<your-host>/v1/status
 ```
 Confirm in `/v1/status`:
 - `auth.clientAuthRequired === true`
@@ -85,3 +123,5 @@ Confirm in `/v1/status`:
 - `freePlan.quotaStoreEnabled === true`
 - `auth.firebaseAuthConfigured === true` (or `perUserSessionsReady === true`)
 - `auth.adminAuthConfigured === true`
+
+Then paste `https://<your-host>` into Neon-AI → **Controls → Backend** and tap **Test & Connect**.

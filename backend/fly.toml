@@ -1,0 +1,43 @@
+# Fly.io config for Neon-AI backend (replaces Oracle Cloud VM — automatic HTTPS + persistent volume).
+# Quick start from /backend:
+#   fly launch --no-deploy --copy-config
+#   fly volumes create neon_data --size 1 --region sjc
+#   fly secrets set PUBLIC_BASE_URL=https://<app>.fly.dev AUTH_TOKEN_SECRET=... ADMIN_API_TOKEN=... VAULT_BOOTSTRAP_TOKEN=...
+#   fly deploy
+
+app = "neon-ai-backend"
+primary_region = "sjc"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+  HOST = "0.0.0.0"
+  PORT = "8080"
+  ORDER_STORE_DIR = "/app/data"
+  TRUST_PROXY = "true"
+  REQUIRE_CLIENT_AUTH = "true"
+
+[[mounts]]
+  source = "neon_data"
+  destination = "/app/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ["app"]
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
