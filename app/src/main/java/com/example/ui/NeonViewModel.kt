@@ -3,9 +3,11 @@ package com.example.ui
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Base64
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import java.io.ByteArrayOutputStream
 import com.example.agent.AgentGeneratedMessage
 import com.example.agent.AgentIntentClient
 import com.example.agent.AgentRun
@@ -14,9 +16,13 @@ import com.example.agent.AgentRunnerDelegate
 import com.example.ai.AiCouncilClient
 import com.example.ai.AiCouncilUiState
 import com.example.ai.AttachedDocument
+import com.example.ai.BackendChatAttachment
+import com.example.ai.BackendChatHistoryTurn
+import com.example.ai.BackendChatResult
 import com.example.ai.DocumentAttachmentReader
 import com.example.ai.DocumentReadResult
 import com.example.ai.NeonAiEngine
+import com.example.ai.NeonBackendAiClient
 import com.example.ai.TriModelPipeline
 import com.example.ai.decodeScaledBitmap
 import com.example.auth.BackendSessionExchangeClient
@@ -134,6 +140,11 @@ class NeonViewModel(
         accountIdProvider = { this@NeonViewModel.quotaDelegate.currentAccountId() }
     )
     private val agentIntentClient: AgentIntentClient = agentIntentClient ?: AgentIntentClient(
+        baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
+        authTokenProvider = { backendConnectionManager.currentAuthToken() },
+        accountIdProvider = { this@NeonViewModel.quotaDelegate.currentAccountId() }
+    )
+    private val backendAiClient: NeonBackendAiClient = NeonBackendAiClient(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
         authTokenProvider = { backendConnectionManager.currentAuthToken() },
         accountIdProvider = { this@NeonViewModel.quotaDelegate.currentAccountId() }
@@ -632,6 +643,7 @@ class NeonViewModel(
 
     fun startSubscriptionCheckout(
         tier: NeonMembershipTier,
+        provider: String = "google_play",
         onReady: (SubscriptionCheckoutSession) -> Unit,
         onError: (String) -> Unit
     ) {
@@ -639,9 +651,43 @@ class NeonViewModel(
         viewModelScope.launch {
             _subscriptionCheckoutBusy.value = true
             try {
-                when (val outcome = subscriptionBillingClient.createCheckoutSession(tier)) {
+                when (val outcome = subscriptionBillingClient.createCheckoutSession(tier = tier, provider = provider)) {
                     is SubscriptionCheckoutOutcome.Success -> onReady(outcome.session)
                     is SubscriptionCheckoutOutcome.Error -> onError(outcome.message)
+                }
+            } finally {
+                _subscriptionCheckoutBusy.value = false
+            }
+        }
+    }
+
+    fun verifyGooglePlayPurchase(
+        purchaseToken: String,
+        packageName: String,
+        onComplete: (shouldAcknowledge: Boolean, message: String) -> Unit
+    ) {
+        viewModelScope.launch {
+            _subscriptionCheckoutBusy.value = true
+            try {
+                when (
+                    val outcome = subscriptionBillingClient.verifyGooglePlayPurchase(
+                        purchaseToken = purchaseToken,
+                        packageName = packageName
+                    )
+                ) {
+                    is com.example.commerce.GooglePlayVerifyOutcome.Success -> {
+                        _membershipTier.value = outcome.tier
+                        quotaDelegate.syncFromServer()
+                        val msg = if (outcome.verified) {
+                            "${outcome.tier.name} subscription verified via Google Play."
+                        } else {
+                            "Subscription status updated: ${outcome.subscriptionStatus.ifBlank { outcome.tier.name }}"
+                        }
+                        onComplete(outcome.verified, msg)
+                    }
+                    is com.example.commerce.GooglePlayVerifyOutcome.Error -> {
+                        onComplete(false, outcome.message)
+                    }
                 }
             } finally {
                 _subscriptionCheckoutBusy.value = false
@@ -1152,6 +1198,105 @@ class NeonViewModel(
             var quotaReserved = false
             var completed = false
             try {
+                // Route text, image, and PDF chats (<=4 MB) through the authenticated backend proxy
+                // when ready so quota reservation, commit, and refund are strictly server-enforced.
+                val hasAttachment = imageBitmap != null || pdfBytes != null
+                val encodedAttachment = if (backendAiClient.isReady && hasAttachment) {
+                    encodeBackendAttachment(imageBitmap, pdfBytes)
+                } else {
+                    null
+                }
+                if (backendAiClient.isReady && (!hasAttachment || encodedAttachment != null)) {
+                    val startMs = System.currentTimeMillis()
+                    _chatStreamState.value = ChatStreamState.Connecting(
+                        targetEngine = initialEngine,
+                        pipelineStage = PipelineStage.PARAPHRASING
+                    )
+                    val historyTurns = modelHistory.toList().mapNotNull { content ->
+                        val text = content.parts
+                            .filterIsInstance<com.google.firebase.ai.type.TextPart>()
+                            .joinToString("\n") { it.text }
+                            .trim()
+                        if (text.isEmpty()) null
+                        else BackendChatHistoryTurn(
+                            role = if (content.role == "model") "model" else "user",
+                            text = text
+                        )
+                    }
+                    when (val proxyResult = backendAiClient.generateReply(
+                        prompt = contextualPrompt,
+                        systemInstruction = activePersona.systemInstruction,
+                        history = historyTurns,
+                        module = "chat",
+                        requestId = requestId,
+                        attachment = encodedAttachment
+                    )) {
+                        is BackendChatResult.Success -> {
+                            proxyResult.quota?.let { snap ->
+                                syncQuotaMirrors(quotaDelegate.applyServerSnapshot(snap, requestId))
+                            }
+                            completed = true
+                            val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                            appendConversationTurn(
+                                userText = effectivePrompt,
+                                modelText = proxyResult.text,
+                                imageBitmap = imageBitmap
+                            )
+                            _messages.value = _messages.value + ChatMessage(
+                                id = UUID.randomUUID().toString(),
+                                isUser = false,
+                                text = proxyResult.text,
+                                engineUsed = initialEngine,
+                                fallbackTriggered = false,
+                                fallbackReason = null,
+                                latencyMs = elapsedMs,
+                                timestampLabel = currentTimestamp(),
+                                pipelineTrace = null
+                            )
+                            _chatStreamState.value = ChatStreamState.Idle
+                            _lastFailedPrompt.value = null
+                            return@launch
+                        }
+
+                        is BackendChatResult.QuotaExceeded -> {
+                            proxyResult.quota?.let { snap ->
+                                syncQuotaMirrors(quotaDelegate.applyServerSnapshot(snap))
+                            }
+                            if (!isRetry) {
+                                _messages.value = _messages.value.filterNot { it.id == optimisticMsgId }
+                            }
+                            _chatStreamState.value = ChatStreamState.Error(
+                                message = proxyResult.message,
+                                canRetry = false
+                            )
+                            return@launch
+                        }
+
+                        is BackendChatResult.AuthRejected -> {
+                            if (!isRetry) {
+                                _messages.value = _messages.value.filterNot { it.id == optimisticMsgId }
+                            }
+                            _chatStreamState.value = ChatStreamState.Error(
+                                message = proxyResult.message,
+                                canRetry = false
+                            )
+                            return@launch
+                        }
+
+                        is BackendChatResult.Failure -> {
+                            _chatStreamState.value = ChatStreamState.Error(
+                                message = proxyResult.message,
+                                canRetry = true
+                            )
+                            return@launch
+                        }
+
+                        is BackendChatResult.NotConfigured -> {
+                            // Server has no GEMINI_API_KEY configured; fall back to cooperative flow below.
+                        }
+                    }
+                }
+
                 val denyMessage = authorizeSharedAiRequest("chat", requestId)
                 if (denyMessage != null) {
                     if (!isRetry) {
@@ -1982,10 +2127,66 @@ class NeonViewModel(
         )
     }
 
+    suspend fun proxyCoachChat(
+        prompt: String,
+        systemInstruction: String,
+        history: List<BackendChatHistoryTurn>,
+        requestId: String
+    ): BackendChatResult {
+        if (!backendAiClient.isReady) return BackendChatResult.NotConfigured
+        val result = backendAiClient.generateReply(
+            prompt = prompt,
+            systemInstruction = systemInstruction,
+            history = history,
+            module = "football_coach",
+            requestId = requestId
+        )
+        when (result) {
+            is BackendChatResult.Success -> result.quota?.let { snap ->
+                syncQuotaMirrors(quotaDelegate.applyServerSnapshot(snap, requestId))
+            }
+            is BackendChatResult.QuotaExceeded -> result.quota?.let { snap ->
+                syncQuotaMirrors(quotaDelegate.applyServerSnapshot(snap))
+            }
+            else -> Unit
+        }
+        return result
+    }
+
+    private fun encodeBackendAttachment(
+        imageBitmap: Bitmap?,
+        pdfBytes: ByteArray?
+    ): BackendChatAttachment? {
+        if (pdfBytes != null && pdfBytes.isNotEmpty()) {
+            if (pdfBytes.size > MAX_BACKEND_ATTACHMENT_BYTES) return null
+            return BackendChatAttachment(
+                mimeType = "application/pdf",
+                dataBase64 = Base64.encodeToString(pdfBytes, Base64.NO_WRAP)
+            )
+        }
+        if (imageBitmap != null) {
+            val stream = ByteArrayOutputStream()
+            imageBitmap.compress(Bitmap.CompressFormat.JPEG, 82, stream)
+            var bytes = stream.toByteArray()
+            if (bytes.size > MAX_BACKEND_ATTACHMENT_BYTES) {
+                stream.reset()
+                imageBitmap.compress(Bitmap.CompressFormat.JPEG, 60, stream)
+                bytes = stream.toByteArray()
+            }
+            if (bytes.isEmpty() || bytes.size > MAX_BACKEND_ATTACHMENT_BYTES) return null
+            return BackendChatAttachment(
+                mimeType = "image/jpeg",
+                dataBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            )
+        }
+        return null
+    }
+
     private fun currentTimestamp(): String = timeFormat.format(Date())
 
     companion object {
         private const val MAX_CHAT_HISTORY_ENTRIES = 24
+        private const val MAX_BACKEND_ATTACHMENT_BYTES = 4 * 1024 * 1024
         private const val CONTEXT_BOUNDARY_MARKER = "USER MESSAGE:"
     }
 }

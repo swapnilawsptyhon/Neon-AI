@@ -3,15 +3,16 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Production HTTPS backend proxy for Neon AI live flight booking (Duffel + Stripe Checkout) and 5-platform AI Council orchestration.",
+  "description": "Production HTTPS backend proxy for Neon AI live flight booking (Duffel + PayPal Checkout default, optional Stripe), ACID SQLite storage, and 5-platform AI Council orchestration.",
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
-    "start": "node src/server.mjs",
-    "dev": "node --watch src/server.mjs",
+    "start": "node --disable-warning=ExperimentalWarning src/server.mjs",
+    "dev": "node --disable-warning=ExperimentalWarning --watch src/server.mjs",
     "setup": "node src/setupCli.mjs",
-    "test": "node --test",
-    "smoke:live": "node scripts/smoke-live.mjs"
+    "test": "node --disable-warning=ExperimentalWarning --test",
+    "smoke:live": "node scripts/smoke-live.mjs",
+    "backup": "node --disable-warning=ExperimentalWarning scripts/backup-store.mjs"
   }
 }

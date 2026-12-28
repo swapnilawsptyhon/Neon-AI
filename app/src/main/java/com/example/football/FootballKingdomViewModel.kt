@@ -3,6 +3,8 @@ package com.example.football
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.BackendChatHistoryTurn
+import com.example.ai.BackendChatResult
 import com.example.ai.NeonAiEngine
 import com.example.football.ui.FootballFeedMode
 import com.example.model.NeonMembershipTier
@@ -34,6 +36,7 @@ class FootballKingdomViewModel(
     private var matchEventsJob: Job? = null
     private var authorizeQuotaHook: (suspend (requestId: String) -> String?)? = null
     private var releaseQuotaHook: (suspend (requestId: String) -> Unit)? = null
+    private var proxyCoachHook: (suspend (prompt: String, systemInstruction: String, history: List<BackendChatHistoryTurn>, requestId: String) -> BackendChatResult)? = null
 
     private val _selectedCompetition = MutableStateFlow("PL")
     val selectedCompetition: StateFlow<String> = _selectedCompetition.asStateFlow()
@@ -91,6 +94,17 @@ class FootballKingdomViewModel(
     ) {
         authorizeQuotaHook = authorize
         releaseQuotaHook = release
+    }
+
+    fun attachProxyCoachHook(
+        proxy: suspend (
+            prompt: String,
+            systemInstruction: String,
+            history: List<BackendChatHistoryTurn>,
+            requestId: String
+        ) -> BackendChatResult
+    ) {
+        proxyCoachHook = proxy
     }
 
     fun selectCompetition(code: String) {
@@ -405,6 +419,66 @@ class FootballKingdomViewModel(
             var quotaReserved = false
             var completed = false
             try {
+                val prompt = FootballKingdomEngine.buildCoachContextPrompt(progress, clean, preferences)
+                val coachTurns = _coachMessages.value
+                    .filter { it.id != "coach_welcome" }
+                    .takeLast(12)
+                    .map { msg ->
+                        BackendChatHistoryTurn(
+                            role = if (msg.isUser) "user" else "model",
+                            text = msg.text
+                        )
+                    }
+                val proxy = proxyCoachHook
+                if (proxy != null) {
+                    val userMsg = CoachChatMessage(
+                        id = "u_${UUID.randomUUID().toString().take(8)}",
+                        isUser = true,
+                        text = clean
+                    )
+                    val previousMessages = _coachMessages.value
+                    _coachMessages.value = previousMessages + userMsg
+                    when (val proxyResult = proxy(
+                        prompt,
+                        NeonPersona.SOCCER.systemInstruction,
+                        coachTurns,
+                        requestId
+                    )) {
+                        is BackendChatResult.Success -> {
+                            completed = true
+                            _coachMessages.value = _coachMessages.value + CoachChatMessage(
+                                id = "c_${UUID.randomUUID().toString().take(8)}",
+                                isUser = false,
+                                text = proxyResult.text.trim(),
+                                engineLabel = proxyResult.model
+                            )
+                            _coachState.value = CoachUiState.Idle
+                            return@launch
+                        }
+
+                        is BackendChatResult.QuotaExceeded -> {
+                            _coachMessages.value = previousMessages
+                            _coachState.value = CoachUiState.Error(proxyResult.message)
+                            return@launch
+                        }
+
+                        is BackendChatResult.AuthRejected -> {
+                            _coachMessages.value = previousMessages
+                            _coachState.value = CoachUiState.Error(proxyResult.message)
+                            return@launch
+                        }
+
+                        is BackendChatResult.Failure -> {
+                            _coachState.value = CoachUiState.Error(proxyResult.message)
+                            return@launch
+                        }
+
+                        is BackendChatResult.NotConfigured -> {
+                            _coachMessages.value = previousMessages
+                        }
+                    }
+                }
+
                 val denyMessage = authorizeQuotaHook?.invoke(requestId)
                 if (denyMessage != null) {
                     _coachState.value = CoachUiState.Error(denyMessage)
@@ -420,7 +494,6 @@ class FootballKingdomViewModel(
                 )
                 _coachMessages.value = _coachMessages.value + userMsg
 
-                val prompt = FootballKingdomEngine.buildCoachContextPrompt(progress, clean, preferences)
                 val result = aiEngine.streamChatTurn(
                     history = priorHistory,
                     userText = prompt,

@@ -166,7 +166,7 @@ fun CardsWalletScreen(
                                 )
                             }
                             Text(
-                                text = "For your security, production builds do not collect raw card numbers or CVCs inside the app. All flight bookings and paid memberships use Stripe Hosted Checkout.",
+                                text = "For your security, production builds do not collect raw card numbers or CVCs and use no third-party payment processors. Memberships use first-party Google Play Billing, and real flights check out directly on the airline's official HTTPS site.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = StarlightWhite
                             )
@@ -334,7 +334,7 @@ fun CardsWalletScreen(
                             )
                         }
                         Text(
-                            text = "Demo format validator only — does not charge cards or unlock paid memberships. Live bookings and subscriptions use Stripe Hosted Checkout.",
+                            text = "Demo format validator only — does not charge cards or unlock paid memberships. Live bookings and subscriptions use PayPal Checkout (sign in & pay) or optional Stripe Hosted Checkout.",
                             style = MaterialTheme.typography.labelSmall,
                             color = NeonAmber
                         )

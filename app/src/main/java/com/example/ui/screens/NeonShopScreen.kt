@@ -150,7 +150,9 @@ fun NeonShopScreen(
     onDismissLiveCheckoutState: () -> Unit = {},
     hasBackendSession: Boolean = false,
     isStartingSubscription: Boolean = false,
-    onStartSubscriptionCheckout: (NeonMembershipTier) -> Unit = {},
+    playBillingState: com.example.commerce.PlayBillingUiState = com.example.commerce.PlayBillingUiState.Idle,
+    onLaunchGooglePlaySubscription: (NeonMembershipTier) -> Unit = {},
+    onRestoreGooglePlayPurchases: () -> Unit = {},
     onOpenAccountSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -235,72 +237,110 @@ fun NeonShopScreen(
                         )
                     }
 
-                    if (isLiveFlightBackendConfigured) {
-                        item(key = "stripe_subscription_card") {
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = CyberSurfaceElevated.copy(alpha = 0.94f),
-                                border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.5f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("stripe_subscription_upgrade_card")
+                    item(key = "subscription_checkout_card") {
+                        val readyOffers = (playBillingState as? com.example.commerce.PlayBillingUiState.Ready)?.offers.orEmpty()
+                        val proPrice = readyOffers[NeonMembershipTier.PRO]?.formattedPrice.orEmpty()
+                        val ultraPrice = readyOffers[NeonMembershipTier.ULTRA]?.formattedPrice.orEmpty()
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = CyberSurfaceElevated.copy(alpha = 0.94f),
+                            border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("google_play_subscription_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                Text(
+                                    text = "MEMBERSHIP • GOOGLE PLAY BILLING",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = NeonMint
+                                )
+                                Text(
+                                    text = when {
+                                        !hasBackendSession ->
+                                            "First-party Google Play Billing only — no third-party payment processors. Sign in with Google to link your verified subscription."
+                                        playBillingState is com.example.commerce.PlayBillingUiState.Connecting ->
+                                            "Connecting to Google Play Billing..."
+                                        playBillingState is com.example.commerce.PlayBillingUiState.Unavailable ->
+                                            playBillingState.reason
+                                        !isLiveFlightBackendConfigured ->
+                                            "Connect your HTTPS backend in Controls → Backend to verify Google Play purchases server-side."
+                                        else ->
+                                            "Pay directly with your Google Play account. Your plan unlocks automatically once the server verifies your purchase receipt."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MistSlate
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text(
-                                        text = "LIVE MEMBERSHIP • STRIPE CHECKOUT",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = NeonMint
-                                    )
-                                    Text(
-                                        text = if (hasBackendSession) {
-                                            "Verified account connected. Paid upgrades activate automatically once Stripe confirms your subscription."
-                                        } else {
-                                            "Sign in with Google in Backend Settings to link live PRO or ULTRA subscriptions to your account."
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MistSlate
-                                    )
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        if (hasBackendSession) {
-                                            Button(
-                                                onClick = { onStartSubscriptionCheckout(NeonMembershipTier.PRO) },
-                                                enabled = !isStartingSubscription && membershipTier == NeonMembershipTier.FREE,
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(48.dp)
-                                                    .testTag("stripe_subscribe_pro_button")
-                                            ) {
-                                                Text(if (membershipTier == NeonMembershipTier.PRO) "PRO Active" else "Upgrade PRO")
-                                            }
-                                            OutlinedButton(
-                                                onClick = { onStartSubscriptionCheckout(NeonMembershipTier.ULTRA) },
-                                                enabled = !isStartingSubscription && membershipTier != NeonMembershipTier.ULTRA,
-                                                border = BorderStroke(1.dp, NeonCyan),
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(48.dp)
-                                                    .testTag("stripe_subscribe_ultra_button")
-                                            ) {
-                                                Text(if (membershipTier == NeonMembershipTier.ULTRA) "ULTRA Active" else "Upgrade ULTRA", color = NeonCyan)
-                                            }
-                                        } else {
-                                            OutlinedButton(
-                                                onClick = onOpenAccountSettings,
-                                                border = BorderStroke(1.dp, NeonCyan),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(48.dp)
-                                                    .testTag("shop_open_account_settings_button")
-                                            ) {
-                                                Text("Sign in with Google", color = NeonCyan)
-                                            }
+                                    if (hasBackendSession) {
+                                        Button(
+                                            onClick = { onLaunchGooglePlaySubscription(NeonMembershipTier.PRO) },
+                                            enabled = !isStartingSubscription &&
+                                                membershipTier == NeonMembershipTier.FREE &&
+                                                readyOffers.containsKey(NeonMembershipTier.PRO),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("google_play_subscribe_pro_button")
+                                        ) {
+                                            Text(
+                                                when {
+                                                    membershipTier == NeonMembershipTier.PRO -> "PRO Active"
+                                                    proPrice.isNotEmpty() -> "PRO • $proPrice"
+                                                    else -> "Upgrade PRO"
+                                                }
+                                            )
                                         }
+                                        OutlinedButton(
+                                            onClick = { onLaunchGooglePlaySubscription(NeonMembershipTier.ULTRA) },
+                                            enabled = !isStartingSubscription &&
+                                                membershipTier != NeonMembershipTier.ULTRA &&
+                                                readyOffers.containsKey(NeonMembershipTier.ULTRA),
+                                            border = BorderStroke(1.dp, NeonCyan),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("google_play_subscribe_ultra_button")
+                                        ) {
+                                            Text(
+                                                when {
+                                                    membershipTier == NeonMembershipTier.ULTRA -> "ULTRA Active"
+                                                    ultraPrice.isNotEmpty() -> "ULTRA • $ultraPrice"
+                                                    else -> "Upgrade ULTRA"
+                                                },
+                                                color = NeonCyan
+                                            )
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = onOpenAccountSettings,
+                                            border = BorderStroke(1.dp, NeonCyan),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(48.dp)
+                                                .testTag("shop_open_account_settings_button")
+                                        ) {
+                                            Text("Sign in with Google", color = NeonCyan)
+                                        }
+                                    }
+                                }
+                                if (hasBackendSession) {
+                                    OutlinedButton(
+                                        onClick = onRestoreGooglePlayPurchases,
+                                        enabled = !isStartingSubscription,
+                                        border = BorderStroke(1.dp, SubtleOutline),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("google_play_restore_button")
+                                    ) {
+                                        Text("Restore Google Play Purchases", color = StarlightWhite)
                                     }
                                 }
                             }

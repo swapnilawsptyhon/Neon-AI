@@ -38,3 +38,5 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
       - name: Run Android debug unit tests
         run: ./gradlew :app:testDebugUnitTest --console=plain
+      - name: Verify Android release R8 build
+        run: ./gradlew :app:minifyReleaseWithR8 --console=plain

@@ -1,0 +1,171 @@
+name: Integration Sandbox Checks
+
+# Manual workflow for live sandbox verification once external credentials are configured in GitHub Secrets.
+# Never runs on PRs or commits with untrusted code, and never uses live production payment/booking keys.
+on:
+  workflow_dispatch:
+    inputs:
+      run_paypal_sandbox:
+        description: 'Run PayPal sandbox OAuth2 connectivity check'
+        required: false
+        type: boolean
+        default: true
+      run_stripe_sandbox:
+        description: 'Run Stripe test-mode connectivity check'
+        required: false
+        type: boolean
+        default: true
+      run_duffel_sandbox:
+        description: 'Run Duffel test-mode connectivity check'
+        required: false
+        type: boolean
+        default: true
+      run_gemini_proxy_check:
+        description: 'Run backend /v1/ai/chat check against staging URL'
+        required: false
+        type: boolean
+        default: false
+      run_fingerprint_check:
+        description: 'Verify Android release SHA-1/SHA-256 against google-services.json'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  sqlite_and_mock_suite:
+    name: Backend ACID SQLite, Stripe Mock & 20-Question Quota
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run full backend test suite
+        run: node --disable-warning=ExperimentalWarning --test backend/test/backend.test.mjs
+      - name: Verify SQLite online backup/verify/restore CLI
+        run: |
+          TMP_DIR="$(mktemp -d)"
+          node --disable-warning=ExperimentalWarning -e '
+            import("./backend/src/sqliteDb.mjs").then(({ openSqliteDb }) => {
+              const handle = openSqliteDb({ persistDir: process.argv[1] });
+              const check = handle.integrityCheck();
+              if (!check.ok) process.exit(1);
+              handle.close();
+            });
+          ' "${TMP_DIR}"
+          node --disable-warning=ExperimentalWarning backend/scripts/backup-store.mjs backup "${TMP_DIR}" "${TMP_DIR}/backup.db"
+          node --disable-warning=ExperimentalWarning backend/scripts/backup-store.mjs verify "${TMP_DIR}/backup.db"
+          mkdir -p "${TMP_DIR}/restored"
+          node --disable-warning=ExperimentalWarning backend/scripts/backup-store.mjs restore "${TMP_DIR}/backup.db" "${TMP_DIR}/restored"
+          node --disable-warning=ExperimentalWarning backend/scripts/backup-store.mjs verify "${TMP_DIR}/restored/neon-ai.db"
+          rm -rf "${TMP_DIR}"
+
+  sandbox_live_checks:
+    name: External Sandbox Checks (Gated Secrets)
+    needs: sqlite_and_mock_suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check backend staging health & smoke test
+        if: ${{ inputs.run_gemini_proxy_check }}
+        env:
+          BACKEND_STAGING_URL: ${{ secrets.BACKEND_STAGING_URL }}
+          BACKEND_CLIENT_TOKEN: ${{ secrets.BACKEND_CLIENT_TOKEN }}
+        run: |
+          if [ -z "${BACKEND_STAGING_URL}" ]; then
+            echo "Skipping staging smoke check: BACKEND_STAGING_URL secret not configured."
+            exit 0
+          fi
+          node backend/scripts/smoke-live.mjs --url "${BACKEND_STAGING_URL}"
+
+      - name: Check PayPal sandbox credentials (read-only OAuth2 token)
+        if: ${{ inputs.run_paypal_sandbox }}
+        env:
+          PAYPAL_CLIENT_ID: ${{ secrets.PAYPAL_SANDBOX_CLIENT_ID }}
+          PAYPAL_CLIENT_SECRET: ${{ secrets.PAYPAL_SANDBOX_CLIENT_SECRET }}
+        run: |
+          if [ -z "${PAYPAL_CLIENT_ID}" ] || [ -z "${PAYPAL_CLIENT_SECRET}" ]; then
+            echo "Skipping PayPal sandbox check: PAYPAL_SANDBOX_CLIENT_ID/SECRET secrets not configured."
+            exit 0
+          fi
+          node -e '
+            const id = process.env.PAYPAL_CLIENT_ID || "";
+            const secret = process.env.PAYPAL_CLIENT_SECRET || "";
+            const auth = Buffer.from(id + ":" + secret).toString("base64");
+            fetch("https://api-m.sandbox.paypal.com/v1/oauth2/token", {
+              method: "POST",
+              headers: {
+                Authorization: "Basic " + auth,
+                "Content-Type": "application/x-www-form-urlencoded"
+              },
+              body: "grant_type=client_credentials"
+            }).then(r => {
+              console.log("PayPal sandbox OAuth2 HTTP status:", r.status);
+              if (!r.ok) process.exit(1);
+            });
+          '
+
+      - name: Check Stripe test-mode key validity (read-only)
+        if: ${{ inputs.run_stripe_sandbox }}
+        env:
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_TEST_SECRET_KEY }}
+        run: |
+          if [ -z "${STRIPE_SECRET_KEY}" ]; then
+            echo "Skipping Stripe sandbox check: STRIPE_TEST_SECRET_KEY secret not configured."
+            exit 0
+          fi
+          node -e '
+            const key = process.env.STRIPE_SECRET_KEY || "";
+            if (!key.startsWith("sk_test_")) {
+              console.error("Refusing to run sandbox check with a non-test Stripe key.");
+              process.exit(1);
+            }
+            fetch("https://api.stripe.com/v1/prices?limit=1", {
+              headers: { Authorization: "Bearer " + key }
+            }).then(r => {
+              console.log("Stripe test-mode HTTP status:", r.status);
+              if (!r.ok) process.exit(1);
+            });
+          '
+
+      - name: Check Duffel test-mode key validity (read-only)
+        if: ${{ inputs.run_duffel_sandbox }}
+        env:
+          DUFFEL_ACCESS_TOKEN: ${{ secrets.DUFFEL_TEST_ACCESS_TOKEN }}
+        run: |
+          if [ -z "${DUFFEL_ACCESS_TOKEN}" ]; then
+            echo "Skipping Duffel sandbox check: DUFFEL_TEST_ACCESS_TOKEN secret not configured."
+            exit 0
+          fi
+          node -e '
+            const key = process.env.DUFFEL_ACCESS_TOKEN || "";
+            if (!key.startsWith("duffel_test_")) {
+              console.error("Refusing to run sandbox check with a non-test Duffel token.");
+              process.exit(1);
+            }
+            fetch("https://api.duffel.com/air/airlines?limit=1", {
+              headers: {
+                Authorization: "Bearer " + key,
+                "Duffel-Version": "v2"
+              }
+            }).then(r => {
+              console.log("Duffel test-mode HTTP status:", r.status);
+              if (!r.ok) process.exit(1);
+            });
+          '
+
+      - name: Verify Android release keystore SHA-1/SHA-256
+        if: ${{ inputs.run_fingerprint_check }}
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+        run: |
+          KEYSTORE_FILE="$(mktemp)"
+          trap 'rm -f "${KEYSTORE_FILE}"' EXIT
+          echo "${RELEASE_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_FILE}"
+          RELEASE_KEYSTORE_PATH="${KEYSTORE_FILE}" bash scripts/verify-release-fingerprints.sh

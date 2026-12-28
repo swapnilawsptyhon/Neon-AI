@@ -53,6 +53,8 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ai.BackendChatHistoryTurn
+import com.example.ai.BackendChatResult
 import com.example.football.CoachChatMessage
 import com.example.football.CoachUiState
 import com.example.football.FootballDataClient
@@ -81,14 +83,23 @@ fun FootballKingdomScreen(
     onOpenBackendSettings: () -> Unit = {},
     quotaState: NeonQuotaState? = null,
     onAuthorizeCoachRequest: (suspend (requestId: String) -> String?)? = null,
-    onReleaseCoachRequest: (suspend (requestId: String) -> Unit)? = null
+    onReleaseCoachRequest: (suspend (requestId: String) -> Unit)? = null,
+    onProxyCoachRequest: (suspend (prompt: String, systemInstruction: String, history: List<BackendChatHistoryTurn>, requestId: String) -> BackendChatResult)? = null
 ) {
     val context = LocalContext.current
-    LaunchedEffect(context, initialTab, footballDataClient, onAuthorizeCoachRequest, onReleaseCoachRequest) {
+    LaunchedEffect(
+        context,
+        initialTab,
+        footballDataClient,
+        onAuthorizeCoachRequest,
+        onReleaseCoachRequest,
+        onProxyCoachRequest
+    ) {
         footballDataClient?.let { viewModel.attachFootballDataClient(it) }
         if (onAuthorizeCoachRequest != null && onReleaseCoachRequest != null) {
             viewModel.attachQuotaHooks(onAuthorizeCoachRequest, onReleaseCoachRequest)
         }
+        onProxyCoachRequest?.let { viewModel.attachProxyCoachHook(it) }
         viewModel.attachStorage(context)
         initialTab?.let { viewModel.selectTab(it) }
     }

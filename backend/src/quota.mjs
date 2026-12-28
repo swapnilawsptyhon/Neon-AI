@@ -394,7 +394,8 @@ export function createQuotaStore({
   }
 
   function setEntitlement({
-    rawSubject,
+    rawSubject = '',
+    accountKey = '',
     tier,
     subscriptionId = '',
     subscriptionStatus = 'active',
@@ -404,7 +405,33 @@ export function createQuotaStore({
     if (!normalizedTier) {
       return { error: 'tier must be FREE, PRO, or ULTRA.' };
     }
-    const { entry, currentMs } = getOrRollDayEntry(rawSubject, { create: true });
+    const currentMs = now();
+    const todayKey = getUtcDayKey(currentMs);
+    const subjectKey = accountKey ? String(accountKey).trim() : normalizeQuotaSubject(rawSubject);
+    let entry = accounts.get(subjectKey);
+    if (!entry) {
+      entry = {
+        tier: 'FREE',
+        dayKey: todayKey,
+        used: 0,
+        requests: {},
+        subscriptionId: '',
+        subscriptionStatus: '',
+        currentPeriodEndIso: '',
+      };
+      accounts.set(subjectKey, entry);
+    } else if (entry.dayKey !== todayKey) {
+      entry = {
+        tier: entry.tier,
+        dayKey: todayKey,
+        used: 0,
+        requests: {},
+        subscriptionId: entry.subscriptionId || '',
+        subscriptionStatus: entry.subscriptionStatus || '',
+        currentPeriodEndIso: entry.currentPeriodEndIso || '',
+      };
+      accounts.set(subjectKey, entry);
+    }
     entry.subscriptionId = String(subscriptionId || '').trim().slice(0, 128);
     entry.subscriptionStatus = String(subscriptionStatus || '').trim().toLowerCase().slice(0, 48);
     entry.currentPeriodEndIso = String(currentPeriodEndIso || '').trim().slice(0, 48);

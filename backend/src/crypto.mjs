@@ -230,6 +230,7 @@ export function verifyUserSessionToken({
     valid: true,
     accountId: sub,
     jti,
+    exp: Math.trunc(exp),
     expiresAtIso: new Date(exp * 1000).toISOString(),
   };
 }

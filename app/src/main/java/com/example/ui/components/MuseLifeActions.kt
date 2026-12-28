@@ -607,9 +607,9 @@ fun MuseFlightsSection(
     var selectedCarrierCode by rememberSaveable { mutableStateOf("UA") }
     var showAddCard by rememberSaveable { mutableStateOf(false) }
     var cardholderName by rememberSaveable { mutableStateOf("") }
-    var cardNumber by rememberSaveable { mutableStateOf("") }
+    var cardNumber by remember { mutableStateOf("") }
     var expiry by rememberSaveable { mutableStateOf("") }
-    var cvc by rememberSaveable { mutableStateOf("") }
+    var cvc by remember { mutableStateOf("") }
     var cardError by rememberSaveable { mutableStateOf<String?>(null) }
     val selectedCarrier = AirlineDirectory.findByCode(selectedCarrierCode)
     val selectedCard = savedCards.firstOrNull { it.id == selectedCardId } ?: savedCards.firstOrNull()
@@ -680,7 +680,7 @@ fun MuseFlightsSection(
                     if (showAddCard) {
                         if (!BuildConfig.DEBUG) {
                             Text(
-                                text = "Production builds do not collect raw card numbers or CVCs. Live bookings and memberships run inside Stripe Hosted Checkout.",
+                                text = "Production builds do not collect raw card numbers or CVCs and use no third-party payment processors. Memberships use Google Play Billing, and flights check out directly on the airline's official site.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = NeonMint,
                                 modifier = Modifier.testTag("muse_flight_release_hosted_notice")

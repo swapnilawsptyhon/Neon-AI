@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAgentIntentService, validateAgentIntentRequest } from './agentIntent.mjs';
 import { createAiCouncilService, validateAiCouncilRequest } from './aiCouncil.mjs';
+import { createAiChatProxyService, validateAiChatRequest } from './aiProxy.mjs';
 import { assertProductionConfig, loadConfig } from './config.mjs';
 import {
   constantTimeEqualString,
@@ -20,9 +21,23 @@ import {
 import { createDuffelClient, getCarrierCheckInUrl, toPublicOffer } from './duffel.mjs';
 import { createFirebaseAuthVerifier } from './firebaseAuth.mjs';
 import { createFootballDataClient, FOOTBALL_COMPETITIONS } from './footballData.mjs';
+import {
+  computeObfuscatedAccountId,
+  createGooglePlayClient,
+  hashPurchaseToken,
+} from './googlePlay.mjs';
+import { createPayPalClient } from './paypal.mjs';
 import { createQuotaStore, normalizeQuotaSubject } from './quota.mjs';
+import { createRevocationStore } from './revocationStore.mjs';
 import { createSecretStore } from './secretStore.mjs';
 import { renderSetupPage } from './setupPage.mjs';
+import { openSqliteDb } from './sqliteDb.mjs';
+import {
+  createSqliteOrderStore,
+  createSqliteQuotaStore,
+  createSqliteRevocationStore,
+  migrateLegacyJsonIntoSqlite,
+} from './sqliteStores.mjs';
 import { createOrderStore } from './store.mjs';
 import { createStripeClient, summarizeStripePaymentMethod } from './stripe.mjs';
 import {
@@ -35,6 +50,7 @@ import {
 } from './validation.mjs';
 
 const MAX_BODY_BYTES = 1_048_576; // 1 MB
+const MAX_AI_CHAT_BODY_BYTES = 6 * 1024 * 1024; // 6 MB (supports validated 4 MB base64 attachments)
 
 export function toPublicOrder(order) {
   const passengerName = `${order.traveler?.firstName || ''} ${order.traveler?.lastName || ''}`.trim() || 'Passenger';
@@ -377,6 +393,7 @@ export function createRequestHandler({
   secretStore = null,
   store,
   quotaStore,
+  revocationStore = null,
   firebaseAuthVerifier = null,
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
@@ -397,6 +414,12 @@ export function createRequestHandler({
       dailyLimit: initialConfig.freeDailyLimit,
       now,
     });
+  const activeRevocationStore =
+    revocationStore ||
+    createRevocationStore({
+      persistDir: initialConfig.orderStoreDir,
+      now,
+    });
 
   const allowRate = createRateLimiter({ limitPerMinute: initialConfig.rateLimitPerMinute, now });
   const allowAuthRate = createRateLimiter({ limitPerMinute: 10, now });
@@ -408,7 +431,7 @@ export function createRequestHandler({
   const searchCache = createShortTtlSearchCache({ ttlMs: 30_000, maxEntries: 100, now });
   const inFlightIssuance = new Set();
   const inFlightCheckoutKeys = new Set();
-  const revokedJtis = new Set();
+  const revokedJtis = activeRevocationStore;
 
   let cachedFirebaseProjectId = '';
   let cachedFirebaseVerifier = firebaseAuthVerifier;
@@ -428,14 +451,9 @@ export function createRequestHandler({
     return cachedFirebaseVerifier;
   }
 
-  function revokeJti(jti, maxEntries = 10_000) {
+  function revokeJti(jti, expiresAtSec = 0) {
     if (!jti) return;
-    revokedJtis.add(jti);
-    while (revokedJtis.size > maxEntries) {
-      const oldest = revokedJtis.values().next().value;
-      if (oldest === undefined) break;
-      revokedJtis.delete(oldest);
-    }
+    revokedJtis.revoke(jti, expiresAtSec);
   }
 
   function isPerUserAuth(req) {
@@ -521,6 +539,18 @@ export function createRequestHandler({
         fetchImpl,
         timeoutMs: activeConfig.upstreamTimeoutMs,
       }),
+      googlePlay: createGooglePlayClient({
+        googlePlayConfig: activeConfig.googlePlay,
+        fetchImpl,
+        timeoutMs: activeConfig.upstreamTimeoutMs,
+        now,
+      }),
+      paypal: createPayPalClient({
+        paypalConfig: activeConfig.paypal,
+        fetchImpl,
+        timeoutMs: activeConfig.upstreamTimeoutMs,
+        now,
+      }),
       stripe: createStripeClient({
         config: activeConfig.stripe,
         fetchImpl,
@@ -535,6 +565,11 @@ export function createRequestHandler({
         aiConfig: activeConfig.ai,
         fetchImpl,
         timeoutMs: activeConfig.upstreamTimeoutMs,
+      }),
+      aiChatProxy: createAiChatProxyService({
+        aiConfig: activeConfig.ai,
+        fetchImpl,
+        timeoutMs: Math.max(activeConfig.upstreamTimeoutMs, 25_000),
       }),
       football: getFootballClient(activeConfig),
     };
@@ -567,6 +602,7 @@ export function createRequestHandler({
         mode: 'user_token',
         accountId: verified.accountId,
         jti: verified.jti || '',
+        exp: verified.exp || 0,
         expiresAtIso: verified.expiresAtIso,
       };
       return true;
@@ -769,6 +805,246 @@ export function createRequestHandler({
     });
   }
 
+  function resolvePaymentProvider(requestedRaw, activeConfig, services) {
+    if (!activeConfig.allowThirdPartyPayments) {
+      return 'google_play';
+    }
+    const requested = String(requestedRaw || '').trim().toLowerCase();
+    if (requested === 'google_play') return 'google_play';
+    if (requested === 'stripe') return 'stripe';
+    if (requested === 'paypal') return 'paypal';
+    if (activeConfig.defaultPaymentProvider === 'stripe' && services.stripe.isConfigured) {
+      return 'stripe';
+    }
+    if (activeConfig.defaultPaymentProvider === 'paypal' && services.paypal.isConfigured) {
+      return 'paypal';
+    }
+    if (services.googlePlay.isConfigured) return 'google_play';
+    if (services.paypal.isConfigured) return 'paypal';
+    if (services.stripe.isConfigured) return 'stripe';
+    return activeConfig.defaultPaymentProvider || 'google_play';
+  }
+
+  async function handleGooglePlayRtdnWebhook(req, res, activeConfig, services) {
+    if (!activeConfig.googlePlay.rtdnSecret) {
+      return sendJson(res, 503, { error: 'Google Play RTDN webhook secret is not configured.' });
+    }
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const queryToken = String(reqUrl.searchParams.get('token') || '').trim();
+    const supplied = bearerToken || queryToken;
+    if (!supplied || !constantTimeEqualString(supplied, activeConfig.googlePlay.rtdnSecret)) {
+      return sendJson(res, 401, { error: 'Invalid Google Play RTDN webhook token.' });
+    }
+    const rawBody = await readBoundedBody(req);
+    const body = parseJsonBody(rawBody);
+    const notification = services.googlePlay.decodeRtdnNotification(body);
+    if (!notification || !notification.purchaseToken) {
+      return sendJson(res, 200, { received: true, ignored: true });
+    }
+    if (
+      notification.packageName &&
+      notification.packageName !== activeConfig.googlePlay.packageName
+    ) {
+      return sendJson(res, 400, { error: 'RTDN package name mismatch.' });
+    }
+    if (!services.googlePlay.isConfigured) {
+      return sendJson(res, 503, { error: 'Google Play Developer API verifier is not configured.' });
+    }
+    const subKey = hashPurchaseToken(notification.purchaseToken);
+    const eventId = notification.messageId ? `gplay_${notification.messageId}` : '';
+    if (eventId && activeStore.hasProcessedEvent(eventId)) {
+      return sendJson(res, 200, { received: true, duplicate: true });
+    }
+    const verified = await services.googlePlay.verifySubscriptionPurchase({
+      purchaseToken: notification.purchaseToken,
+      packageNameOverride: notification.packageName || activeConfig.googlePlay.packageName,
+    });
+    const ownerAccountKey = activeQuotaStore.findAccountKeyBySubscriptionId(subKey);
+    if (!ownerAccountKey) {
+      if (eventId) activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, { received: true, unmatched: true });
+    }
+    if (verified.active && verified.tier) {
+      activeQuotaStore.setEntitlement({
+        accountKey: ownerAccountKey,
+        tier: verified.tier,
+        subscriptionId: subKey,
+        subscriptionStatus: 'active',
+        currentPeriodEndIso: verified.expiryTimeIso,
+      });
+    } else {
+      activeQuotaStore.setEntitlement({
+        accountKey: ownerAccountKey,
+        tier: 'FREE',
+        subscriptionId: subKey,
+        subscriptionStatus:
+          verified.subscriptionState === 'SUBSCRIPTION_STATE_ON_HOLD' ? 'past_due' : 'canceled',
+        currentPeriodEndIso: verified.expiryTimeIso,
+      });
+    }
+    if (eventId) activeStore.markEventProcessed(eventId);
+    return sendJson(res, 200, {
+      received: true,
+      provider: 'google_play',
+      active: verified.active,
+      tier: verified.active ? verified.tier : 'FREE',
+    });
+  }
+
+  function resolvePayPalPlanTier(planId, activeConfig) {
+    const clean = String(planId || '').trim();
+    if (!clean) return null;
+    if (activeConfig.paypal.planUltra && clean === activeConfig.paypal.planUltra) return 'ULTRA';
+    if (activeConfig.paypal.planPro && clean === activeConfig.paypal.planPro) return 'PRO';
+    return null;
+  }
+
+  async function reconcileOrderWithPayPal(order, services, { capture = false } = {}) {
+    if (!order || order.status !== 'PENDING_PAYMENT') return order;
+    if (!services.paypal.isConfigured || !order.paypalOrderId) return order;
+    let ppResult;
+    try {
+      ppResult = capture
+        ? await services.paypal.captureOrder(order.paypalOrderId)
+        : await services.paypal.getOrder(order.paypalOrderId);
+    } catch {
+      return order;
+    }
+    const current = activeStore.getOrder(order.orderId);
+    if (current?.status !== 'PENDING_PAYMENT') return current || order;
+    order = current;
+
+    if (ppResult.status === 'COMPLETED' || ppResult.captureStatus === 'COMPLETED') {
+      const amountOk = ppResult.amountPaidCents === order.amountCents;
+      const currencyOk = ppResult.currency === String(order.currency || 'USD').toUpperCase();
+      if (!amountOk || !currencyOk) {
+        return activeStore.saveOrder({
+          ...order,
+          status: 'PAID_ISSUING',
+          paymentVerified: false,
+          paymentStatus: 'amount_mismatch',
+          paymentTransactionId: ppResult.captureId || ppResult.orderId,
+          amountPaidCents: ppResult.amountPaidCents || 0,
+          paymentMethodSummary: 'PayPal Checkout',
+          statusMessage: 'PayPal amount or currency did not match quoted fare; ticket issuance paused.',
+        });
+      }
+      const paidOrder = activeStore.saveOrder({
+        ...order,
+        status: 'PAID_ISSUING',
+        paymentVerified: true,
+        paymentStatus: 'paid',
+        paymentTransactionId: ppResult.captureId || ppResult.orderId,
+        amountPaidCents: ppResult.amountPaidCents,
+        paymentMethodSummary: ppResult.payerEmail ? `PayPal (${ppResult.payerEmail})` : 'PayPal Checkout',
+        statusMessage: 'Payment verified with PayPal. Issuing airline ticket…',
+      });
+      return await issueAirlineOrder(paidOrder, services.duffel);
+    }
+    if (ppResult.status === 'VOIDED') {
+      return activeStore.saveOrder({
+        ...order,
+        status: 'CANCELLED',
+        paymentVerified: false,
+        paymentStatus: 'voided',
+        statusMessage: 'PayPal checkout was cancelled before payment completed.',
+      });
+    }
+    return order;
+  }
+
+  async function handlePayPalWebhook(req, res, activeConfig, services) {
+    if (!services.paypal.webhookConfigured) {
+      return sendJson(res, 503, { error: 'PayPal webhook verification is not configured.' });
+    }
+    const rawBody = await readBoundedBody(req);
+    const event = parseJsonBody(rawBody);
+    const eventId = String(event?.id || '').trim();
+    const eventType = String(event?.event_type || '').trim().toUpperCase();
+    if (!eventId || !eventType) {
+      return sendJson(res, 400, { error: 'Invalid PayPal webhook payload.' });
+    }
+    const verified = await services.paypal.verifyWebhookSignature({
+      headers: req.headers,
+      webhookEvent: event,
+    });
+    if (!verified.valid) {
+      return sendJson(res, 401, { error: verified.reason || 'Invalid PayPal webhook signature.' });
+    }
+    if (activeStore.hasProcessedEvent(eventId)) {
+      return sendJson(res, 200, { received: true, duplicate: true });
+    }
+
+    const resource = event?.resource || {};
+    if (eventType === 'PAYMENT.CAPTURE.COMPLETED') {
+      const orderRef = String(resource.custom_id || '').trim();
+      const order = isValidOrderId(orderRef) ? activeStore.getOrder(orderRef) : null;
+      if (order && order.status === 'PENDING_PAYMENT') {
+        await reconcileOrderWithPayPal(order, services, { capture: false });
+      }
+      activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, { received: true, eventType });
+    }
+
+    if (eventType === 'BILLING.SUBSCRIPTION.ACTIVATED' || eventType === 'BILLING.SUBSCRIPTION.RE-ACTIVATED') {
+      const subId = String(resource.id || '').trim();
+      if (!subId) {
+        activeStore.markEventProcessed(eventId);
+        return sendJson(res, 200, { received: true, ignored: true });
+      }
+      const sub = await services.paypal.getSubscription(subId);
+      const tier = resolvePayPalPlanTier(sub?.plan_id, activeConfig);
+      if (!tier) {
+        return sendJson(res, 400, { error: 'Subscription plan does not match a configured Neon AI plan.' });
+      }
+      const ownerSubject = String(sub?.custom_id || '').trim();
+      const status = String(sub?.status || '').toLowerCase();
+      if (!ownerSubject) {
+        return sendJson(res, 400, { error: 'Subscription is missing owner custom_id.' });
+      }
+      const nextBillingIso = String(sub?.billing_info?.next_billing_time || '').trim();
+      const updated = activeQuotaStore.setEntitlement({
+        rawSubject: ownerSubject,
+        tier: status === 'active' ? tier : 'FREE',
+        subscriptionId: subId,
+        subscriptionStatus: status,
+        currentPeriodEndIso: nextBillingIso,
+      });
+      activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, { received: true, provider: 'paypal', tier: updated.status.tier });
+    }
+
+    if (
+      eventType === 'BILLING.SUBSCRIPTION.CANCELLED' ||
+      eventType === 'BILLING.SUBSCRIPTION.SUSPENDED' ||
+      eventType === 'BILLING.SUBSCRIPTION.EXPIRED' ||
+      eventType === 'PAYMENT.SALE.DENIED'
+    ) {
+      const subId = String(resource.billing_agreement_id || resource.id || '').trim();
+      if (subId) {
+        const accountKey = activeQuotaStore.findAccountKeyBySubscriptionId(subId);
+        if (accountKey) {
+          activeQuotaStore.setEntitlement({
+            accountKey,
+            tier: 'FREE',
+            subscriptionId: subId,
+            subscriptionStatus: eventType === 'PAYMENT.SALE.DENIED' ? 'past_due' : 'canceled',
+            currentPeriodEndIso: '',
+          });
+        }
+      }
+      activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, { received: true, provider: 'paypal', downgraded: true });
+    }
+
+    activeStore.markEventProcessed(eventId);
+    return sendJson(res, 200, { received: true, ignored: true });
+  }
+
   async function handleStripeWebhook(req, res, activeConfig, services) {
     const rawBody = await readBoundedBody(req);
     const verification = verifyStripeWebhookSignature({
@@ -793,6 +1069,26 @@ export function createRequestHandler({
 
     const obj = event?.data?.object || {};
 
+    function resolveVerifiedSubscriptionTier(verifiedSub, fallbackObj, activeConfig) {
+      const items = verifiedSub?.items?.data;
+      if (Array.isArray(items) && items.length > 0) {
+        const priceId = String(items[0]?.price?.id || '').trim();
+        if (activeConfig.stripe.priceUltra && priceId === activeConfig.stripe.priceUltra) {
+          return 'ULTRA';
+        }
+        if (activeConfig.stripe.pricePro && priceId === activeConfig.stripe.pricePro) {
+          return 'PRO';
+        }
+        if (activeConfig.stripe.pricePro || activeConfig.stripe.priceUltra) {
+          return 'FREE';
+        }
+      }
+      const rawTier = String(verifiedSub?.metadata?.tier || fallbackObj?.metadata?.tier || '')
+        .trim()
+        .toUpperCase();
+      return rawTier === 'ULTRA' || rawTier === 'PRO' ? rawTier : 'FREE';
+    }
+
     // Subscription entitlement lifecycle webhooks (verified against Stripe API)
     if (
       eventType === 'customer.subscription.created' ||
@@ -809,27 +1105,28 @@ export function createRequestHandler({
       } catch {
         return sendJson(res, 502, { error: 'Unable to verify subscription with Stripe; retry webhook.' });
       }
-      const ownerSubject = String(
+      const rawOwner = String(
         verifiedSub?.metadata?.owner_subject || obj?.metadata?.owner_subject || ''
       ).trim();
-      const rawTier = String(verifiedSub?.metadata?.tier || obj?.metadata?.tier || '').trim().toUpperCase();
+      const matchedAccountKey = rawOwner
+        ? ''
+        : activeQuotaStore.findAccountKeyBySubscriptionId(subscriptionId);
       const subStatus = String(verifiedSub?.status || '').trim().toLowerCase();
       const periodEndSec = Number(verifiedSub?.current_period_end);
       const currentPeriodEndIso = Number.isFinite(periodEndSec) && periodEndSec > 0
         ? new Date(periodEndSec * 1000).toISOString()
         : '';
-      if (!ownerSubject) {
+      if (!rawOwner && !matchedAccountKey) {
         activeStore.markEventProcessed(eventId);
         return sendJson(res, 200, { received: true, ignored: true, reason: 'missing_owner_subject' });
       }
       const targetTier =
         eventType === 'customer.subscription.deleted'
           ? 'FREE'
-          : rawTier === 'ULTRA' || rawTier === 'PRO'
-            ? rawTier
-            : 'FREE';
+          : resolveVerifiedSubscriptionTier(verifiedSub, obj, activeConfig);
       const entitlement = activeQuotaStore.setEntitlement({
-        rawSubject: ownerSubject,
+        rawSubject: rawOwner,
+        accountKey: matchedAccountKey,
         tier: targetTier,
         subscriptionId,
         subscriptionStatus: eventType === 'customer.subscription.deleted' ? 'canceled' : subStatus,
@@ -845,25 +1142,51 @@ export function createRequestHandler({
 
     if (eventType === 'invoice.payment_failed' && obj?.subscription) {
       const subscriptionId = String(obj.subscription || '').trim();
-      const ownerSubject = String(
-        obj?.subscription_details?.metadata?.owner_subject || obj?.metadata?.owner_subject || ''
+      if (!services.stripe.isConfigured) {
+        return sendJson(res, 503, { error: 'Stripe verification unavailable; retry webhook.' });
+      }
+      let verifiedSub;
+      try {
+        verifiedSub = await services.stripe.retrieveSubscription(subscriptionId);
+      } catch {
+        return sendJson(res, 502, { error: 'Unable to verify subscription with Stripe; retry webhook.' });
+      }
+      const subStatus = String(verifiedSub?.status || 'past_due').trim().toLowerCase();
+      const rawOwner = String(
+        verifiedSub?.metadata?.owner_subject ||
+          obj?.subscription_details?.metadata?.owner_subject ||
+          obj?.metadata?.owner_subject ||
+          ''
       ).trim();
-      if (ownerSubject) {
+      const matchedAccountKey = rawOwner
+        ? ''
+        : activeQuotaStore.findAccountKeyBySubscriptionId(subscriptionId);
+      const periodEndSec = Number(verifiedSub?.current_period_end);
+      const currentPeriodEndIso = Number.isFinite(periodEndSec) && periodEndSec > 0
+        ? new Date(periodEndSec * 1000).toISOString()
+        : '';
+      const stillActive = subStatus === 'active' || subStatus === 'trialing';
+      if ((rawOwner || matchedAccountKey) && !stillActive) {
         activeQuotaStore.setEntitlement({
-          rawSubject: ownerSubject,
+          rawSubject: rawOwner,
+          accountKey: matchedAccountKey,
           tier: 'FREE',
           subscriptionId,
-          subscriptionStatus: 'past_due',
+          subscriptionStatus: subStatus || 'past_due',
+          currentPeriodEndIso,
         });
       }
       activeStore.markEventProcessed(eventId);
-      return sendJson(res, 200, { received: true, subscriptionId, downgraded: Boolean(ownerSubject) });
+      return sendJson(res, 200, {
+        received: true,
+        subscriptionId,
+        downgraded: Boolean((rawOwner || matchedAccountKey) && !stillActive),
+      });
     }
 
     if (eventType === 'checkout.session.completed' && obj?.mode === 'subscription') {
-      const ownerSubject = String(obj?.metadata?.owner_subject || obj?.client_reference_id || '').trim();
       const subId = String(obj?.subscription || '').trim();
-      if (ownerSubject && subId) {
+      if (subId) {
         if (!services.stripe.isConfigured) {
           return sendJson(res, 503, { error: 'Stripe verification unavailable; retry webhook.' });
         }
@@ -873,15 +1196,29 @@ export function createRequestHandler({
         } catch {
           return sendJson(res, 502, { error: 'Unable to verify subscription with Stripe; retry webhook.' });
         }
-        const rawTier = String(verifiedSub?.metadata?.tier || obj?.metadata?.tier || '').trim().toUpperCase();
+        const rawOwner = String(
+          verifiedSub?.metadata?.owner_subject ||
+            obj?.metadata?.owner_subject ||
+            obj?.client_reference_id ||
+            ''
+        ).trim();
+        const matchedAccountKey = rawOwner
+          ? ''
+          : activeQuotaStore.findAccountKeyBySubscriptionId(subId);
+        if (!rawOwner && !matchedAccountKey) {
+          activeStore.markEventProcessed(eventId);
+          return sendJson(res, 200, { received: true, ignored: true });
+        }
         const subStatus = String(verifiedSub?.status || '').trim().toLowerCase();
         const periodEndSec = Number(verifiedSub?.current_period_end);
         const currentPeriodEndIso = Number.isFinite(periodEndSec) && periodEndSec > 0
           ? new Date(periodEndSec * 1000).toISOString()
           : '';
+        const targetTier = resolveVerifiedSubscriptionTier(verifiedSub, obj, activeConfig);
         const entitlement = activeQuotaStore.setEntitlement({
-          rawSubject: ownerSubject,
-          tier: rawTier === 'ULTRA' || rawTier === 'PRO' ? rawTier : 'FREE',
+          rawSubject: rawOwner,
+          accountKey: matchedAccountKey,
+          tier: targetTier,
           subscriptionId: subId,
           subscriptionStatus: subStatus,
           currentPeriodEndIso,
@@ -1248,11 +1585,29 @@ export function createRequestHandler({
           },
           flights: {
             duffelConfigured: services.duffel.isConfigured,
-            stripeConfigured: services.stripe.isConfigured,
-            stripeWebhookConfigured: Boolean(activeConfig.stripe.webhookSecret),
+            defaultPaymentProvider: resolvePaymentProvider('', activeConfig, services),
+            thirdPartyPaymentsEnabled: activeConfig.allowThirdPartyPayments,
+            googlePlayConfigured: services.googlePlay.isConfigured,
+            googlePlayRtdnConfigured: services.googlePlay.rtdnConfigured,
+            googlePlayPackageName: activeConfig.googlePlay.packageName,
+            googlePlayProductPro: activeConfig.googlePlay.productPro,
+            googlePlayProductUltra: activeConfig.googlePlay.productUltra,
+            paypalConfigured: activeConfig.allowThirdPartyPayments && services.paypal.isConfigured,
+            paypalWebhookConfigured:
+              activeConfig.allowThirdPartyPayments && services.paypal.webhookConfigured,
+            paypalEnv: activeConfig.paypal.env,
+            stripeConfigured: activeConfig.allowThirdPartyPayments && services.stripe.isConfigured,
+            stripeWebhookConfigured:
+              activeConfig.allowThirdPartyPayments && Boolean(activeConfig.stripe.webhookSecret),
             duffelWebhookConfigured: Boolean(activeConfig.duffel.webhookSecret),
             publicBaseUrlConfigured: publicUrlOk,
             persistentStoreEnabled: Boolean(activeStore.storeFilePath),
+            storageEngine: activeStore.storageEngine || 'json',
+            storageMode:
+              activeStore.storageEngine === 'sqlite'
+                ? 'sqlite-wal-single-node'
+                : 'json-single-node',
+            multiInstanceSafe: false,
             clientAuthEnabled,
           },
           aiCouncil: aiCouncilStatus,
@@ -1271,8 +1626,18 @@ export function createRequestHandler({
             quotaStoreEnabled: Boolean(activeQuotaStore.storeFilePath),
           },
           readiness: {
-            flightBookingReady:
-              services.duffel.isConfigured && services.stripe.isConfigured && publicUrlOk,
+            flightBookingReady: activeConfig.allowThirdPartyPayments
+              ? services.duffel.isConfigured &&
+                (services.paypal.isConfigured || services.stripe.isConfigured) &&
+                publicUrlOk
+              : false,
+            subscriptionBillingReady: activeConfig.allowThirdPartyPayments
+              ? Boolean(
+                  services.googlePlay.isConfigured ||
+                    services.paypal.isConfigured ||
+                    services.stripe.isConfigured
+                )
+              : services.googlePlay.isConfigured,
             aiCouncilReadyCount,
             aiIntentReady: services.agentIntent.isConfigured,
             footballDataReady: services.football.isConfigured,
@@ -1281,11 +1646,28 @@ export function createRequestHandler({
         });
       }
 
-      // Stripe Checkout redirect landing pages (XSS-safe HTML, verified against provider status)
+      // Checkout redirect landing pages (XSS-safe HTML, verified against PayPal or Stripe server-side)
       if (req.method === 'GET' && pathname === '/v1/flights/checkout/return') {
         const orderId = url.searchParams.get('order_id') || '';
+        const providerParam = String(url.searchParams.get('provider') || '').trim().toLowerCase();
         const querySessionId = String(url.searchParams.get('session_id') || '').trim();
+        const paypalToken = String(url.searchParams.get('token') || '').trim();
         let order = isValidOrderId(orderId) ? activeStore.getOrder(orderId) : null;
+        if (order && providerParam === 'paypal' && paypalToken && order.paypalOrderId && paypalToken !== order.paypalOrderId) {
+          return sendHtml(
+            res,
+            400,
+            renderCheckoutResultPage({
+              title: 'Verification Mismatch',
+              subtitle:
+                'The PayPal approval token did not match this order. Return to Neon AI to check your real order status before retrying.',
+              badgeText: 'UNVERIFIED RETURN',
+              accent: '#FF6B6B',
+              orderId,
+              appReturnScheme: activeConfig.appReturnScheme,
+            })
+          );
+        }
         if (order && querySessionId && order.stripeSessionId && querySessionId !== order.stripeSessionId) {
           return sendHtml(
             res,
@@ -1302,7 +1684,11 @@ export function createRequestHandler({
           );
         }
         if (order && order.status === 'PENDING_PAYMENT') {
-          order = await reconcileOrderWithStripe(order, services);
+          if (order.paymentProvider === 'paypal' || providerParam === 'paypal') {
+            order = await reconcileOrderWithPayPal(order, services, { capture: true });
+          } else {
+            order = await reconcileOrderWithStripe(order, services);
+          }
         }
 
         let title = 'Payment Verification Pending';
@@ -1373,6 +1759,12 @@ export function createRequestHandler({
       }
 
       // Provider webhooks (signature-authenticated)
+      if (req.method === 'POST' && pathname === '/v1/webhooks/google-play') {
+        return await handleGooglePlayRtdnWebhook(req, res, activeConfig, services);
+      }
+      if (req.method === 'POST' && pathname === '/v1/webhooks/paypal') {
+        return await handlePayPalWebhook(req, res, activeConfig, services);
+      }
       if (req.method === 'POST' && pathname === '/v1/webhooks/stripe') {
         return await handleStripeWebhook(req, res, activeConfig, services);
       }
@@ -1395,7 +1787,7 @@ export function createRequestHandler({
         const isAdminCaller = hasValidAdminToken(req, activeConfig);
         if (!isAdminCaller) {
           if (!(await requireClientAuth(req, res, activeConfig))) return;
-          if (activeConfig.isProduction && req.authContext?.mode !== 'firebase_user' && req.authContext?.mode !== 'user_token') {
+          if (activeConfig.isProduction && req.authContext?.mode !== 'firebase_user') {
             return sendJson(res, 403, {
               error: 'In production, issuing a per-user session requires a verified Firebase ID token or admin authorization.',
             });
@@ -1437,7 +1829,7 @@ export function createRequestHandler({
         if (req.authContext?.mode !== 'user_token' || !req.authContext?.jti) {
           return sendJson(res, 400, { error: 'Only revocable session tokens (nt1.*) can be revoked here.' });
         }
-        revokeJti(req.authContext.jti);
+        revokeJti(req.authContext.jti, req.authContext.exp || 0);
         return sendJson(res, 200, { ok: true, revoked: true });
       }
 
@@ -1458,8 +1850,175 @@ export function createRequestHandler({
         });
       }
 
-      // Subscription checkout (server-configured Stripe prices only; bound to verified user identity)
+      // Payment provider discovery (first-party Google Play Billing only by default)
+      if (req.method === 'GET' && pathname === '/v1/billing/providers') {
+        const defaultProvider = resolvePaymentProvider('', activeConfig, services);
+        const providers = [
+          {
+            id: 'google_play',
+            label: 'Google Play Billing',
+            configured: services.googlePlay.isConfigured,
+            subscriptionReady: services.googlePlay.isConfigured,
+            firstParty: true,
+            products: {
+              PRO: activeConfig.googlePlay.productPro,
+              ULTRA: activeConfig.googlePlay.productUltra,
+            },
+            optional: false,
+          },
+        ];
+        if (activeConfig.allowThirdPartyPayments) {
+          providers.push(
+            {
+              id: 'paypal',
+              label: 'PayPal (Sign in & Pay)',
+              configured: services.paypal.isConfigured,
+              subscriptionReady: Boolean(
+                services.paypal.isConfigured &&
+                  (activeConfig.paypal.planPro || activeConfig.paypal.planUltra)
+              ),
+              env: activeConfig.paypal.env,
+              firstParty: false,
+              optional: true,
+            },
+            {
+              id: 'stripe',
+              label: 'Stripe Checkout',
+              configured: services.stripe.isConfigured,
+              subscriptionReady: Boolean(
+                services.stripe.isConfigured &&
+                  (activeConfig.stripe.pricePro || activeConfig.stripe.priceUltra)
+              ),
+              firstParty: false,
+              optional: true,
+            }
+          );
+        }
+        return sendJson(res, 200, {
+          defaultProvider,
+          thirdPartyPaymentsEnabled: activeConfig.allowThirdPartyPayments,
+          providers,
+        });
+      }
+
+      // First-party Google Play Billing purchase verification (authoritative server-side check)
+      if (req.method === 'POST' && pathname === '/v1/billing/google-play/verify') {
+        if (!allowCheckoutRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many billing verification requests.' });
+        }
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        if (!isPerUserAuth(req)) {
+          return sendJson(res, 403, { error: 'Verified per-user sign-in is required to verify a purchase.' });
+        }
+        const subject = req.authContext.accountId;
+        if (!allowAccountCheckoutRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many billing verification requests for this account.' });
+        }
+        if (!services.googlePlay.isConfigured) {
+          return sendJson(res, 503, {
+            error: 'Google Play Billing server verification is not configured yet.',
+            code: 'GOOGLE_PLAY_NOT_CONFIGURED',
+          });
+        }
+        const body = parseJsonBody(await readBoundedBody(req));
+        const purchaseToken = String(body?.purchaseToken || '').trim();
+        const packageName = String(body?.packageName || activeConfig.googlePlay.packageName).trim();
+        if (!purchaseToken || purchaseToken.length < 10) {
+          return sendJson(res, 400, { error: 'purchaseToken is required.' });
+        }
+
+        const subKey = hashPurchaseToken(purchaseToken);
+        const existingOwner = activeQuotaStore.findAccountKeyBySubscriptionId(subKey);
+        const callerKey = normalizeQuotaSubject(subject);
+        if (existingOwner && existingOwner !== callerKey) {
+          return sendJson(res, 409, {
+            error: 'This Google Play purchase is already linked to another account.',
+            code: 'PURCHASE_TOKEN_ALREADY_LINKED',
+          });
+        }
+
+        const verified = await services.googlePlay.verifySubscriptionPurchase({
+          purchaseToken,
+          packageNameOverride: packageName,
+        });
+        if (!verified.found) {
+          return sendJson(res, 404, {
+            error: 'Subscription purchase was not found in Google Play.',
+            code: 'PURCHASE_NOT_FOUND',
+          });
+        }
+        const expectedObfuscated = computeObfuscatedAccountId(subject);
+        if (
+          verified.obfuscatedExternalAccountId &&
+          !constantTimeEqualString(
+            verified.obfuscatedExternalAccountId.toLowerCase(),
+            expectedObfuscated.toLowerCase()
+          )
+        ) {
+          return sendJson(res, 403, {
+            error: 'Google Play purchase account identifier does not match signed-in user.',
+            code: 'PURCHASE_ACCOUNT_MISMATCH',
+          });
+        }
+        if (!verified.tier) {
+          return sendJson(res, 400, {
+            error: 'Unrecognized Google Play subscription product ID.',
+            code: 'UNKNOWN_PRODUCT_ID',
+          });
+        }
+
+        if (verified.active) {
+          const updated = activeQuotaStore.setEntitlement({
+            rawSubject: subject,
+            tier: verified.tier,
+            subscriptionId: subKey,
+            subscriptionStatus: 'active',
+            currentPeriodEndIso: verified.expiryTimeIso,
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            verified: true,
+            provider: 'google_play',
+            tier: updated.status.tier,
+            subscriptionId: subKey,
+            subscriptionStatus: 'active',
+            currentPeriodEndIso: verified.expiryTimeIso,
+            acknowledgementState: verified.acknowledgementState,
+            quota: updated.status,
+          });
+        }
+
+        const updated = activeQuotaStore.setEntitlement({
+          rawSubject: subject,
+          tier: 'FREE',
+          subscriptionId: subKey,
+          subscriptionStatus:
+            verified.subscriptionState === 'SUBSCRIPTION_STATE_ON_HOLD' ? 'past_due' : 'canceled',
+          currentPeriodEndIso: verified.expiryTimeIso,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          verified: false,
+          provider: 'google_play',
+          tier: updated.status.tier,
+          subscriptionId: subKey,
+          subscriptionStatus: verified.subscriptionState,
+          currentPeriodEndIso: verified.expiryTimeIso,
+          quota: updated.status,
+        });
+      }
+
+      // Subscription checkout (blocked when third-party processors are disabled)
       if (req.method === 'POST' && pathname === '/v1/billing/subscription/checkout') {
+        if (!activeConfig.allowThirdPartyPayments) {
+          return sendJson(res, 403, {
+            error:
+              'Third-party payment methods are disabled. Subscriptions use Google Play Billing via POST /v1/billing/google-play/verify.',
+            code: 'THIRD_PARTY_PAYMENTS_DISABLED',
+          });
+        }
         if (!allowCheckoutRate(clientIp)) {
           res.setHeader('Retry-After', '60');
           return sendJson(res, 429, { error: 'Too many checkout requests. Please wait a minute.' });
@@ -1475,10 +2034,33 @@ export function createRequestHandler({
         }
         const body = parseJsonBody(await readBoundedBody(req));
         const tier = String(body?.tier || '').trim().toUpperCase();
-        const priceId = tier === 'ULTRA' ? activeConfig.stripe.priceUltra : tier === 'PRO' ? activeConfig.stripe.pricePro : '';
         if (tier !== 'PRO' && tier !== 'ULTRA') {
           return sendJson(res, 400, { error: 'tier must be PRO or ULTRA.' });
         }
+        const rawProvider = String(body?.provider || body?.paymentProvider || '').trim().toLowerCase();
+        if (rawProvider && rawProvider !== 'paypal' && rawProvider !== 'stripe') {
+          return sendJson(res, 400, { error: 'provider must be paypal or stripe.' });
+        }
+        const provider = resolvePaymentProvider(rawProvider, activeConfig, services);
+        const idempotencyKey = String(req.headers['idempotency-key'] || '').trim().slice(0, 128);
+
+        if (provider === 'paypal') {
+          const planId = tier === 'ULTRA' ? activeConfig.paypal.planUltra : activeConfig.paypal.planPro;
+          if (!services.paypal.isConfigured || !planId) {
+            return sendJson(res, 503, { error: `PayPal subscription billing for ${tier} is not configured.` });
+          }
+          const session = await services.paypal.createSubscription({
+            ownerSubject: subject,
+            tier,
+            planId,
+            publicBaseUrl: activeConfig.publicBaseUrl,
+            customerEmail: req.authContext.email || '',
+            idempotencyKey,
+          });
+          return sendJson(res, 201, { ok: true, ...session });
+        }
+
+        const priceId = tier === 'ULTRA' ? activeConfig.stripe.priceUltra : activeConfig.stripe.pricePro;
         if (!services.stripe.isConfigured || !priceId) {
           return sendJson(res, 503, { error: `Stripe subscription billing for ${tier} is not configured.` });
         }
@@ -1488,23 +2070,58 @@ export function createRequestHandler({
           priceId,
           publicBaseUrl: activeConfig.publicBaseUrl,
           customerEmail: req.authContext.email || '',
-          idempotencyKey: String(req.headers['idempotency-key'] || '').trim().slice(0, 128),
+          idempotencyKey,
         });
-        return sendJson(res, 201, { ok: true, ...session });
+        return sendJson(res, 201, { ok: true, provider: 'stripe', ...session });
       }
 
       if (req.method === 'GET' && pathname === '/v1/billing/subscription/return') {
         const status = url.searchParams.get('status') || '';
+        const provider = String(url.searchParams.get('provider') || '').trim().toLowerCase();
+        const paypalSubId = String(url.searchParams.get('subscription_id') || '').trim();
+        let verifiedActive = false;
+
+        if (status === 'success' && provider === 'paypal' && paypalSubId && services.paypal.isConfigured) {
+          try {
+            const sub = await services.paypal.getSubscription(paypalSubId);
+            const tier = resolvePayPalPlanTier(sub?.plan_id, activeConfig);
+            const ownerSubject = String(sub?.custom_id || '').trim();
+            if (tier && ownerSubject && String(sub?.status || '').toUpperCase() === 'ACTIVE') {
+              activeQuotaStore.setEntitlement({
+                rawSubject: ownerSubject,
+                tier,
+                subscriptionId: paypalSubId,
+                subscriptionStatus: 'active',
+                currentPeriodEndIso: String(sub?.billing_info?.next_billing_time || '').trim(),
+              });
+              verifiedActive = true;
+            }
+          } catch {
+            verifiedActive = false;
+          }
+        }
+
         const isSuccess = status === 'success';
+        const providerLabel = provider === 'paypal' ? 'PayPal' : 'Stripe';
         return sendHtml(
           res,
           200,
           renderCheckoutResultPage({
-            title: isSuccess ? 'Subscription Received' : 'Subscription Checkout Closed',
-            subtitle: isSuccess
-              ? 'Return to Neon AI. Your plan updates automatically once Stripe confirms your subscription via webhook.'
-              : 'No subscription was activated. Return to Neon AI whenever you are ready.',
-            badgeText: isSuccess ? 'VERIFYING WITH STRIPE' : 'CHECKOUT PAUSED',
+            title: verifiedActive
+              ? 'Subscription Active'
+              : isSuccess
+                ? 'Subscription Received'
+                : 'Subscription Checkout Closed',
+            subtitle: verifiedActive
+              ? 'PayPal confirmed your active subscription. Return to Neon AI to enjoy your upgraded plan.'
+              : isSuccess
+                ? `Return to Neon AI. Your plan updates automatically once ${providerLabel} confirms your subscription.`
+                : 'No subscription was activated. Return to Neon AI whenever you are ready.',
+            badgeText: verifiedActive
+              ? 'SUBSCRIPTION VERIFIED'
+              : isSuccess
+                ? `VERIFYING WITH ${providerLabel.toUpperCase()}`
+                : 'CHECKOUT PAUSED',
             accent: isSuccess ? '#3DF5B0' : '#FFB347',
             orderId: '',
             appReturnScheme: activeConfig.appReturnScheme,
@@ -1542,8 +2159,15 @@ export function createRequestHandler({
         });
       }
 
-      // 2) Create hosted Stripe Checkout session (authoritative Duffel fare only)
+      // 2) Create hosted checkout session (blocked unless third-party processors are explicitly enabled)
       if (req.method === 'POST' && pathname === '/v1/flights/checkout') {
+        if (!activeConfig.allowThirdPartyPayments) {
+          return sendJson(res, 403, {
+            error:
+              'Third-party payment methods are disabled. Book flights directly on the airline’s official HTTPS checkout.',
+            code: 'THIRD_PARTY_PAYMENTS_DISABLED',
+          });
+        }
         if (!allowCheckoutRate(clientIp)) {
           res.setHeader('Retry-After', '60');
           return sendJson(res, 429, { error: 'Too many checkout requests. Please wait a minute before retrying.' });
@@ -1590,6 +2214,7 @@ export function createRequestHandler({
             return sendJson(res, statusCode, {
               orderId: booking.orderId,
               offerId: booking.offerId,
+              provider: booking.paymentProvider || 'stripe',
               checkoutUrl: booking.checkoutUrl,
               amountCents: booking.amountCents,
               currency: booking.currency,
@@ -1598,14 +2223,24 @@ export function createRequestHandler({
             });
           }
           if (order?.checkoutUrl) return reply(200, order);
-          if (!services.stripe.isConfigured || !services.duffel.isConfigured ||
+          const provider = resolvePaymentProvider(
+            order?.paymentProvider || value.paymentProvider,
+            activeConfig,
+            services
+          );
+          const providerReady = provider === 'paypal' ? services.paypal.isConfigured : services.stripe.isConfigured;
+          if (!providerReady || !services.duffel.isConfigured ||
               !validatePublicHttpsUrl(order?.checkoutBaseUrl ?? activeConfig.publicBaseUrl)) {
-            return sendJson(res, 503, { error: 'Secure airline checkout is not configured.' });
+            return sendJson(res, 503, {
+              error: provider === 'paypal'
+                ? 'PayPal flight checkout is not configured.'
+                : 'Stripe flight checkout is not configured.',
+            });
           }
           if (offer.expiresAtIso && Date.parse(offer.expiresAtIso) <= now()) {
             return sendJson(res, 409, { error: 'The fare expired. Search again and review a new fare.' });
           }
-          // Stay within Stripe's idempotency key retention window when recovering a lost response.
+          // Stay within provider idempotency key retention window when recovering a lost response.
           if (order && now() - Date.parse(order.createdAtIso) >= 23 * 60 * 60 * 1000) {
             return sendJson(res, 409, { error: 'Could not recover this checkout. Contact support before starting another payment.' });
           }
@@ -1616,6 +2251,7 @@ export function createRequestHandler({
               offerId: offer.offerId,
               idempotencyKey: key || '',
               ownerSubject,
+              paymentProvider: provider,
               status: 'CHECKOUT_CREATING',
               amountCents: offer.totalAmountCents,
               amountPaidCents: 0,
@@ -1623,15 +2259,33 @@ export function createRequestHandler({
               offer,
               traveler: value.traveler,
               checkoutBaseUrl: activeConfig.publicBaseUrl,
-              paymentMethodSummary: 'Stripe Hosted Checkout',
+              paymentMethodSummary: provider === 'paypal' ? 'PayPal Checkout' : 'Stripe Hosted Checkout',
               pnrCode: '',
               eTicketNumber: '',
               checkInUrl: offer.checkInUrl || getCarrierCheckInUrl(offer.carrierCode),
               statusMessage: 'Preparing secure checkout.',
               createdAtIso: new Date(now()).toISOString(),
             };
-            // Persist the order reference before Stripe sees it, so a retry sends the same payload.
+            // Persist the order reference before the provider sees it, so a retry sends the same payload.
             if (key) order = activeStore.saveOrder(order);
+          }
+          if (provider === 'paypal') {
+            const session = await services.paypal.createOrder({
+              orderId: order.orderId,
+              offer,
+              publicBaseUrl: order.checkoutBaseUrl,
+              idempotencyKey: key || `pp_checkout_${order.orderId}`,
+            });
+            const ready = activeStore.saveOrder({
+              ...order,
+              paymentProvider: 'paypal',
+              status: 'PENDING_PAYMENT',
+              paypalOrderId: session.sessionId,
+              checkoutUrl: session.checkoutUrl,
+              expiresAtIso: session.expiresAtIso,
+              statusMessage: 'Sign in and complete payment in the secure PayPal Checkout window.',
+            });
+            return reply(201, ready);
           }
           const session = await services.stripe.createCheckoutSession({
             orderId: order.orderId,
@@ -1642,6 +2296,7 @@ export function createRequestHandler({
           });
           const ready = activeStore.saveOrder({
             ...order,
+            paymentProvider: 'stripe',
             status: 'PENDING_PAYMENT',
             stripeSessionId: session.sessionId,
             checkoutUrl: session.checkoutUrl,
@@ -1688,7 +2343,11 @@ export function createRequestHandler({
           return sendJson(res, 403, { error: 'You are not authorized to access this flight order.' });
         }
         if (order.status === 'PENDING_PAYMENT') {
-          order = await reconcileOrderWithStripe(order, services);
+          if (order.paymentProvider === 'paypal') {
+            order = await reconcileOrderWithPayPal(order, services, { capture: false });
+          } else {
+            order = await reconcileOrderWithStripe(order, services);
+          }
         }
         return sendJson(res, 200, toPublicOrder(order));
       }
@@ -1889,6 +2548,64 @@ export function createRequestHandler({
         }
       }
 
+      // 6b) Authenticated server-side Gemini chat proxy (authoritative shared quota enforcement)
+      if (req.method === 'POST' && pathname === '/v1/ai/chat') {
+        if (!allowAiRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many AI requests. Please wait a minute.' });
+        }
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        const body = parseJsonBody(await readBoundedBody(req, MAX_AI_CHAT_BODY_BYTES));
+        const { value, error } = validateAiChatRequest(body);
+        if (error) return sendJson(res, 400, { error });
+
+        if (!services.aiChatProxy.isConfigured) {
+          return sendJson(res, 503, { error: 'GEMINI_API_KEY is not configured on the backend server.' });
+        }
+
+        const subject = resolveQuotaSubject(req, clientIp, body, activeConfig);
+        if (!allowAccountAiRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many AI requests for this account. Please wait a minute.' });
+        }
+        const requestId = resolveQuotaRequestId(req, body);
+        const quota = activeQuotaStore.consumeRequest({
+          rawSubject: subject,
+          requestId,
+          module: value.module,
+        });
+        if (!quota.allowed) {
+          if (quota.status?.resetAtIso) {
+            res.setHeader('Retry-After', String(Math.max(1, Math.ceil((Date.parse(quota.status.resetAtIso) - now()) / 1000))));
+          }
+          return sendJson(res, 429, {
+            error: quota.error,
+            code: quota.code,
+            ...quota.status,
+          });
+        }
+        try {
+          const result = await services.aiChatProxy.generateReply(value);
+          if (quota.charged) {
+            if (!result?.text) {
+              activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+            } else {
+              activeQuotaStore.commitRequest({ rawSubject: subject, requestId });
+            }
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            ...result,
+            quota: activeQuotaStore.getStatus(subject),
+          });
+        } catch (err) {
+          if (quota.charged) {
+            activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+          }
+          throw err;
+        }
+      }
+
       // 7) Live football data endpoints (WorldCup26 + OpenFootball zero-key + optional football-data.org)
       if (req.method === 'GET' && pathname === '/v1/football/competitions') {
         if (!(await requireClientAuth(req, res, activeConfig))) return;
@@ -2053,20 +2770,46 @@ export function buildDefaultRuntime({
     now,
   });
   const bootConfig = secretStore.getEffectiveConfig();
-  const store = createOrderStore({
-    persistDir: dataDir,
-    offerCacheTtlMs: bootConfig.offerCacheTtlMs,
-    now,
-  });
-  const quotaStore = createQuotaStore({
-    persistDir: dataDir,
-    dailyLimit: bootConfig.freeDailyLimit,
-    now,
-  });
+  const useSqlite = bootConfig.storageEngine !== 'json';
+  let sqliteDb = null;
+  let store;
+  let quotaStore;
+  let revocationStore;
+
+  if (useSqlite) {
+    sqliteDb = openSqliteDb({ persistDir: dataDir });
+    migrateLegacyJsonIntoSqlite(sqliteDb, dataDir, { now });
+    store = createSqliteOrderStore(sqliteDb, {
+      offerCacheTtlMs: bootConfig.offerCacheTtlMs,
+      now,
+    });
+    quotaStore = createSqliteQuotaStore(sqliteDb, {
+      dailyLimit: bootConfig.freeDailyLimit,
+      now,
+    });
+    revocationStore = createSqliteRevocationStore(sqliteDb, { now });
+  } else {
+    store = createOrderStore({
+      persistDir: dataDir,
+      offerCacheTtlMs: bootConfig.offerCacheTtlMs,
+      now,
+    });
+    quotaStore = createQuotaStore({
+      persistDir: dataDir,
+      dailyLimit: bootConfig.freeDailyLimit,
+      now,
+    });
+    revocationStore = createRevocationStore({
+      persistDir: dataDir,
+      now,
+    });
+  }
+
   const requestHandler = createRequestHandler({
     secretStore,
     store,
     quotaStore,
+    revocationStore,
     fetchImpl,
     now,
   });
@@ -2074,8 +2817,10 @@ export function buildDefaultRuntime({
     dataDir,
     bootConfig,
     secretStore,
+    sqliteDb,
     store,
     quotaStore,
+    revocationStore,
     requestHandler,
   };
 }
@@ -2105,17 +2850,29 @@ export default async function vercelHandler(req, res) {
 const currentFile = fileURLToPath(import.meta.url);
 if (process.argv[1] && path.resolve(process.argv[1]) === currentFile) {
   const runtime = getDefaultRuntime();
-  const { bootConfig, secretStore, store, quotaStore } = runtime;
-  const server = createApp({ secretStore, store, quotaStore });
+  const { bootConfig, secretStore, sqliteDb, store, quotaStore, revocationStore } = runtime;
+  assertProductionConfig(bootConfig, {
+    vaultEnabled: true,
+    vaultState: secretStore.getVaultState(),
+    throwOnError: true,
+  });
+  const server = createApp({ secretStore, store, quotaStore, revocationStore });
   server.listen(bootConfig.port, bootConfig.host, () => {
     console.log(
       JSON.stringify({
         event: 'server_started',
         host: bootConfig.host,
         port: bootConfig.port,
+        storageEngine: store.storageEngine || 'json',
+        storageMode:
+          store.storageEngine === 'sqlite' ? 'sqlite-wal-single-node' : 'json-single-node',
+        multiInstanceSafe: false,
+        defaultPaymentProvider: bootConfig.defaultPaymentProvider,
         vaultState: secretStore.getVaultState(),
         setupUrl: '/setup',
         duffelConfigured: Boolean(bootConfig.duffel.accessToken),
+        paypalConfigured: Boolean(bootConfig.paypal.clientId && bootConfig.paypal.clientSecret),
+        paypalWebhookConfigured: Boolean(bootConfig.paypal.webhookId),
         stripeConfigured: Boolean(bootConfig.stripe.secretKey),
         webhookConfigured: Boolean(bootConfig.stripe.webhookSecret),
       })
@@ -2126,12 +2883,18 @@ if (process.argv[1] && path.resolve(process.argv[1]) === currentFile) {
       try {
         store.flush?.();
         quotaStore.flush?.();
+        revocationStore.flush?.();
       } catch {
         // Best-effort flush during shutdown
       }
       const forceTimer = setTimeout(() => process.exit(1), 10_000);
       if (typeof forceTimer.unref === 'function') forceTimer.unref();
       server.close(() => {
+        try {
+          sqliteDb?.close?.();
+        } catch {
+          // Best-effort SQLite close during shutdown
+        }
         clearTimeout(forceTimer);
         process.exit(0);
       });

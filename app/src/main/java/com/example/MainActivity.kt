@@ -248,6 +248,60 @@ fun NeonAiApp(
         onDispose { voiceController.release() }
     }
 
+    val playBillingManager = remember(context, backendStatusState) {
+        val connectedFlights = (backendStatusState as? com.example.net.BackendStatusUiState.Connected)?.snapshot?.flights
+        com.example.commerce.GooglePlayBillingManager(
+            context = context,
+            proProductIdProvider = { connectedFlights?.googlePlayProductPro ?: com.example.commerce.GooglePlayBillingManager.DEFAULT_PRO_PRODUCT_ID },
+            ultraProductIdProvider = { connectedFlights?.googlePlayProductUltra ?: com.example.commerce.GooglePlayBillingManager.DEFAULT_ULTRA_PRODUCT_ID },
+            onPurchaseReadyForVerification = { purchase, onFinished ->
+                viewModel.verifyGooglePlayPurchase(
+                    purchaseToken = purchase.purchaseToken,
+                    packageName = context.packageName
+                ) { shouldAcknowledge, message ->
+                    onFinished(shouldAcknowledge)
+                    scope.launch { snackbarHostState.showSnackbar(message) }
+                }
+            },
+            onUserMessage = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            }
+        )
+    }
+    val playBillingState by playBillingManager.uiState.collectAsStateWithLifecycle()
+
+    DisposableEffect(playBillingManager) {
+        playBillingManager.startConnection()
+        onDispose { playBillingManager.endConnection() }
+    }
+
+    val playBillingManager = remember(context, backendStatusState) {
+        val connectedFlights = (backendStatusState as? com.example.net.BackendStatusUiState.Connected)?.snapshot?.flights
+        com.example.commerce.GooglePlayBillingManager(
+            context = context,
+            proProductIdProvider = { connectedFlights?.googlePlayProductPro ?: com.example.commerce.GooglePlayBillingManager.DEFAULT_PRO_PRODUCT_ID },
+            ultraProductIdProvider = { connectedFlights?.googlePlayProductUltra ?: com.example.commerce.GooglePlayBillingManager.DEFAULT_ULTRA_PRODUCT_ID },
+            onPurchaseReadyForVerification = { purchase, onFinished ->
+                viewModel.verifyGooglePlayPurchase(
+                    purchaseToken = purchase.purchaseToken,
+                    packageName = context.packageName
+                ) { shouldAcknowledge, message ->
+                    onFinished(shouldAcknowledge)
+                    scope.launch { snackbarHostState.showSnackbar(message) }
+                }
+            },
+            onUserMessage = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            }
+        )
+    }
+    val playBillingState by playBillingManager.uiState.collectAsStateWithLifecycle()
+
+    DisposableEffect(playBillingManager) {
+        playBillingManager.startConnection()
+        onDispose { playBillingManager.endConnection() }
+    }
+
     LaunchedEffect(messages.size, autoSpeakEnabled) {
         if (autoSpeakEnabled) {
             val latest = messages.lastOrNull()
@@ -566,20 +620,28 @@ fun NeonAiApp(
                                 hasBackendSession = authState is com.example.auth.NeonAuthState.SignedIn &&
                                     (authState as com.example.auth.NeonAuthState.SignedIn).hasBackendSession,
                                 isStartingSubscription = subscriptionCheckoutBusy,
-                                onStartSubscriptionCheckout = { tier ->
-                                    viewModel.startSubscriptionCheckout(
-                                        tier = tier,
-                                        onReady = { session ->
-                                            if (!com.example.ai.ExternalAiHandoff.launchCustomTabOrBrowser(context, session.checkoutUrl)) {
-                                                scope.launch {
-                                                    snackbarHostState.showSnackbar("Unable to open secure Stripe Checkout window.")
-                                                }
-                                            }
-                                        },
-                                        onError = { msg ->
-                                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                                playBillingState = playBillingState,
+                                onLaunchGooglePlaySubscription = { tier ->
+                                    val activity = context as? android.app.Activity
+                                    val signedInUid = (authState as? com.example.auth.NeonAuthState.SignedIn)?.user?.uid.orEmpty()
+                                    val signedInAccount = if (signedInUid.isNotEmpty()) "fb_$signedInUid".take(128) else ""
+                                    if (activity == null || signedInAccount.isEmpty()) {
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("Sign in with Google first to subscribe via Google Play.")
                                         }
-                                    )
+                                    } else {
+                                        playBillingManager.launchSubscriptionPurchase(
+                                            activity = activity,
+                                            tier = tier,
+                                            accountId = signedInAccount
+                                        )
+                                    }
+                                },
+                                onRestoreGooglePlayPurchases = {
+                                    playBillingManager.restoreActiveSubscriptions()
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Checking Google Play for active subscriptions...")
+                                    }
                                 },
                                 onOpenAccountSettings = {
                                     controlsInitialSection = ControlsSection.BACKEND
@@ -663,6 +725,7 @@ fun NeonAiApp(
                 viewModel.authorizeSharedAiRequest("football_coach", requestId)
             },
             onReleaseCoachRequest = viewModel::releaseSharedAiRequest,
+            onProxyCoachRequest = viewModel::proxyCoachChat,
             modifier = Modifier.fillMaxSize()
         )
     }

@@ -172,7 +172,7 @@ class HttpQuotaBackendClient(
             val root = runCatching { JSONObject(response.body) }.getOrNull()
             val quotaJson = root?.optJSONObject("quota")
                 ?: root?.takeIf { it.has("usedToday") || it.has("used") }
-            val snapshot = quotaJson?.let(::parseSnapshot)
+            val snapshot = quotaJson?.let(::parseQuotaSnapshotJson)
 
             when {
                 response.statusCode in 200..299 && snapshot != null ->
@@ -195,31 +195,31 @@ class HttpQuotaBackendClient(
             QuotaRemoteOutcome.TransientError(ex.localizedMessage ?: "Unable to reach quota service.")
         }
     }
-
-    private fun parseSnapshot(obj: JSONObject): RemoteQuotaSnapshot? = runCatching {
-        val rawTier = obj.optString("tier", "FREE").trim().uppercase(Locale.US)
-        val tier = NeonMembershipTier.entries.firstOrNull { it.name == rawTier } ?: NeonMembershipTier.FREE
-        val limit = if (obj.isNull("dailyLimit")) null else obj.optInt("dailyLimit", 20).coerceAtLeast(1)
-        val usedKey = if (obj.has("usedToday")) "usedToday" else "used"
-        val remainingKey = if (obj.has("remainingToday")) "remainingToday" else "remaining"
-        val used = obj.optInt(usedKey, 0).coerceAtLeast(0)
-        val remaining = if (!obj.has(remainingKey) || obj.isNull(remainingKey)) {
-            if (limit == null) null else (limit - used).coerceAtLeast(0)
-        } else {
-            obj.optInt(remainingKey, ((limit ?: 20) - used).coerceAtLeast(0)).coerceAtLeast(0)
-        }
-        val dayKey = obj.optString("dayKeyUtc", "").trim()
-        val resetIso = obj.optString("resetAtIso", "").trim()
-        RemoteQuotaSnapshot(
-            tier = tier,
-            dailyLimit = limit,
-            usedToday = used,
-            remainingToday = remaining,
-            dayKeyUtc = dayKey,
-            resetAtIso = resetIso
-        )
-    }.getOrNull()
 }
+
+internal fun parseQuotaSnapshotJson(obj: JSONObject): RemoteQuotaSnapshot? = runCatching {
+    val rawTier = obj.optString("tier", "FREE").trim().uppercase(Locale.US)
+    val tier = NeonMembershipTier.entries.firstOrNull { it.name == rawTier } ?: NeonMembershipTier.FREE
+    val limit = if (obj.isNull("dailyLimit")) null else obj.optInt("dailyLimit", 20).coerceAtLeast(1)
+    val usedKey = if (obj.has("usedToday")) "usedToday" else "used"
+    val remainingKey = if (obj.has("remainingToday")) "remainingToday" else "remaining"
+    val used = obj.optInt(usedKey, 0).coerceAtLeast(0)
+    val remaining = if (!obj.has(remainingKey) || obj.isNull(remainingKey)) {
+        if (limit == null) null else (limit - used).coerceAtLeast(0)
+    } else {
+        obj.optInt(remainingKey, ((limit ?: 20) - used).coerceAtLeast(0)).coerceAtLeast(0)
+    }
+    val dayKey = obj.optString("dayKeyUtc", "").trim()
+    val resetIso = obj.optString("resetAtIso", "").trim()
+    RemoteQuotaSnapshot(
+        tier = tier,
+        dailyLimit = limit,
+        usedToday = used,
+        remainingToday = remaining,
+        dayKeyUtc = dayKey,
+        resetAtIso = resetIso
+    )
+}.getOrNull()
 
 /**
  * Concurrency-safe unified Free Plan quota coordinator (20 daily requests across all AI modules).
@@ -483,7 +483,22 @@ class NeonQuotaDelegate(
         val cleanId = requestId.trim()
         if (cleanId.isEmpty()) return _quotaState.value
 
-        val wasReleasedLocally = mutex.withLock {
+        val client = backendClient
+        if (client != null && client.isConfigured) {
+            val remote = client.release(accountId, cleanId)
+            return mutex.withLock {
+                val nowMs = clockMsProvider()
+                rolloverIfUtcDayChanged(nowMs)
+                if (remote is QuotaRemoteOutcome.Success) {
+                    consumedRequestIds.remove(cleanId)
+                    reconcileWithServerSnapshot(remote.snapshot, nowMs)
+                    enforcedByServer = true
+                }
+                publishState(nowMs)
+            }
+        }
+
+        return mutex.withLock {
             val nowMs = clockMsProvider()
             rolloverIfUtcDayChanged(nowMs)
             val removed = consumedRequestIds.remove(cleanId)
@@ -492,23 +507,7 @@ class NeonQuotaDelegate(
                 persistLocked()
             }
             publishState(nowMs)
-            removed
         }
-
-        val client = backendClient
-        if (client != null && client.isConfigured && wasReleasedLocally) {
-            val remote = client.release(accountId, cleanId)
-            mutex.withLock {
-                if (remote is QuotaRemoteOutcome.Success) {
-                    reconcileWithServerSnapshot(remote.snapshot, clockMsProvider())
-                    enforcedByServer = true
-                } else {
-                    enforcedByServer = false
-                }
-                publishState(clockMsProvider())
-            }
-        }
-        return _quotaState.value
     }
 
     fun recordCompletedExternalTaskImmediate(
@@ -555,6 +554,16 @@ class NeonQuotaDelegate(
             consumedRequestIds.clear()
             persistLocked()
         }
+    }
+
+    suspend fun applyServerSnapshot(
+        snapshot: RemoteQuotaSnapshot,
+        markConsumedId: String? = null
+    ): NeonQuotaState = mutex.withLock {
+        val nowMs = clockMsProvider()
+        reconcileWithServerSnapshot(snapshot, nowMs, markConsumedId = markConsumedId)
+        enforcedByServer = true
+        publishState(nowMs)
     }
 
     private fun reconcileWithServerSnapshot(

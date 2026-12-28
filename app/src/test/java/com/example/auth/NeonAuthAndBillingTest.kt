@@ -245,14 +245,22 @@ class NeonAuthAndBillingTest {
         assertTrue(freeRes is SubscriptionCheckoutOutcome.Error)
 
         // Missing auth token blocked client-side before network call
-        val unauthRes = client.createCheckoutSession(NeonMembershipTier.PRO, "idem_pro_001")
+        val unauthRes = client.createCheckoutSession(
+            tier = NeonMembershipTier.PRO,
+            provider = "stripe",
+            idempotencyKey = "idem_pro_001"
+        )
         assertTrue(unauthRes is SubscriptionCheckoutOutcome.Error)
         assertEquals(401, (unauthRes as SubscriptionCheckoutOutcome.Error).statusCode)
         assertEquals(0, transport.calls.size)
 
-        // Valid authenticated checkout succeeds
+        // Valid authenticated optional Stripe checkout succeeds
         currentToken = "nt1.user1.sig"
-        val okRes = client.createCheckoutSession(NeonMembershipTier.PRO, "idem_pro_001")
+        val okRes = client.createCheckoutSession(
+            tier = NeonMembershipTier.PRO,
+            provider = "stripe",
+            idempotencyKey = "idem_pro_001"
+        )
         assertTrue(okRes is SubscriptionCheckoutOutcome.Success)
         val session = (okRes as SubscriptionCheckoutOutcome.Success).session
         assertEquals("cs_test_123", session.sessionId)
@@ -261,8 +269,77 @@ class NeonAuthAndBillingTest {
 
         // Untrusted / insecure checkout URL rejected
         returnedUrl = "https://evil.example.com/steal-card"
-        val evilRes = client.createCheckoutSession(NeonMembershipTier.PRO, "idem_pro_001")
+        val evilRes = client.createCheckoutSession(
+            tier = NeonMembershipTier.PRO,
+            provider = "stripe",
+            idempotencyKey = "idem_pro_001"
+        )
         assertTrue(evilRes is SubscriptionCheckoutOutcome.Error)
+    }
+
+    @Test
+    fun `subscription billing client defaults to PayPal sign-in checkout URL`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        var capturedBody = ""
+        val transport = RecordingTransport { _, url, _, body ->
+            assertEquals("https://api.example.com/v1/billing/subscription/checkout", url)
+            capturedBody = body.orEmpty()
+            FlightHttpResponse(
+                201,
+                """{"ok":true,"provider":"paypal","sessionId":"I-PPSUB001","checkoutUrl":"https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=I-PPSUB001"}"""
+            )
+        }
+        val client = SubscriptionBillingClient(
+            baseUrlProvider = { "https://api.example.com" },
+            authTokenProvider = { "nt1.user1.sig" },
+            transport = transport,
+            ioDispatcher = dispatcher
+        )
+        val outcome = client.createCheckoutSession(tier = NeonMembershipTier.PRO)
+        assertTrue(outcome is SubscriptionCheckoutOutcome.Success)
+        val session = (outcome as SubscriptionCheckoutOutcome.Success).session
+        assertEquals("paypal", session.provider)
+        assertTrue(capturedBody.contains("\"provider\":\"paypal\""))
+        assertTrue(session.checkoutUrl.contains("sandbox.paypal.com"))
+    }
+
+    @Test
+    fun `google play billing verification sends purchase token and parses verified tier`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        var capturedUrl = ""
+        var capturedBody = ""
+        var capturedAuth = ""
+        val transport = RecordingTransport { method, url, headers, body ->
+            assertEquals("POST", method)
+            capturedUrl = url
+            capturedAuth = headers["Authorization"].orEmpty()
+            capturedBody = body.orEmpty()
+            FlightHttpResponse(
+                200,
+                """{"ok":true,"verified":true,"provider":"google_play","tier":"PRO","subscriptionId":"gp_abc123","subscriptionStatus":"active","currentPeriodEndIso":"2027-01-28T00:00:00Z"}"""
+            )
+        }
+        val client = SubscriptionBillingClient(
+            baseUrlProvider = { "https://api.example.com" },
+            authTokenProvider = { "nt1.user1.sig" },
+            transport = transport,
+            ioDispatcher = dispatcher
+        )
+        val outcome = client.verifyGooglePlayPurchase(
+            purchaseToken = "play_purchase_token_123456",
+            packageName = "com.aistudio.neonai.xkqrmz"
+        )
+        assertTrue(outcome is com.example.commerce.GooglePlayVerifyOutcome.Success)
+        val verified = outcome as com.example.commerce.GooglePlayVerifyOutcome.Success
+        assertEquals("https://api.example.com/v1/billing/google-play/verify", capturedUrl)
+        assertEquals("Bearer nt1.user1.sig", capturedAuth)
+        assertTrue(capturedBody.contains("play_purchase_token_123456"))
+        assertTrue(verified.verified)
+        assertEquals(NeonMembershipTier.PRO, verified.tier)
+        assertEquals(
+            64,
+            com.example.commerce.GooglePlayBillingManager.obfuscatedAccountIdFor("fb_alice").length
+        )
     }
 
     @Test

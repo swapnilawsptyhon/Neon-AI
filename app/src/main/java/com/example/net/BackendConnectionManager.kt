@@ -14,6 +14,14 @@ import org.json.JSONObject
 
 data class BackendFlightsStatus(
     val duffelConfigured: Boolean = false,
+    val defaultPaymentProvider: String = "google_play",
+    val thirdPartyPaymentsEnabled: Boolean = false,
+    val googlePlayConfigured: Boolean = false,
+    val googlePlayRtdnConfigured: Boolean = false,
+    val googlePlayProductPro: String = "neon_pro_monthly",
+    val googlePlayProductUltra: String = "neon_ultra_monthly",
+    val paypalConfigured: Boolean = false,
+    val paypalWebhookConfigured: Boolean = false,
     val stripeConfigured: Boolean = false,
     val stripeWebhookConfigured: Boolean = false,
     val duffelWebhookConfigured: Boolean = false,
@@ -243,6 +251,14 @@ class BackendConnectionManager(
 
             val flights = BackendFlightsStatus(
                 duffelConfigured = flightsObj.optBoolean("duffelConfigured", false),
+                defaultPaymentProvider = flightsObj.optString("defaultPaymentProvider", "google_play").ifBlank { "google_play" },
+                thirdPartyPaymentsEnabled = flightsObj.optBoolean("thirdPartyPaymentsEnabled", false),
+                googlePlayConfigured = flightsObj.optBoolean("googlePlayConfigured", false),
+                googlePlayRtdnConfigured = flightsObj.optBoolean("googlePlayRtdnConfigured", false),
+                googlePlayProductPro = flightsObj.optString("googlePlayProductPro", "neon_pro_monthly").ifBlank { "neon_pro_monthly" },
+                googlePlayProductUltra = flightsObj.optString("googlePlayProductUltra", "neon_ultra_monthly").ifBlank { "neon_ultra_monthly" },
+                paypalConfigured = flightsObj.optBoolean("paypalConfigured", false),
+                paypalWebhookConfigured = flightsObj.optBoolean("paypalWebhookConfigured", false),
                 stripeConfigured = flightsObj.optBoolean("stripeConfigured", false),
                 stripeWebhookConfigured = flightsObj.optBoolean("stripeWebhookConfigured", false),
                 duffelWebhookConfigured = flightsObj.optBoolean("duffelWebhookConfigured", false),
@@ -256,7 +272,10 @@ class BackendConnectionManager(
             val readiness = BackendReadiness(
                 flightBookingReady = readinessObj.optBoolean(
                     "flightBookingReady",
-                    flights.duffelConfigured && flights.stripeConfigured && flights.publicBaseUrlConfigured
+                    flights.thirdPartyPaymentsEnabled &&
+                        flights.duffelConfigured &&
+                        (flights.paypalConfigured || flights.stripeConfigured) &&
+                        flights.publicBaseUrlConfigured
                 ),
                 aiCouncilReadyCount = readinessObj.optInt(
                     "aiCouncilReadyCount",

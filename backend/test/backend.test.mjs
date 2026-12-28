@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.mjs';
 import { createSecretStore } from '../src/secretStore.mjs';
 import http from 'node:http';
@@ -16,6 +17,13 @@ import vercelHandler, {
 import { createFootballDataClient } from '../src/footballData.mjs';
 import { createOrderStore } from '../src/store.mjs';
 import { createQuotaStore, normalizeQuotaSubject } from '../src/quota.mjs';
+import { openSqliteDb } from '../src/sqliteDb.mjs';
+import {
+  createSqliteOrderStore,
+  createSqliteQuotaStore,
+  createSqliteRevocationStore,
+  migrateLegacyJsonIntoSqlite,
+} from '../src/sqliteStores.mjs';
 import { runLiveSmokeCheck } from '../scripts/smoke-live.mjs';
 import {
   validateCheckoutRequest,
@@ -46,6 +54,7 @@ function makeBaseConfig(overrides = {}) {
     STRIPE_WEBHOOK_SECRET,
     ADMIN_API_TOKEN: 'admin_test_token_value',
     APP_RETURN_SCHEME: 'neonai://flights/return',
+    ALLOW_THIRD_PARTY_PAYMENTS: 'true',
     ...overrides,
   });
 }
@@ -690,6 +699,7 @@ test('non-variable encrypted vault: claim locks route, encrypts keys on disk, ho
         body: JSON.stringify({
           updates: {
             PUBLIC_BASE_URL: 'https://flights.neonai.example',
+            ALLOW_THIRD_PARTY_PAYMENTS: 'true',
             DUFFEL_ACCESS_TOKEN: 'duffel_vault_plain_should_not_leak',
             STRIPE_SECRET_KEY: 'sk_vault_plain_should_not_leak',
             STRIPE_WEBHOOK_SECRET: 'whsec_vault_plain_should_not_leak',
@@ -760,6 +770,7 @@ test('mounted secret files work unattended with zero env vars and zero vault unl
   const tmpSecretsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-secret-files-'));
   try {
     fs.writeFileSync(path.join(tmpSecretsDir, 'duffel_access_token'), 'duffel_file_token\n', 'utf8');
+    fs.writeFileSync(path.join(tmpSecretsDir, 'allow_third_party_payments'), 'true\n', 'utf8');
     fs.writeFileSync(path.join(tmpSecretsDir, 'stripe_secret_key'), 'sk_file_key', 'utf8');
     fs.writeFileSync(path.join(tmpSecretsDir, 'STRIPE_WEBHOOK_SECRET'), 'whsec_file_secret', 'utf8');
     const secretStore = createSecretStore({ vaultDir: '', secretFileDirs: [tmpSecretsDir], baseEnv: {} });
@@ -3546,7 +3557,1405 @@ test('real client end-to-end mock journey: Firebase ID token -> session exchange
   );
 });
 
+test('remediation pass: startup config abort, persistent JTI revocation across restarts, nt1 re-exchange blocked, /v1/ai/chat authoritative proxy quota, and Stripe webhook price/invoice verification', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { createFirebaseAuthVerifier } = await import('../src/firebaseAuth.mjs');
+  const { createRevocationStore } = await import('../src/revocationStore.mjs');
+  const { assertProductionConfig } = await import('../src/config.mjs');
 
+  // 1. assertProductionConfig vault-state awareness + real standalone startup abort
+  assert.equal(
+    assertProductionConfig(loadConfig({ NODE_ENV: 'production' }), {
+      vaultEnabled: true,
+      vaultState: 'uninitialized',
+    }).ok,
+    false
+  );
+  assert.equal(
+    assertProductionConfig(
+      loadConfig({ NODE_ENV: 'production', VAULT_BOOTSTRAP_TOKEN: 'boot_token_at_least_16_chars' }),
+      { vaultEnabled: true, vaultState: 'uninitialized' }
+    ).ok,
+    true
+  );
+  assert.equal(
+    assertProductionConfig(loadConfig({ NODE_ENV: 'production' }), {
+      vaultEnabled: true,
+      vaultState: 'locked',
+    }).ok,
+    true
+  );
+  assert.equal(
+    assertProductionConfig(
+      loadConfig({ NODE_ENV: 'production', AUTH_TOKEN_SECRET: 'too_short' }),
+      { vaultEnabled: true, vaultState: 'locked' }
+    ).ok,
+    false
+  );
 
+  const badBootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-bad-boot-'));
+  try {
+    let exitedNonZero = false;
+    let stderrText = '';
+    try {
+      const serverEntry = fileURLToPath(new URL('../src/server.mjs', import.meta.url));
+      execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', serverEntry], {
+        env: {
+          PATH: process.env.PATH || '',
+          NODE_ENV: 'production',
+          ORDER_STORE_DIR: badBootDir,
+          PORT: '0',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 5000,
+      });
+    } catch (err) {
+      exitedNonZero = err.status !== 0;
+      stderrText = String(err.stderr || '');
+    }
+    assert.equal(exitedNonZero, true);
+    assert.match(stderrText, /INVALID_PRODUCTION_CONFIG|Invalid production configuration/);
+  } finally {
+    fs.rmSync(badBootDir, { recursive: true, force: true });
+  }
 
+  // 2. Persistent revocation survives restart + expired pruning + nt1 re-exchange blocked in prod
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
+  let clockMs = TEST_NOW_MS;
+  const nowSec = Math.floor(clockMs / 1000);
+  const h = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'kid-p' })).toString('base64url');
+  const p = Buffer.from(
+    JSON.stringify({
+      iss: 'https://securetoken.google.com/neon-persist-proj',
+      aud: 'neon-persist-proj',
+      sub: 'uid_persist_user',
+      iat: nowSec - 10,
+      auth_time: nowSec - 10,
+      exp: nowSec + 3600,
+    })
+  ).toString('base64url');
+  const sig = crypto.createSign('RSA-SHA256').update(`${h}.${p}`).end().sign(privateKey).toString('base64url');
+  const fbToken = `${h}.${p}.${sig}`;
+  const verifier = createFirebaseAuthVerifier({
+    projectId: 'neon-persist-proj',
+    certsProvider: async () => ({ 'kid-p': publicPem }),
+    now: () => clockMs,
+  });
 
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-persist-sec-'));
+  try {
+    const config = makeBaseConfig({
+      NODE_ENV: 'production',
+      FIREBASE_PROJECT_ID: 'neon-persist-proj',
+      AUTH_TOKEN_SECRET: 'persist_hmac_signing_secret_32_chars_min',
+      STRIPE_SECRET_KEY: 'sk_test_persist_1234',
+      STRIPE_WEBHOOK_SECRET: 'whsec_test_persist_5678',
+      STRIPE_PRICE_PRO: 'price_official_pro',
+      STRIPE_PRICE_ULTRA: 'price_official_ultra',
+      GEMINI_API_KEY: 'AIzaSyFakePersistKey1234567890',
+      GEMINI_MODEL: 'gemini-2.5-flash',
+      ADMIN_API_TOKEN: 'admin_test_token_persist_123456',
+    });
+
+    let geminiMode = 'ok';
+    let subResponse = {
+      id: 'sub_price_check',
+      status: 'active',
+      current_period_end: nowSec + 30 * 86_400,
+      items: { data: [{ price: { id: 'price_official_pro' } }] },
+      metadata: { owner_subject: 'fb_uid_persist_user', tier: 'ULTRA' }, // spoofed metadata!
+    };
+    const mockFetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/v1/subscriptions/sub_price_check')) {
+        return new Response(JSON.stringify(subResponse), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (s.includes(':generateContent')) {
+        if (geminiMode === 'fail') {
+          return new Response(
+            JSON.stringify({ error: { message: 'Boom sk_live_secretvalue99999' } }),
+            { status: 500, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { text: 'internal hidden thought', thought: true },
+                    { text: 'Genuine proxy reply.' },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const revStore1 = createRevocationStore({ persistDir, now: () => clockMs });
+    const quotaStore1 = createQuotaStore({ persistDir, dailyLimit: 2, now: () => clockMs });
+    let issuedToken = '';
+
+    await withServer(
+      {
+        config,
+        quotaStore: quotaStore1,
+        revocationStore: revStore1,
+        firebaseAuthVerifier: verifier,
+        fetchImpl: mockFetch,
+        now: () => clockMs,
+      },
+      async (baseUrl) => {
+        // Exchange Firebase token -> nt1.*
+        const sRes = await fetch(`${baseUrl}/v1/auth/session`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${fbToken}`, 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        assert.equal(sRes.status, 200);
+        const sBody = await sRes.json();
+        issuedToken = sBody.token;
+
+        // Re-exchange using nt1.* MUST be rejected in production (403)
+        const reEx = await fetch(`${baseUrl}/v1/auth/session`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${issuedToken}`, 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        assert.equal(reEx.status, 403);
+
+        // /v1/ai/chat rejects unauthenticated
+        assert.equal(
+          (await fetch(`${baseUrl}/v1/ai/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt: 'Hi' }),
+          })).status,
+          401
+        );
+
+        // /v1/ai/chat filters thought part, commits quota (1/2)
+        const chat1 = await fetch(`${baseUrl}/v1/ai/chat`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${issuedToken}`,
+            'Content-Type': 'application/json',
+            'X-Neon-Request-Id': 'chat_req_1',
+          },
+          body: JSON.stringify({ prompt: 'Say hello', module: 'chat' }),
+        });
+        assert.equal(chat1.status, 200);
+        const chat1Json = await chat1.json();
+        assert.equal(chat1Json.text, 'Genuine proxy reply.');
+        assert.equal(chat1Json.quota.used, 1);
+
+        // Upstream error refunds reservation and redacts secrets (still 1/2)
+        geminiMode = 'fail';
+        const chatFail = await fetch(`${baseUrl}/v1/ai/chat`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${issuedToken}`,
+            'Content-Type': 'application/json',
+            'X-Neon-Request-Id': 'chat_req_fail',
+          },
+          body: JSON.stringify({ prompt: 'Trigger fail', module: 'chat' }),
+        });
+        assert.equal(chatFail.status, 502);
+        const failText = await chatFail.text();
+        assert.equal(failText.includes('sk_live_secretvalue99999'), false);
+
+        geminiMode = 'ok';
+        const chat2 = await fetch(`${baseUrl}/v1/ai/chat`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${issuedToken}`,
+            'Content-Type': 'application/json',
+            'X-Neon-Request-Id': 'chat_req_2',
+          },
+          body: JSON.stringify({ prompt: 'Second task', module: 'coding' }),
+        });
+        assert.equal(chat2.status, 200);
+        assert.equal((await chat2.json()).quota.used, 2);
+
+        // Third task blocked by server-enforced limit (429)
+        const chat3 = await fetch(`${baseUrl}/v1/ai/chat`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${issuedToken}`,
+            'Content-Type': 'application/json',
+            'X-Neon-Request-Id': 'chat_req_3',
+          },
+          body: JSON.stringify({ prompt: 'Over limit', module: 'research' }),
+        });
+        assert.equal(chat3.status, 429);
+
+        // Stripe webhook cross-checks price.id (spoofed metadata ULTRA downgraded to PRO)
+        const signWh = (raw) => {
+          const ts = Math.floor(clockMs / 1000);
+          const wSig = crypto
+            .createHmac('sha256', config.stripe.webhookSecret)
+            .update(`${ts}.${raw}`)
+            .digest('hex');
+          return `t=${ts},v1=${wSig}`;
+        };
+        const subRaw = JSON.stringify({
+          id: 'evt_sub_price_check',
+          type: 'customer.subscription.created',
+          data: { object: { id: 'sub_price_check', metadata: { owner_subject: 'fb_uid_persist_user', tier: 'ULTRA' } } },
+        });
+        const subRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signWh(subRaw) },
+          body: subRaw,
+        });
+        assert.equal(subRes.status, 200);
+        assert.equal((await subRes.json()).tier, 'PRO');
+
+        // invoice.payment_failed while verified sub is still active MUST NOT falsely downgrade
+        const invActiveRaw = JSON.stringify({
+          id: 'evt_inv_still_active',
+          type: 'invoice.payment_failed',
+          data: { object: { subscription: 'sub_price_check' } },
+        });
+        const invActiveRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signWh(invActiveRaw) },
+          body: invActiveRaw,
+        });
+        assert.equal((await invActiveRes.json()).downgraded, false);
+
+        // invoice.payment_failed with verified past_due status + NO metadata downgrades via subscriptionId lookup
+        subResponse = {
+          id: 'sub_price_check',
+          status: 'past_due',
+          current_period_end: nowSec + 30 * 86_400,
+          items: { data: [{ price: { id: 'price_official_pro' } }] },
+          metadata: {},
+        };
+        const invFailRaw = JSON.stringify({
+          id: 'evt_inv_past_due',
+          type: 'invoice.payment_failed',
+          data: { object: { subscription: 'sub_price_check' } },
+        });
+        const invFailRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signWh(invFailRaw) },
+          body: invFailRaw,
+        });
+        assert.equal((await invFailRes.json()).downgraded, true);
+        assert.equal(quotaStore1.getStatus('fb_uid_persist_user').tier, 'FREE');
+
+        // Revoke nt1.* token
+        assert.equal(
+          (await fetch(`${baseUrl}/v1/auth/revoke`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${issuedToken}` },
+          })).status,
+          200
+        );
+      }
+    );
+
+    // Simulate server restart: brand new revocationStore loaded from same persistDir
+    const revStore2 = createRevocationStore({ persistDir, now: () => clockMs });
+    const quotaStore2 = createQuotaStore({ persistDir, dailyLimit: 2, now: () => clockMs });
+    await withServer(
+      {
+        config,
+        quotaStore: quotaStore2,
+        revocationStore: revStore2,
+        firebaseAuthVerifier: verifier,
+        fetchImpl: mockFetch,
+        now: () => clockMs,
+      },
+      async (baseUrl) => {
+        const afterRestart = await fetch(`${baseUrl}/v1/quota`, {
+          headers: { Authorization: `Bearer ${issuedToken}` },
+        });
+        assert.equal(afterRestart.status, 401);
+      }
+    );
+
+    // Advance past token expiry -> revoked entry prunes cleanly
+    clockMs += 3601_000;
+    assert.equal(revStore2.size(), 0);
+  } finally {
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+test('33. ACID SQLite replaces Postgres: migration, online backup, 20-question Free Plan counting, multimodal proxy, and Stripe mock subscription flow', async () => {
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-sqlite-e2e-'));
+  const backupPath = path.join(persistDir, 'neon-ai-backup.db');
+  const restoredDir = path.join(persistDir, 'restored');
+  let clockMs = Date.parse('2026-12-28T10:00:00.000Z');
+  const nowSec = Math.floor(clockMs / 1000);
+  const { createFirebaseAuthVerifier } = await import('../src/firebaseAuth.mjs');
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const jwtHeader = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'kid-sqlite-e2e' })).toString('base64url');
+  const jwtPayload = Buffer.from(
+    JSON.stringify({
+      iss: 'https://securetoken.google.com/neon-test-proj',
+      aud: 'neon-test-proj',
+      sub: 'sqlite_uid_alice',
+      email: 'alice@neon.example',
+      email_verified: true,
+      iat: nowSec - 10,
+      auth_time: nowSec - 10,
+      exp: nowSec + 3600,
+    })
+  ).toString('base64url');
+  const jwtSig = crypto
+    .createSign('RSA-SHA256')
+    .update(`${jwtHeader}.${jwtPayload}`)
+    .end()
+    .sign(privateKey)
+    .toString('base64url');
+  const fbToken = `${jwtHeader}.${jwtPayload}.${jwtSig}`;
+  const verifier = createFirebaseAuthVerifier({
+    projectId: 'neon-test-proj',
+    certsProvider: async () => ({ 'kid-sqlite-e2e': publicPem }),
+    now: () => clockMs,
+  });
+  const ownerSubject = 'fb_sqlite_uid_alice';
+  const config = makeBaseConfig({
+    NODE_ENV: 'production',
+    ORDER_STORE_DIR: persistDir,
+    FIREBASE_PROJECT_ID: 'neon-test-proj',
+    AUTH_TOKEN_SECRET: 'sqlite_e2e_hmac_secret_at_least_32_chars_long',
+    ADMIN_API_TOKEN: 'admin_sqlite_e2e_token_32chars_ok',
+    STRIPE_SECRET_KEY: 'sk_test_sqlite_mock_key',
+    STRIPE_WEBHOOK_SECRET: 'whsec_sqlite_mock_secret',
+    STRIPE_PRICE_PRO: 'price_official_pro_20',
+    STRIPE_PRICE_ULTRA: 'price_official_ultra_40',
+    GEMINI_API_KEY: 'gem_sqlite_mock_key',
+    FREE_DAILY_LIMIT: '20',
+    RATE_LIMIT_PER_MINUTE: '200',
+    REQUIRE_CLIENT_AUTH: 'true',
+  });
+  const signWh = (raw) => signStripe(raw, config.stripe.webhookSecret, Math.floor(clockMs / 1000));
+
+  try {
+    // 1) Seed legacy JSON files and confirm one-time idempotent migration into SQLite
+    fs.writeFileSync(
+      path.join(persistDir, 'neon-flight-store.json'),
+      JSON.stringify({
+        orders: [
+          {
+            orderId: 'ord_legacy_mig_1',
+            idempotencyKey: 'idem_legacy_1',
+            ownerSubject: 'sqlite_uid_alice',
+            status: 'TICKETED',
+            updatedAtIso: new Date(clockMs).toISOString(),
+          },
+        ],
+        processedEvents: ['evt_legacy_seen_1'],
+      })
+    );
+    fs.writeFileSync(
+      path.join(persistDir, 'neon-quota-store.json'),
+      JSON.stringify({
+        accounts: {
+          [normalizeQuotaSubject('legacy_uid_bob')]: {
+            tier: 'PRO',
+            dayKey: '2026-12-28',
+            used: 4,
+            subscriptionId: 'sub_legacy_bob',
+            subscriptionStatus: 'active',
+          },
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(persistDir, 'neon-revoked-jtis.json'),
+      JSON.stringify({ revoked: { jti_legacy_1: nowSec + 3600 } })
+    );
+
+    const db1 = openSqliteDb({ persistDir });
+    const mig = migrateLegacyJsonIntoSqlite(db1, persistDir, { now: () => clockMs });
+    assert.equal(mig.migratedOrders, 1);
+    assert.equal(mig.migratedAccounts, 1);
+    assert.equal(mig.migratedRevoked, 1);
+    // Re-running migration is idempotent (tables already non-empty)
+    const mig2 = migrateLegacyJsonIntoSqlite(db1, persistDir, { now: () => clockMs });
+    assert.equal(mig2.migratedOrders, 0);
+    assert.equal(mig2.migratedAccounts, 0);
+    assert.equal(mig2.migratedRevoked, 0);
+
+    const orderStore1 = createSqliteOrderStore(db1, { now: () => clockMs });
+    const quotaStore1 = createSqliteQuotaStore(db1, { dailyLimit: 20, now: () => clockMs });
+    const revStore1 = createSqliteRevocationStore(db1, { now: () => clockMs });
+    assert.equal(orderStore1.storageEngine, 'sqlite');
+    assert.equal(orderStore1.getOrder('ord_legacy_mig_1')?.status, 'TICKETED');
+    assert.equal(orderStore1.hasProcessedEvent('evt_legacy_seen_1'), true);
+    assert.equal(quotaStore1.getStatus('legacy_uid_bob').tier, 'PRO');
+    assert.equal(revStore1.has('jti_legacy_1'), true);
+
+    // 2) Mock Stripe + Gemini HTTP transport
+    let failNextGemini = false;
+    let lastGeminiPayload = null;
+    let capturedStripeCheckoutBody = '';
+    let remoteSubStatus = 'active';
+    const mockFetch = async (url, init = {}) => {
+      const s = String(url);
+      if (s.includes('generativelanguage.googleapis.com')) {
+        lastGeminiPayload = JSON.parse(String(init.body || '{}'));
+        if (failNextGemini) {
+          failNextGemini = false;
+          return new Response(JSON.stringify({ error: { message: 'Temporary upstream overload' } }), {
+            status: 503,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'Mock Gemini verified answer.' }] } }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('api.stripe.com/v1/checkout/sessions') && init.method === 'POST') {
+        capturedStripeCheckoutBody = String(init.body || '');
+        return new Response(
+          JSON.stringify({
+            id: 'cs_test_sub_pro_1',
+            url: 'https://checkout.stripe.com/c/pay/cs_test_sub_pro_1',
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('api.stripe.com/v1/subscriptions/sub_mock_pro_e2e')) {
+        return new Response(
+          JSON.stringify({
+            id: 'sub_mock_pro_e2e',
+            status: remoteSubStatus,
+            current_period_end: Math.floor(clockMs / 1000) + 30 * 86_400,
+            items: { data: [{ price: { id: 'price_official_pro_20' } }] },
+            metadata: remoteSubStatus === 'past_due' ? {} : { owner_subject: ownerSubject, tier: 'PRO' },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    let sessionToken = '';
+    const tinyPngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aW18AAAAASUVORK5CYII=';
+
+    await withServer(
+      {
+        config,
+        store: orderStore1,
+        quotaStore: quotaStore1,
+        revocationStore: revStore1,
+        firebaseAuthVerifier: verifier,
+        fetchImpl: mockFetch,
+        now: () => clockMs,
+      },
+      async (baseUrl) => {
+        // /health reports sqlite engine
+        const health = await (await fetch(`${baseUrl}/health`)).json();
+        assert.equal(health.flights.storageEngine, 'sqlite');
+
+        // Exchange Firebase token -> nt1.* session token
+        const sess = await (
+          await fetch(`${baseUrl}/v1/auth/session`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${fbToken}`, 'Content-Type': 'application/json' },
+            body: '{}',
+          })
+        ).json();
+        sessionToken = sess.token;
+        assert.ok(sessionToken.startsWith('nt1.'));
+
+        // Reject invalid attachment mime type (no quota charged)
+        const badAttRes = await fetch(`${baseUrl}/v1/ai/chat`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${sessionToken}`,
+            'Content-Type': 'application/json',
+            'X-Neon-Request-Id': 'q_bad_mime',
+          },
+          body: JSON.stringify({
+            prompt: 'Inspect file',
+            attachment: { mimeType: 'text/html', dataBase64: Buffer.from('<script>').toString('base64') },
+          }),
+        });
+        assert.equal(badAttRes.status, 400);
+
+        // Ask 20 real questions across modules -> counts 1..20, remaining 19..0
+        const modules = ['chat', 'coding', 'shopper', 'research', 'football_coach', 'muse', 'agent'];
+        for (let i = 1; i <= 20; i++) {
+          const bodyObj = {
+            prompt: `Free plan question #${i}`,
+            module: modules[(i - 1) % modules.length],
+            ...(i === 2 ? { attachment: { mimeType: 'image/png', dataBase64: tinyPngBase64 }, responseMimeType: 'application/json' } : {}),
+          };
+          const res = await fetch(`${baseUrl}/v1/ai/chat`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${sessionToken}`,
+              'Content-Type': 'application/json',
+              'X-Neon-Request-Id': `free_q_${i}`,
+            },
+            body: JSON.stringify(bodyObj),
+          });
+          assert.equal(res.status, 200, `Question ${i} should succeed`);
+          const json = await res.json();
+          assert.equal(json.quota.tier, 'FREE');
+          assert.equal(json.quota.dailyLimit, 20);
+          assert.equal(json.quota.used, i);
+          assert.equal(json.quota.remaining, 20 - i);
+          if (i === 2) {
+            const userParts = lastGeminiPayload.contents.at(-1).parts;
+            assert.equal(userParts[0].inlineData.mimeType, 'image/png');
+            assert.equal(lastGeminiPayload.generationConfig.responseMimeType, 'application/json');
+          }
+          // Mid-way failed Gemini request refunds atomically so count stays at 10
+          if (i === 10) {
+            failNextGemini = true;
+            const failRes = await fetch(`${baseUrl}/v1/ai/chat`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${sessionToken}`,
+                'Content-Type': 'application/json',
+                'X-Neon-Request-Id': 'free_q_refund_10',
+              },
+              body: JSON.stringify({ prompt: 'Will fail upstream', module: 'chat' }),
+            });
+            assert.equal(failRes.status, 502);
+            const afterFail = await (
+              await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${sessionToken}` } })
+            ).json();
+            assert.equal(afterFail.used, 10);
+            assert.equal(afterFail.remaining, 10);
+          }
+        }
+
+        // Already-committed request cannot be refunded (409)
+        const refundCommitted = await fetch(`${baseUrl}/v1/quota/release`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${config.adminApiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ accountId: ownerSubject, requestId: 'free_q_1' }),
+        });
+        assert.equal(refundCommitted.status, 409);
+
+        // 21st question on FREE plan is blocked with 429
+        const q21Blocked = await fetch(`${baseUrl}/v1/ai/chat`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${sessionToken}`,
+            'Content-Type': 'application/json',
+            'X-Neon-Request-Id': 'free_q_21_blocked',
+          },
+          body: JSON.stringify({ prompt: 'Question 21 should be blocked', module: 'chat' }),
+        });
+        assert.equal(q21Blocked.status, 429);
+        const q21Json = await q21Blocked.json();
+        assert.equal(q21Json.code, 'QUOTA_EXCEEDED');
+        assert.equal(q21Json.used, 20);
+        assert.equal(q21Json.remaining, 0);
+
+        // Start Stripe mock subscription checkout with spoofed priceId/amountCents -> server ignores spoof
+        const subCheckoutRes = await fetch(`${baseUrl}/v1/billing/subscription/checkout`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${sessionToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            tier: 'PRO',
+            priceId: 'price_spoofed_free_0',
+            amountCents: 1,
+          }),
+        });
+        assert.equal(subCheckoutRes.status, 201);
+        assert.ok(capturedStripeCheckoutBody.includes('price_official_pro_20'));
+        assert.equal(capturedStripeCheckoutBody.includes('price_spoofed_free_0'), false);
+
+        // Signed Stripe checkout.session.completed webhook upgrades account to PRO
+        const checkoutEvtRaw = JSON.stringify({
+          id: 'evt_sqlite_sub_checkout_1',
+          type: 'checkout.session.completed',
+          data: {
+            object: {
+              id: 'cs_test_sub_pro_1',
+              mode: 'subscription',
+              payment_status: 'paid',
+              subscription: 'sub_mock_pro_e2e',
+              metadata: { owner_subject: ownerSubject, tier: 'PRO' },
+            },
+          },
+        });
+        const wh1 = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signWh(checkoutEvtRaw) },
+          body: checkoutEvtRaw,
+        });
+        assert.equal(wh1.status, 200);
+        assert.equal((await wh1.json()).tier, 'PRO');
+
+        // Replaying the exact same Stripe webhook is idempotent (duplicate: true)
+        const whDup = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signWh(checkoutEvtRaw) },
+          body: checkoutEvtRaw,
+        });
+        assert.equal(whDup.status, 200);
+        assert.equal((await whDup.json()).duplicate, true);
+
+        // 21st question NOW succeeds under PRO!
+        const q21Pro = await fetch(`${baseUrl}/v1/ai/chat`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${sessionToken}`,
+            'Content-Type': 'application/json',
+            'X-Neon-Request-Id': 'pro_q_21_ok',
+          },
+          body: JSON.stringify({ prompt: 'Question 21 on PRO', module: 'chat' }),
+        });
+        assert.equal(q21Pro.status, 200);
+        assert.equal((await q21Pro.json()).quota.tier, 'PRO');
+      }
+    );
+
+    // 3) Online backup + integrity verification + close/reopen restart durability
+    await db1.backupTo(backupPath);
+    assert.equal(db1.integrityCheck().ok, true);
+    db1.close();
+
+    fs.mkdirSync(restoredDir, { recursive: true });
+    fs.copyFileSync(backupPath, path.join(restoredDir, 'neon-ai.db'));
+    const db2 = openSqliteDb({ persistDir: restoredDir });
+    const orderStore2 = createSqliteOrderStore(db2, { now: () => clockMs });
+    const quotaStore2 = createSqliteQuotaStore(db2, { dailyLimit: 20, now: () => clockMs });
+    const revStore2 = createSqliteRevocationStore(db2, { now: () => clockMs });
+    assert.equal(db2.integrityCheck().ok, true);
+    assert.equal(quotaStore2.getStatus(ownerSubject).tier, 'PRO');
+    assert.equal(quotaStore2.getStatus(ownerSubject).dailyLimit, null);
+    assert.equal(quotaStore2.getStatus(ownerSubject).used, 0);
+    assert.equal(orderStore2.hasProcessedEvent('evt_sqlite_sub_checkout_1'), true);
+    assert.equal(revStore2.has('jti_legacy_1'), true);
+
+    // 4) Verified invoice.payment_failed (past_due, empty metadata) downgrades back to FREE via indexed subscription_id
+    remoteSubStatus = 'past_due';
+    await withServer(
+      {
+        config,
+        store: orderStore2,
+        quotaStore: quotaStore2,
+        revocationStore: revStore2,
+        firebaseAuthVerifier: verifier,
+        fetchImpl: mockFetch,
+        now: () => clockMs,
+      },
+      async (baseUrl) => {
+        const failRaw = JSON.stringify({
+          id: 'evt_sqlite_inv_fail_1',
+          type: 'invoice.payment_failed',
+          data: { object: { subscription: 'sub_mock_pro_e2e' } },
+        });
+        const failWh = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signWh(failRaw) },
+          body: failRaw,
+        });
+        assert.equal(failWh.status, 200);
+        assert.equal((await failWh.json()).downgraded, true);
+        const downgradedStatus = quotaStore2.getStatus(ownerSubject);
+        assert.equal(downgradedStatus.tier, 'FREE');
+        assert.equal(downgradedStatus.used, 20);
+        assert.equal(downgradedStatus.remaining, 0);
+        assert.equal(downgradedStatus.exhausted, true);
+
+        const q22Blocked = await fetch(`${baseUrl}/v1/ai/chat`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${sessionToken}`,
+            'Content-Type': 'application/json',
+            'X-Neon-Request-Id': 'free_q_22_after_downgrade',
+          },
+          body: JSON.stringify({ prompt: 'Blocked after downgrade', module: 'chat' }),
+        });
+        assert.equal(q22Blocked.status, 429);
+
+        // 5) UTC midnight rollover expires old 1h session token (401) and resets Free quota to 0/20
+        clockMs = Date.parse('2026-12-29T00:00:05.000Z');
+        const expiredRes = await fetch(`${baseUrl}/v1/quota`, {
+          headers: { Authorization: `Bearer ${sessionToken}` },
+        });
+        assert.equal(expiredRes.status, 401);
+        const nextDay = quotaStore2.getStatus(ownerSubject);
+        assert.equal(nextDay.tier, 'FREE');
+        assert.equal(nextDay.used, 0);
+        assert.equal(nextDay.remaining, 20);
+      }
+    );
+
+    db2.close();
+  } finally {
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+test('34. PayPal Checkout default (sign in & pay) for flights & subscriptions with Stripe as optional alternative', async () => {
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-paypal-e2e-'));
+  const clockMs = Date.parse('2026-12-28T12:00:00.000Z');
+  const nowSec = Math.floor(clockMs / 1000);
+  const { createFirebaseAuthVerifier } = await import('../src/firebaseAuth.mjs');
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const h = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'kid-pp' })).toString('base64url');
+  const p = Buffer.from(
+    JSON.stringify({
+      iss: 'https://securetoken.google.com/neon-pp-proj',
+      aud: 'neon-pp-proj',
+      sub: 'pp_alice',
+      email: 'alice@paypal.example',
+      email_verified: true,
+      iat: nowSec - 10,
+      auth_time: nowSec - 10,
+      exp: nowSec + 3600,
+    })
+  ).toString('base64url');
+  const sig = crypto.createSign('RSA-SHA256').update(`${h}.${p}`).end().sign(privateKey).toString('base64url');
+  const fbToken = `${h}.${p}.${sig}`;
+  const verifier = createFirebaseAuthVerifier({
+    projectId: 'neon-pp-proj',
+    certsProvider: async () => ({ 'kid-pp': publicPem }),
+    now: () => clockMs,
+  });
+
+  const config = makeBaseConfig({
+    NODE_ENV: 'production',
+    ORDER_STORE_DIR: persistDir,
+    FIREBASE_PROJECT_ID: 'neon-pp-proj',
+    AUTH_TOKEN_SECRET: 'paypal_e2e_hmac_secret_at_least_32_chars_long',
+    ADMIN_API_TOKEN: 'admin_paypal_e2e_token_32chars_ok',
+    ALLOW_THIRD_PARTY_PAYMENTS: 'true',
+    DEFAULT_PAYMENT_PROVIDER: 'paypal',
+    PAYPAL_ENV: 'sandbox',
+    PAYPAL_CLIENT_ID: 'pp_client_id_test',
+    PAYPAL_CLIENT_SECRET: 'pp_client_secret_test',
+    PAYPAL_WEBHOOK_ID: 'WH-PP-TEST-123',
+    PAYPAL_PLAN_PRO: 'P-OFFICIAL-PRO',
+    PAYPAL_PLAN_ULTRA: 'P-OFFICIAL-ULTRA',
+    STRIPE_SECRET_KEY: 'sk_test_optional_stripe',
+    STRIPE_PRICE_PRO: 'price_opt_pro',
+    DUFFEL_ACCESS_TOKEN: 'duffel_test_pp_tok',
+    PUBLIC_BASE_URL: 'https://api.neonai.example',
+    REQUIRE_CLIENT_AUTH: 'true',
+  });
+
+  const db = openSqliteDb({ persistDir });
+  const store = createSqliteOrderStore(db, { now: () => clockMs });
+  const quotaStore = createSqliteQuotaStore(db, { dailyLimit: 20, now: () => clockMs });
+  const revStore = createSqliteRevocationStore(db, { now: () => clockMs });
+  store.cacheOffer({
+    offerId: 'off_pp_sfo_hnd',
+    carrierCode: 'JL',
+    carrierName: 'Japan Airlines',
+    flightNumber: 'JL1',
+    originCode: 'SFO',
+    destCode: 'HND',
+    departureDate: '2027-02-15',
+    departureTime: '12:00',
+    arrivalTime: '16:30+1',
+    cabinClass: 'Economy',
+    currency: 'USD',
+    totalAmountCents: 65000,
+    rawTotalAmount: '650.00',
+    duffelPassengerIds: ['pas_pp_1'],
+    checkoutSupported: true,
+    expiresAtIso: new Date(clockMs + 3600_000).toISOString(),
+  });
+
+  let captureAmountOverride = '650.00';
+  let webhookValid = true;
+  let capturedStripe = false;
+  let duffelIssuedCount = 0;
+  let ppSubStatus = 'ACTIVE';
+  let lastCustomOrderId = '';
+  const mockFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes('/v1/oauth2/token')) {
+      return new Response(JSON.stringify({ access_token: 'pp_tok_123', expires_in: 3600 }), { status: 200 });
+    }
+    if (s.includes('/v2/checkout/orders') && init.method === 'POST' && !s.includes('/capture')) {
+      const parsed = JSON.parse(String(init.body || '{}'));
+      lastCustomOrderId = parsed.purchase_units[0].custom_id;
+      return new Response(
+        JSON.stringify({
+          id: 'PPORD123',
+          links: [{ rel: 'approve', href: 'https://www.sandbox.paypal.com/checkoutnow?token=PPORD123' }],
+        }),
+        { status: 201 }
+      );
+    }
+    if (s.includes('/v2/checkout/orders/PPORD123/capture')) {
+      return new Response(
+        JSON.stringify({
+          id: 'PPORD123',
+          status: 'COMPLETED',
+          payer: { email_address: 'buyer@paypal.example' },
+          purchase_units: [
+            {
+              custom_id: lastCustomOrderId,
+              payments: {
+                captures: [
+                  {
+                    id: 'CAP999',
+                    status: 'COMPLETED',
+                    amount: { currency_code: 'USD', value: captureAmountOverride },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 201 }
+      );
+    }
+    if (s.includes('/v1/billing/subscriptions') && init.method === 'POST') {
+      const body = JSON.parse(String(init.body || '{}'));
+      assert.equal(body.plan_id, 'P-OFFICIAL-PRO');
+      return new Response(
+        JSON.stringify({
+          id: 'I-PPSUB001',
+          links: [{ rel: 'approve', href: 'https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=I-PPSUB001' }],
+        }),
+        { status: 201 }
+      );
+    }
+    if (s.includes('/v1/billing/subscriptions/I-PPSUB001')) {
+      return new Response(
+        JSON.stringify({
+          id: 'I-PPSUB001',
+          plan_id: 'P-OFFICIAL-PRO',
+          status: ppSubStatus,
+          custom_id: 'fb_pp_alice',
+          billing_info: { next_billing_time: new Date(clockMs + 30 * 86_400_000).toISOString() },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes('/v1/notifications/verify-webhook-signature')) {
+      return new Response(JSON.stringify({ verification_status: webhookValid ? 'SUCCESS' : 'FAILURE' }), {
+        status: 200,
+      });
+    }
+    if (s.includes('api.stripe.com/v1/checkout/sessions')) {
+      capturedStripe = true;
+      return new Response(
+        JSON.stringify({ id: 'cs_opt_1', url: 'https://checkout.stripe.com/c/pay/cs_opt_1' }),
+        { status: 200 }
+      );
+    }
+    if (s.includes('api.duffel.com/air/orders')) {
+      duffelIssuedCount += 1;
+      return new Response(
+        JSON.stringify({ data: { id: 'ord_duf_pp_1', booking_reference: 'PPPNR1', documents: [] } }),
+        { status: 201 }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    await withServer(
+      {
+        config,
+        store,
+        quotaStore,
+        revocationStore: revStore,
+        firebaseAuthVerifier: verifier,
+        fetchImpl: mockFetch,
+        now: () => clockMs,
+      },
+      async (baseUrl) => {
+        // 1) Provider discovery exposes PayPal as default and Stripe as optional
+        const providers = await (await fetch(`${baseUrl}/v1/billing/providers`)).json();
+        assert.equal(providers.defaultProvider, 'paypal');
+        assert.equal(providers.providers.find((x) => x.id === 'paypal').configured, true);
+        assert.equal(providers.providers.find((x) => x.id === 'stripe').optional, true);
+
+        const sess = await (
+          await fetch(`${baseUrl}/v1/auth/session`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${fbToken}`, 'Content-Type': 'application/json' },
+            body: '{}',
+          })
+        ).json();
+        const token = sess.token;
+
+        // 2) Subscription checkout defaults to PayPal (no Stripe called)
+        const ppSub = await fetch(`${baseUrl}/v1/billing/subscription/checkout`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tier: 'PRO', planId: 'P-SPOOFED' }),
+        });
+        assert.equal(ppSub.status, 201);
+        const ppSubJson = await ppSub.json();
+        assert.equal(ppSubJson.provider, 'paypal');
+        assert.equal(capturedStripe, false);
+        assert.ok(ppSubJson.checkoutUrl.includes('sandbox.paypal.com'));
+
+        // 3) Explicitly choosing Stripe works as an option
+        const optStripe = await fetch(`${baseUrl}/v1/billing/subscription/checkout`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tier: 'PRO', provider: 'stripe' }),
+        });
+        assert.equal(optStripe.status, 201);
+        assert.equal((await optStripe.json()).provider, 'stripe');
+        assert.equal(capturedStripe, true);
+
+        // 4) PayPal webhook rejects bad signature (401)
+        const ppHeaders = {
+          'Content-Type': 'application/json',
+          'paypal-auth-algo': 'SHA256withRSA',
+          'paypal-cert-url': 'https://api.sandbox.paypal.com/v1/notifications/certs/CERT-1',
+          'paypal-transmission-id': 'tx-1',
+          'paypal-transmission-sig': 'sig-1',
+          'paypal-transmission-time': new Date(clockMs).toISOString(),
+        };
+        webhookValid = false;
+        const badWh = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
+          method: 'POST',
+          headers: ppHeaders,
+          body: JSON.stringify({ id: 'WH-BAD-1', event_type: 'BILLING.SUBSCRIPTION.ACTIVATED', resource: { id: 'I-PPSUB001' } }),
+        });
+        assert.equal(badWh.status, 401);
+
+        // 5) Valid PayPal webhook activates PRO & duplicate is idempotent
+        webhookValid = true;
+        const actBody = JSON.stringify({
+          id: 'WH-ACT-1',
+          event_type: 'BILLING.SUBSCRIPTION.ACTIVATED',
+          resource: { id: 'I-PPSUB001' },
+        });
+        const actRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
+          method: 'POST',
+          headers: ppHeaders,
+          body: actBody,
+        });
+        assert.equal(actRes.status, 200);
+        assert.equal((await actRes.json()).tier, 'PRO');
+        assert.equal(quotaStore.getStatus('fb_pp_alice').tier, 'PRO');
+
+        const dupRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
+          method: 'POST',
+          headers: ppHeaders,
+          body: actBody,
+        });
+        assert.equal((await dupRes.json()).duplicate, true);
+
+        // 6) Cancelled PayPal subscription downgrades back to FREE
+        ppSubStatus = 'CANCELLED';
+        const cancelRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
+          method: 'POST',
+          headers: ppHeaders,
+          body: JSON.stringify({
+            id: 'WH-CAN-1',
+            event_type: 'BILLING.SUBSCRIPTION.CANCELLED',
+            resource: { id: 'I-PPSUB001' },
+          }),
+        });
+        assert.equal((await cancelRes.json()).downgraded, true);
+        assert.equal(quotaStore.getStatus('fb_pp_alice').tier, 'FREE');
+
+        // 7) Live flight checkout defaults to PayPal; return captures exact amount and issues Duffel ticket
+        const flightCo = await fetch(`${baseUrl}/v1/flights/checkout`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': 'idem_pp_flight_1',
+          },
+          body: JSON.stringify({
+            offerId: 'off_pp_sfo_hnd',
+            traveler: {
+              firstName: 'Alice',
+              lastName: 'PayPal',
+              dateOfBirth: '1993-04-12',
+              email: 'alice@paypal.example',
+              phone: '+14155550122',
+            },
+          }),
+        });
+        assert.equal(flightCo.status, 201);
+        const flightCoJson = await flightCo.json();
+        assert.equal(flightCoJson.provider, 'paypal');
+        assert.ok(flightCoJson.checkoutUrl.includes('sandbox.paypal.com'));
+
+        // Mismatched PayPal token returns 400
+        const badRet = await fetch(
+          `${baseUrl}/v1/flights/checkout/return?provider=paypal&order_id=${flightCoJson.orderId}&token=WRONGTOK`
+        );
+        assert.equal(badRet.status, 400);
+
+        // Exact capture issues Duffel ticket!
+        captureAmountOverride = '650.00';
+        const okRet = await fetch(
+          `${baseUrl}/v1/flights/checkout/return?provider=paypal&order_id=${flightCoJson.orderId}&token=PPORD123`
+        );
+        assert.equal(okRet.status, 200);
+        const retHtml = await okRet.text();
+        assert.ok(retHtml.includes('PAYMENT VERIFIED'));
+        assert.equal(duffelIssuedCount, 1);
+        assert.equal(store.getOrder(flightCoJson.orderId).status, 'TICKETED');
+      }
+    );
+  } finally {
+    db.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+test('Production safety guards: single-instance SQLite enforcement, PayPal completeness & live webhook requirement, and /health reporting', async () => {
+  const { assertProductionConfig } = await import('../src/config.mjs');
+  const { openSqliteDb } = await import('../src/sqliteDb.mjs');
+  const { createSqliteOrderStore, createSqliteQuotaStore, createSqliteRevocationStore } =
+    await import('../src/sqliteStores.mjs');
+
+  const baseProdEnv = {
+    NODE_ENV: 'production',
+    FIREBASE_PROJECT_ID: 'neon-guard-test',
+    AUTH_TOKEN_SECRET: 'a_very_strong_secret_key_over_32_characters_long',
+    DUFFEL_ACCESS_TOKEN: 'duffel_live_placeholder',
+    PUBLIC_BASE_URL: 'https://api.example.com',
+  };
+
+  // Reject MULTI_INSTANCE=true
+  const multiFlag = assertProductionConfig(loadConfig({ ...baseProdEnv, MULTI_INSTANCE: 'true' }));
+  assert.equal(multiFlag.ok, false);
+  assert.ok(multiFlag.errors.some((e) => e.includes('single-instance only')));
+
+  // Reject INSTANCE_COUNT>1
+  const multiCount = assertProductionConfig(loadConfig({ ...baseProdEnv, INSTANCE_COUNT: '2' }));
+  assert.equal(multiCount.ok, false);
+  assert.ok(multiCount.errors.some((e) => e.includes('single-instance only')));
+
+  // Reject PAYPAL_CLIENT_ID without PAYPAL_CLIENT_SECRET
+  const halfPayPal = assertProductionConfig(
+    loadConfig({ ...baseProdEnv, PAYPAL_CLIENT_ID: 'pp_client_only' })
+  );
+  assert.equal(halfPayPal.ok, false);
+  assert.ok(halfPayPal.errors.some((e) => e.includes('PAYPAL_CLIENT_SECRET')));
+
+  // Reject PAYPAL_CLIENT_SECRET without PAYPAL_CLIENT_ID
+  const halfPayPalSecret = assertProductionConfig(
+    loadConfig({ ...baseProdEnv, PAYPAL_CLIENT_SECRET: 'pp_secret_only' })
+  );
+  assert.equal(halfPayPalSecret.ok, false);
+  assert.ok(halfPayPalSecret.errors.some((e) => e.includes('PAYPAL_CLIENT_ID')));
+
+  // Reject PAYPAL_ENV=live without PAYPAL_WEBHOOK_ID
+  const liveNoWebhook = assertProductionConfig(
+    loadConfig({
+      ...baseProdEnv,
+      PAYPAL_ENV: 'live',
+      PAYPAL_CLIENT_ID: 'pp_live_client',
+      PAYPAL_CLIENT_SECRET: 'pp_live_secret',
+    })
+  );
+  assert.equal(liveNoWebhook.ok, false);
+  assert.ok(liveNoWebhook.errors.some((e) => e.includes('PAYPAL_WEBHOOK_ID')));
+
+  // Accept complete live PayPal config with single instance (explicitly opted in for legacy check)
+  const validLiveConfig = loadConfig({
+    ...baseProdEnv,
+    INSTANCE_COUNT: '1',
+    MULTI_INSTANCE: 'false',
+    ALLOW_THIRD_PARTY_PAYMENTS: 'true',
+    DEFAULT_PAYMENT_PROVIDER: 'paypal',
+    PAYPAL_ENV: 'live',
+    PAYPAL_CLIENT_ID: 'pp_live_client',
+    PAYPAL_CLIENT_SECRET: 'pp_live_secret',
+    PAYPAL_WEBHOOK_ID: 'WH-LIVE-12345',
+  });
+  const validLive = assertProductionConfig(validLiveConfig);
+  assert.equal(validLive.ok, true);
+  assert.equal(validLive.errors.length, 0);
+
+  // Verify /health exposes storageMode, multiInstanceSafe: false, and PayPal-based flightBookingReady when opted in
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-health-guard-'));
+  const db = openSqliteDb({ persistDir });
+  try {
+    const store = createSqliteOrderStore(db, { now: () => TEST_NOW_MS });
+    const quotaStore = createSqliteQuotaStore(db, { now: () => TEST_NOW_MS });
+    const revocationStore = createSqliteRevocationStore(db, { now: () => TEST_NOW_MS });
+
+    await withServer(
+      { config: validLiveConfig, store, quotaStore, revocationStore, now: () => TEST_NOW_MS },
+      async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/health`);
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        assert.equal(body.flights.storageEngine, 'sqlite');
+        assert.equal(body.flights.storageMode, 'sqlite-wal-single-node');
+        assert.equal(body.flights.multiInstanceSafe, false);
+        assert.equal(body.flights.thirdPartyPaymentsEnabled, true);
+        assert.equal(body.flights.defaultPaymentProvider, 'paypal');
+        assert.equal(body.flights.paypalConfigured, true);
+        assert.equal(body.flights.paypalWebhookConfigured, true);
+        assert.equal(body.flights.stripeConfigured, false);
+        assert.equal(body.readiness.flightBookingReady, true);
+      }
+    );
+  } finally {
+    db.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+test('36. First-party Google Play Billing only: third-party processors blocked by default, RS256 Play verification, anti-replay, and RTDN downgrade', async () => {
+  const { createFirebaseAuthVerifier } = await import('../src/firebaseAuth.mjs');
+  const { computeObfuscatedAccountId } = await import('../src/googlePlay.mjs');
+  const { openSqliteDb } = await import('../src/sqliteDb.mjs');
+  const { createSqliteOrderStore, createSqliteQuotaStore, createSqliteRevocationStore } =
+    await import('../src/sqliteStores.mjs');
+
+  const clockMs = TEST_NOW_MS;
+  const nowSec = Math.floor(clockMs / 1000);
+  const { privateKey: fbPriv, publicKey: fbPub } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+  });
+  const fbPubPem = fbPub.export({ type: 'spki', format: 'pem' });
+  const makeFbToken = (uid, email) => {
+    const h = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'kid-gp' })).toString('base64url');
+    const p = Buffer.from(
+      JSON.stringify({
+        iss: 'https://securetoken.google.com/neon-gp-proj',
+        aud: 'neon-gp-proj',
+        sub: uid,
+        email,
+        iat: nowSec - 10,
+        auth_time: nowSec - 10,
+        exp: nowSec + 3600,
+      })
+    ).toString('base64url');
+    const sig = crypto
+      .createSign('RSA-SHA256')
+      .update(`${h}.${p}`)
+      .end()
+      .sign(fbPriv)
+      .toString('base64url');
+    return `${h}.${p}.${sig}`;
+  };
+  const aliceToken = makeFbToken('gplay_alice', 'alice@example.com');
+  const bobToken = makeFbToken('gplay_bob', 'bob@example.com');
+  const aliceObfuscated = computeObfuscatedAccountId('fb_gplay_alice');
+
+  const verifier = createFirebaseAuthVerifier({
+    projectId: 'neon-gp-proj',
+    certsProvider: async () => ({ 'kid-gp': fbPubPem }),
+    now: () => clockMs,
+  });
+
+  // Service-account RSA key used by backend googlePlay.mjs to mint RS256 OAuth2 assertion
+  const { privateKey: saPriv, publicKey: saPub } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+  });
+  const saPrivPem = saPriv.export({ type: 'pkcs8', format: 'pem' });
+  const serviceAccountJson = JSON.stringify({
+    client_email: 'play-billing@neon-gp-proj.iam.gserviceaccount.com',
+    private_key: saPrivPem,
+    token_uri: 'https://oauth2.googleapis.com/token',
+  });
+
+  let playState = 'SUBSCRIPTION_STATE_ACTIVE';
+  let playObfuscatedOwner = aliceObfuscated;
+  let playProduct = 'neon_pro_monthly';
+  let oauthAssertionVerified = false;
+
+  const gpFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s === 'https://oauth2.googleapis.com/token') {
+      const form = new URLSearchParams(String(init.body || ''));
+      const assertion = form.get('assertion') || '';
+      const [h, p, sig] = assertion.split('.');
+      oauthAssertionVerified = crypto
+        .createVerify('RSA-SHA256')
+        .update(`${h}.${p}`)
+        .end()
+        .verify(saPub, Buffer.from(sig, 'base64url'));
+      assert.equal(oauthAssertionVerified, true);
+      return new Response(JSON.stringify({ access_token: 'gp_oauth_tok_123', expires_in: 3600 }), {
+        status: 200,
+      });
+    }
+    if (s.includes('/purchases/subscriptionsv2/tokens/')) {
+      assert.equal(init.headers?.Authorization, 'Bearer gp_oauth_tok_123');
+      return new Response(
+        JSON.stringify({
+          subscriptionState: playState,
+          acknowledgementState: 'ACKNOWLEDGEMENT_STATE_PENDING',
+          latestOrderId: 'GPA.3333-4444-5555',
+          lineItems: [
+            {
+              productId: playProduct,
+              expiryTime: new Date(clockMs + 30 * 86_400_000).toISOString(),
+            },
+          ],
+          externalAccountIdentifiers: {
+            obfuscatedExternalAccountId: playObfuscatedOwner,
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-gp-e2e-'));
+  const db = openSqliteDb({ persistDir });
+  try {
+    const store = createSqliteOrderStore(db, { now: () => clockMs });
+    const quotaStore = createSqliteQuotaStore(db, { dailyLimit: 20, now: () => clockMs });
+    const revocationStore = createSqliteRevocationStore(db, { now: () => clockMs });
+    const gpConfig = loadConfig({
+      NODE_ENV: 'production',
+      ORDER_STORE_DIR: persistDir,
+      FIREBASE_PROJECT_ID: 'neon-gp-proj',
+      AUTH_TOKEN_SECRET: 'gplay_hmac_secret_at_least_32_characters_long',
+      GOOGLE_PLAY_PACKAGE_NAME: 'com.aistudio.neonai.xkqrmz',
+      GOOGLE_PLAY_PRODUCT_PRO: 'neon_pro_monthly',
+      GOOGLE_PLAY_PRODUCT_ULTRA: 'neon_ultra_monthly',
+      GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: serviceAccountJson,
+      GOOGLE_PLAY_RTDN_SECRET: 'rtdn_push_secret_token_987654',
+      PAYPAL_CLIENT_ID: 'should_stay_disabled',
+      PAYPAL_CLIENT_SECRET: 'should_stay_disabled_secret',
+      PAYPAL_ENV: 'sandbox',
+      STRIPE_SECRET_KEY: 'sk_test_should_stay_disabled',
+    });
+
+    await withServer(
+      {
+        config: gpConfig,
+        store,
+        quotaStore,
+        revocationStore,
+        firebaseAuthVerifier: verifier,
+        fetchImpl: gpFetch,
+        now: () => clockMs,
+      },
+      async (baseUrl) => {
+        // 1) Providers list exposes ONLY first-party google_play
+        const providersJson = await (await fetch(`${baseUrl}/v1/billing/providers`)).json();
+        assert.equal(providersJson.defaultProvider, 'google_play');
+        assert.equal(providersJson.thirdPartyPaymentsEnabled, false);
+        assert.equal(providersJson.providers.length, 1);
+        assert.equal(providersJson.providers[0].id, 'google_play');
+        assert.equal(providersJson.providers[0].firstParty, true);
+
+        // 2) Third-party checkout routes fail closed with 403
+        const blockedSub = await fetch(`${baseUrl}/v1/billing/subscription/checkout`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tier: 'PRO', provider: 'paypal' }),
+        });
+        assert.equal(blockedSub.status, 403);
+        assert.equal((await blockedSub.json()).code, 'THIRD_PARTY_PAYMENTS_DISABLED');
+
+        const blockedFlight = await fetch(`${baseUrl}/v1/flights/checkout`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ offerId: 'off_1' }),
+        });
+        assert.equal(blockedFlight.status, 403);
+        assert.equal((await blockedFlight.json()).code, 'THIRD_PARTY_PAYMENTS_DISABLED');
+
+        // 3) Alice verifies real Play subscription token -> RS256 OAuth2 -> upgraded to PRO
+        const rawToken = 'play_tok_alice_real_purchase_00001';
+        const verifyOk = await fetch(`${baseUrl}/v1/billing/google-play/verify`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            purchaseToken: rawToken,
+            packageName: 'com.aistudio.neonai.xkqrmz',
+          }),
+        });
+        assert.equal(verifyOk.status, 200);
+        const verifyJson = await verifyOk.json();
+        assert.equal(verifyJson.verified, true);
+        assert.equal(verifyJson.tier, 'PRO');
+        assert.ok(verifyJson.subscriptionId.startsWith('gp_'));
+        assert.equal(verifyJson.subscriptionId.includes(rawToken), false);
+        assert.equal(oauthAssertionVerified, true);
+        assert.equal(quotaStore.getStatus('fb_gplay_alice').tier, 'PRO');
+
+        // 4) Bob cannot hijack Alice's purchase token -> 409
+        const hijackRes = await fetch(`${baseUrl}/v1/billing/google-play/verify`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${bobToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            purchaseToken: rawToken,
+            packageName: 'com.aistudio.neonai.xkqrmz',
+          }),
+        });
+        assert.equal(hijackRes.status, 409);
+
+        // 5) Account ID mismatch returns 403
+        playObfuscatedOwner = computeObfuscatedAccountId('fb_someone_else');
+        const mismatchRes = await fetch(`${baseUrl}/v1/billing/google-play/verify`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${bobToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            purchaseToken: 'play_tok_other_user_99999',
+            packageName: 'com.aistudio.neonai.xkqrmz',
+          }),
+        });
+        assert.equal(mismatchRes.status, 403);
+
+        // 6) RTDN webhook rejects wrong secret -> 401
+        const badRtdn = await fetch(`${baseUrl}/v1/webhooks/google-play?token=wrong`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        assert.equal(badRtdn.status, 401);
+
+        // 7) Valid RTDN webhook re-queries Play API and downgrades Alice when expired
+        playState = 'SUBSCRIPTION_STATE_EXPIRED';
+        playObfuscatedOwner = aliceObfuscated;
+        const rtdnData = Buffer.from(
+          JSON.stringify({
+            packageName: 'com.aistudio.neonai.xkqrmz',
+            eventTimeMillis: clockMs,
+            subscriptionNotification: {
+              notificationType: 13,
+              purchaseToken: rawToken,
+              subscriptionId: playProduct,
+            },
+          })
+        ).toString('base64');
+        const okRtdn = await fetch(`${baseUrl}/v1/webhooks/google-play`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer rtdn_push_secret_token_987654',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ message: { messageId: 'msg_gp_exp_1', data: rtdnData } }),
+        });
+        assert.equal(okRtdn.status, 200);
+        assert.equal(quotaStore.getStatus('fb_gplay_alice').tier, 'FREE');
+      }
+    );
+  } finally {
+    db.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});

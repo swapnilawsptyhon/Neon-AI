@@ -116,6 +116,9 @@ object FlightBookingValidator {
         "links.duffel.com",
         "checkout.adyen.com",
         "paypal.com",
+        "www.paypal.com",
+        "sandbox.paypal.com",
+        "www.sandbox.paypal.com",
         // Official airline booking/checkout domains
         "united.com",
         "delta.com",
@@ -492,7 +495,8 @@ class FlightBookingClient(
         offerId: String,
         traveler: TravelerDetails,
         idempotencyKey: String = UUID.randomUUID().toString(),
-        reviewedFare: LiveFlightOffer? = null
+        reviewedFare: LiveFlightOffer? = null,
+        paymentProvider: String = "paypal"
     ): LiveFlightResult<HostedCheckoutSession> {
         val activeBase = baseUrl ?: return LiveFlightResult.NotConfigured(NOT_CONFIGURED_MESSAGE)
         val cleanOfferId = offerId.trim()
@@ -502,10 +506,12 @@ class FlightBookingClient(
         FlightBookingValidator.validateTraveler(traveler)?.let { error ->
             return LiveFlightResult.Failure(error)
         }
+        val cleanProvider = if (paymentProvider.trim().equals("stripe", ignoreCase = true)) "stripe" else "paypal"
 
         // The reviewed fare is a guard against changes. The backend sets the actual amount from Duffel.
         val payload = JSONObject().apply {
             put("offerId", cleanOfferId)
+            put("paymentProvider", cleanProvider)
             reviewedFare?.let { offer ->
                 put("reviewedFare", JSONObject().apply {
                     put("amountCents", offer.totalAmountCents)

@@ -24,6 +24,9 @@ const TRUSTED_CHECKOUT_DOMAINS = Object.freeze([
   'links.duffel.com',
   'checkout.adyen.com',
   'paypal.com',
+  'www.paypal.com',
+  'sandbox.paypal.com',
+  'www.sandbox.paypal.com',
   'united.com',
   'delta.com',
   'aa.com',
@@ -257,11 +260,17 @@ export function validateCheckoutRequest(body, idempotencyKeyHeader, { todayIso =
     idempotencyKey = trimmed;
   }
 
+  const rawProvider = String(body.paymentProvider || body.provider || '').trim().toLowerCase();
+  if (rawProvider && rawProvider !== 'paypal' && rawProvider !== 'stripe') {
+    return { error: 'paymentProvider must be paypal or stripe.' };
+  }
+
   return {
     value: {
       offerId,
       idempotencyKey,
       reviewedFare,
+      ...(rawProvider ? { paymentProvider: rawProvider } : {}),
       traveler: {
         firstName,
         lastName,

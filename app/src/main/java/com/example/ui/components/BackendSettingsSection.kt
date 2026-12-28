@@ -127,7 +127,7 @@ fun BackendSettingsSection(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Connect your deployed Neon backend once to unlock live Flights (Duffel + Stripe), 5-AI Council, backend Gemini intent routing, and optional football-data.org Champions League data (domestic leagues already run no-key via WorldCup26 & OpenFootball).",
+                        text = "Connect your deployed Neon backend once to verify Google Play Billing subscriptions, enforce your 20/day Free Plan quota, and enable 5-AI Council, backend Gemini routing, and optional football-data.org Champions League data.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary
                     )
@@ -263,9 +263,9 @@ fun BackendSettingsSection(
                     )
                     Text(
                         text = "AI chat, Google Sign-In, and direct Google Flights booking work right now with no server or Oracle Cloud.\n\n" +
-                            "For in-app Duffel ticketing, Stripe Checkout, and server-side quotas:\n" +
+                            "For server-verified Google Play Billing subscriptions and 20/day quotas:\n" +
                             "1. Deploy /backend to Render (render.yaml), Fly.io (fly.toml), or Railway (railway.json) with a persistent disk at /app/data.\n" +
-                            "2. Set your Duffel, Stripe, and auth keys in your host's environment variables (or open https://<your-host>/setup for the encrypted vault).\n" +
+                            "2. Set GOOGLE_PLAY_SERVICE_ACCOUNT_JSON, GOOGLE_PLAY_RTDN_SECRET, and your auth keys in your host's environment variables (or https://<your-host>/setup).\n" +
                             "3. Paste your https:// URL above and tap Test & Connect.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary
@@ -383,8 +383,13 @@ private fun BackendCapabilitiesCard(snapshot: BackendStatusSnapshot) {
                 fontWeight = FontWeight.Bold
             )
             CapabilityRow("Duffel Flights API", snapshot.flights.duffelConfigured)
-            CapabilityRow("Stripe Checkout", snapshot.flights.stripeConfigured)
-            CapabilityRow("Stripe Webhook Verified", snapshot.flights.stripeWebhookConfigured)
+            CapabilityRow("Google Play Billing (First-Party)", snapshot.flights.googlePlayConfigured)
+            CapabilityRow("Google Play RTDN Webhook", snapshot.flights.googlePlayRtdnConfigured)
+            CapabilityRow(
+                "Third-Party Processors Disabled",
+                !snapshot.flights.thirdPartyPaymentsEnabled,
+                hint = if (!snapshot.flights.thirdPartyPaymentsEnabled) "No PayPal or Stripe" else "Explicitly enabled on server"
+            )
             CapabilityRow("Public HTTPS Return URL", snapshot.flights.publicBaseUrlConfigured)
             CapabilityRow(
                 "Football Data (${snapshot.football.provider})",
@@ -522,7 +527,7 @@ private fun GoogleAccountSessionCard(
             when (authState) {
                 NeonAuthState.SignedOut -> {
                     Text(
-                        text = "Sign in with Google to tie your 20/day Free Plan quota, live flight orders, and Stripe subscriptions to your verified identity.",
+                        text = "Sign in with Google to tie your 20/day Free Plan quota and Google Play Billing subscriptions to your verified identity.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary
                     )
