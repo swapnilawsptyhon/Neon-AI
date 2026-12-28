@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.LocalFireDepartment
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -53,6 +54,7 @@ import com.example.football.FootballKingdomUiState
 import com.example.football.FootballSkill
 import com.example.football.KingdomTab
 import com.example.football.ProgressionPath
+import com.example.football.SkillTrainingEngine
 
 @Composable
 fun KingdomDashboardSection(
@@ -422,15 +424,32 @@ fun KingdomSkillLibrarySection(
     state: FootballKingdomUiState.Ready,
     onFilterChange: (ProgressionPath?) -> Unit,
     onLogSkill: (FootballSkill) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onLogSkillWithSummary: ((FootballSkill, String) -> Unit)? = null
 ) {
     val activeFilter = state.selectedSkillFilter
+    var activeTrainingSkill by remember { mutableStateOf<FootballSkill?>(null) }
     val filtered = remember(activeFilter) {
         if (activeFilter == null) {
             FootballKingdomCatalog.skills
         } else {
             FootballKingdomCatalog.skills.filter { it.path == activeFilter }
         }
+    }
+
+    activeTrainingSkill?.let { skill ->
+        FootballSkillTrainerDialog(
+            skill = skill,
+            onDismiss = { activeTrainingSkill = null },
+            onClaimCompleted = { finishedSkill, summary ->
+                activeTrainingSkill = null
+                if (onLogSkillWithSummary != null) {
+                    onLogSkillWithSummary(finishedSkill, summary)
+                } else {
+                    onLogSkill(finishedSkill)
+                }
+            }
+        )
     }
 
     Column(modifier = modifier) {
@@ -482,7 +501,7 @@ fun KingdomSkillLibrarySection(
                     SkillLibraryCard(
                         skill = skill,
                         timesLogged = state.progress.completedSkillCounts[skill.id] ?: 0,
-                        onLogSkill = { onLogSkill(skill) }
+                        onStartTraining = { activeTrainingSkill = skill }
                     )
                 }
             }
@@ -494,10 +513,11 @@ fun KingdomSkillLibrarySection(
 private fun SkillLibraryCard(
     skill: FootballSkill,
     timesLogged: Int,
-    onLogSkill: () -> Unit
+    onStartTraining: () -> Unit
 ) {
     var expanded by remember(skill.id) { mutableStateOf(false) }
     val accent = KingdomColors.accentForPath(skill.path)
+    val defaultPlan = remember(skill.id) { SkillTrainingEngine.defaultConfigFor(skill) }
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -557,7 +577,7 @@ private fun SkillLibraryCard(
                         modifier = Modifier.size(14.dp)
                     )
                     Text(
-                        text = "${skill.durationMinutes} min",
+                        text = "${defaultPlan.totalSets}x${defaultPlan.workSeconds}s • ~${skill.durationMinutes} min",
                         style = MaterialTheme.typography.labelSmall,
                         color = KingdomColors.GoldBright
                     )
@@ -600,7 +620,7 @@ private fun SkillLibraryCard(
                 }
             }
             Button(
-                onClick = onLogSkill,
+                onClick = onStartTraining,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = accent,
                     contentColor = KingdomColors.Obsidian
@@ -609,9 +629,15 @@ private fun SkillLibraryCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
-                    .testTag("log_skill_${skill.id}")
+                    .testTag("start_training_${skill.id}")
             ) {
-                Text("Log Drill Session (+${skill.xpReward} XP)", fontWeight = FontWeight.Bold)
+                Icon(
+                    imageVector = Icons.Outlined.PlayArrow,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Start Guided Training (+${skill.xpReward} XP)", fontWeight = FontWeight.Bold)
             }
         }
     }

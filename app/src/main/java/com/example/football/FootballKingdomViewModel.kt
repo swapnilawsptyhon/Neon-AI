@@ -279,15 +279,16 @@ class FootballKingdomViewModel(
         )
     }
 
-    fun completeSkillDrill(skill: FootballSkill) {
+    fun completeSkillDrill(skill: FootballSkill, trainingSummary: String? = null) {
         val current = _uiState.value as? FootballKingdomUiState.Ready ?: return
         val oldRank = current.rankSummary.currentRank
         val updated = FootballKingdomEngine.completeSkill(current.progress, skill)
         val newRank = FootballKingdomEngine.rankForXp(updated.totalXp)
+        val summarySuffix = trainingSummary?.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
         val note = if (newRank != oldRank) {
-            "+${skill.xpReward} XP • Ranked up to ${newRank.title}!"
+            "+${skill.xpReward} XP • Ranked up to ${newRank.title}!$summarySuffix"
         } else {
-            "+${skill.xpReward} XP logged for ${skill.name}"
+            "+${skill.xpReward} XP • ${skill.name}$summarySuffix"
         }
         persistAndEmit(updated, message = note)
     }

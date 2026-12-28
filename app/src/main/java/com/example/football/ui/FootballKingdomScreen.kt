@@ -114,6 +114,7 @@ fun FootballKingdomScreen(
         onSelectTab = viewModel::selectTab,
         onSelectSkillFilter = viewModel::selectSkillFilter,
         onLogSkill = viewModel::completeSkillDrill,
+        onLogSkillWithSummary = { skill, summary -> viewModel.completeSkillDrill(skill, summary) },
         onClaimChallenge = viewModel::claimDailyChallenge,
         onSelectQuizOption = viewModel::selectQuizOption,
         onNextQuiz = viewModel::advanceQuiz,
@@ -165,6 +166,7 @@ fun FootballKingdomContent(
     onDismissStatus: () -> Unit,
     modifier: Modifier = Modifier,
     coachDraft: String? = null,
+    onLogSkillWithSummary: ((com.example.football.FootballSkill, String) -> Unit)? = null,
     onClearCoachHistory: () -> Unit = {},
     selectedCompetition: String = "PL",
     feedMode: FootballFeedMode = FootballFeedMode.FIXTURES,
@@ -381,6 +383,7 @@ fun FootballKingdomContent(
                                 state = uiState,
                                 onFilterChange = onSelectSkillFilter,
                                 onLogSkill = onLogSkill,
+                                onLogSkillWithSummary = onLogSkillWithSummary,
                                 modifier = Modifier.fillMaxSize()
                             )
                             KingdomTab.QUIZ -> KingdomQuizSection(
