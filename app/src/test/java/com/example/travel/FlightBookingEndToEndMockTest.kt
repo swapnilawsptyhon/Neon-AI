@@ -8,6 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 /**
  * End-to-end mock contract test mirroring exact `backend/src/server.mjs` responses
@@ -15,6 +16,7 @@ import org.robolectric.RobolectricTestRunner
  * Google Flights URL generation.
  */
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class FlightBookingEndToEndMockTest {
 
     private class RecordingFlightTransport(
