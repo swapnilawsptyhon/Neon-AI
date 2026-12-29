@@ -8,7 +8,7 @@ Neon-AI runs **without Oracle Cloud** by splitting responsibilities:
 | Google Sign-In | Directly on Android via **Firebase Auth + Credential Manager** | **No** |
 | Direct real flight search & ticket purchase | **Google Flights** & official airline HTTPS checkout | **No** |
 | Live football fixtures (public feeds) | Public zero-key APIs | **No** |
-| In-app Duffel flight search, **Neon Pay** + **Google Play Billing** (first-party billing only — no PayPal/Stripe by default), server-side 20/day quota, 5-AI Council | Zero-dependency Node.js 22+ container (`backend/Dockerfile`) with ACID SQLite (`node:sqlite` WAL) on **Render, Fly.io, or Railway** | Yes (managed HTTPS + persistent disk) |
+| In-app Duffel flight search, **Neon Pay** + **Google Play Billing** (first-party billing only; optional third-party checkout disabled by default), server-side 20/day quota, 5-AI Council | Zero-dependency Node.js 22+ container (`backend/Dockerfile`) with ACID SQLite (`node:sqlite` WAL) on **Render, Fly.io, or Railway** | Yes (managed HTTPS + persistent disk) |
 
 ---
 

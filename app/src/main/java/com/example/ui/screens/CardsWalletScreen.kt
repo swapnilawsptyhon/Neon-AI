@@ -261,7 +261,8 @@ fun CardsWalletScreen(
                                 }
                             }
 
-                            if (!walletSnapshot?.accountKey.isNullOrBlank()) {
+                            val acctKey = walletSnapshot?.accountKey
+                            if (!acctKey.isNullOrBlank()) {
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
                                     color = CyberSurface.copy(alpha = 0.85f),
@@ -281,7 +282,7 @@ fun CardsWalletScreen(
                                             color = MistSlate
                                         )
                                         Text(
-                                            text = walletSnapshot!!.accountKey,
+                                            text = acctKey,
                                             style = MaterialTheme.typography.labelSmall.copy(
                                                 fontFamily = JetBrainsMonoFontFamily
                                             ),

@@ -15,7 +15,6 @@ import {
   redactSecrets,
   signUserSessionToken,
   verifyDuffelWebhookSignature,
-  verifyStripeWebhookSignature,
   verifyUserSessionToken,
 } from './crypto.mjs';
 import { createDuffelClient, getCarrierCheckInUrl, toPublicOffer } from './duffel.mjs';
@@ -42,7 +41,6 @@ import {
   NEON_PAY_PLAN_PRICES_CENTS,
 } from './sqliteStores.mjs';
 import { createOrderStore } from './store.mjs';
-import { createStripeClient, summarizeStripePaymentMethod } from './stripe.mjs';
 import {
   escapeHtml,
   getUtcTodayIso,
@@ -76,98 +74,12 @@ export function toPublicOrder(order) {
     amountPaidCents: Number(order.amountPaidCents || 0),
     expectedAmountCents: Number(order.amountCents || 0),
     currency: order.currency || 'USD',
-    paymentMethodSummary: order.paymentMethodSummary || 'Stripe Hosted Checkout',
+    paymentMethodSummary: order.paymentMethodSummary || 'Hosted Checkout',
     paymentVerified: Boolean(order.paymentVerified),
     paymentStatus: order.paymentStatus || '',
     paymentTransactionId: order.paymentTransactionId || '',
     ...(safeCheckIn ? { checkInUrl: safeCheckIn } : {}),
     statusMessage: order.statusMessage || '',
-  };
-}
-
-export function verifyStripeSessionPayment(stripeSession, order) {
-  if (!stripeSession || typeof stripeSession !== 'object') {
-    return { verified: false, outcome: 'PENDING', reason: 'Empty payment provider response.' };
-  }
-  if (order.stripeSessionId && stripeSession.id !== order.stripeSessionId) {
-    return { verified: false, outcome: 'PENDING', reason: 'Payment provider returned a different checkout session.' };
-  }
-  const sessionStatus = String(stripeSession.status || '').trim().toLowerCase();
-  const paymentStatus = String(stripeSession.payment_status || '').trim().toLowerCase();
-  const paymentIntent = stripeSession.payment_intent;
-  const piObj = paymentIntent && typeof paymentIntent === 'object' ? paymentIntent : null;
-  const piStatus = String(piObj?.status || '').trim().toLowerCase();
-  const transactionId = String(piObj?.id || (typeof paymentIntent === 'string' ? paymentIntent : '') || '').trim();
-  const paidAmount = Number(stripeSession.amount_total);
-  const paidCurrency = String(stripeSession.currency || '').trim().toUpperCase();
-  const paymentMethodSummary = summarizeStripePaymentMethod(stripeSession);
-
-  if (sessionStatus === 'expired') {
-    return {
-      verified: false,
-      outcome: 'EXPIRED',
-      paymentStatus: paymentStatus || 'unpaid',
-      transactionId,
-      paymentMethodSummary,
-      reason: 'Checkout session expired before payment completed.',
-    };
-  }
-  if (piStatus === 'canceled') {
-    return {
-      verified: false,
-      outcome: 'FAILED',
-      paymentStatus: 'canceled',
-      transactionId,
-      paymentMethodSummary,
-      reason: 'Payment provider reported the transaction was canceled.',
-    };
-  }
-  if (paymentStatus !== 'paid') {
-    return {
-      verified: false,
-      outcome: 'PENDING',
-      paymentStatus: paymentStatus || 'unpaid',
-      transactionId,
-      paymentMethodSummary,
-      reason: `Payment provider reports status "${paymentStatus || 'unpaid'}", not paid.`,
-    };
-  }
-  if (piStatus && piStatus !== 'succeeded') {
-    return {
-      verified: false,
-      outcome: piStatus === 'requires_payment_method' ? 'FAILED' : 'PENDING',
-      paymentStatus: piStatus,
-      transactionId,
-      paymentMethodSummary,
-      reason: `PaymentIntent status is "${piStatus}", not succeeded.`,
-    };
-  }
-  if (
-    !Number.isSafeInteger(paidAmount) ||
-    paidAmount !== order.amountCents ||
-    !paidCurrency ||
-    paidCurrency !== order.currency
-  ) {
-    return {
-      verified: false,
-      outcome: 'AMOUNT_MISMATCH',
-      paymentStatus: 'paid',
-      amountPaidCents: Number.isSafeInteger(paidAmount) ? paidAmount : 0,
-      currency: paidCurrency,
-      transactionId,
-      paymentMethodSummary,
-      reason: 'Paid amount or currency did not match quoted fare; manual review required.',
-    };
-  }
-  return {
-    verified: true,
-    outcome: 'PAID',
-    paymentStatus: 'paid',
-    amountPaidCents: paidAmount,
-    currency: paidCurrency,
-    transactionId,
-    paymentMethodSummary,
-    reason: 'Payment verified directly with Stripe.',
   };
 }
 
@@ -568,11 +480,6 @@ export function createRequestHandler({
         timeoutMs: activeConfig.upstreamTimeoutMs,
         now,
       }),
-      stripe: createStripeClient({
-        config: activeConfig.stripe,
-        fetchImpl,
-        timeoutMs: activeConfig.upstreamTimeoutMs,
-      }),
       aiCouncil: createAiCouncilService({
         aiConfig: activeConfig.ai,
         fetchImpl,
@@ -756,72 +663,6 @@ export function createRequestHandler({
     }
   }
 
-  async function reconcileOrderWithStripe(order, services) {
-    if (!order || order.status !== 'PENDING_PAYMENT') return order;
-    if (!services.stripe.isConfigured || !order.stripeSessionId) return order;
-    let session;
-    try {
-      session = await services.stripe.retrieveCheckoutSession(order.stripeSessionId);
-    } catch {
-      return order;
-    }
-    const current = activeStore.getOrder(order.orderId);
-    if (current?.status !== 'PENDING_PAYMENT') return current || order;
-    order = current;
-    const result = verifyStripeSessionPayment(session, order);
-    if (result.outcome === 'PAID') {
-      const paidOrder = activeStore.saveOrder({
-        ...order,
-        status: 'PAID_ISSUING',
-        paymentVerified: true,
-        paymentStatus: result.paymentStatus,
-        paymentTransactionId: result.transactionId,
-        amountPaidCents: result.amountPaidCents,
-        paymentMethodSummary: result.paymentMethodSummary,
-        statusMessage: 'Payment verified with Stripe. Issuing airline ticket…',
-      });
-      return await issueAirlineOrder(paidOrder, services.duffel);
-    }
-    if (result.outcome === 'AMOUNT_MISMATCH') {
-      return activeStore.saveOrder({
-        ...order,
-        status: 'PAID_ISSUING',
-        paymentVerified: false,
-        paymentStatus: 'amount_mismatch',
-        paymentTransactionId: result.transactionId,
-        amountPaidCents: result.amountPaidCents || 0,
-        paymentMethodSummary: result.paymentMethodSummary,
-        statusMessage: result.reason,
-      });
-    }
-    if (result.outcome === 'EXPIRED') {
-      return activeStore.saveOrder({
-        ...order,
-        status: 'EXPIRED',
-        paymentVerified: false,
-        paymentStatus: result.paymentStatus,
-        paymentTransactionId: result.transactionId,
-        statusMessage: result.reason,
-      });
-    }
-    if (result.outcome === 'FAILED') {
-      return activeStore.saveOrder({
-        ...order,
-        status: 'FAILED',
-        paymentVerified: false,
-        paymentStatus: result.paymentStatus,
-        paymentTransactionId: result.transactionId,
-        statusMessage: result.reason,
-      });
-    }
-    return activeStore.saveOrder({
-      ...order,
-      paymentVerified: false,
-      paymentStatus: result.paymentStatus,
-      statusMessage: result.reason,
-    });
-  }
-
   function resolvePaymentProvider(requestedRaw, activeConfig, services) {
     const requested = String(requestedRaw || '').trim().toLowerCase();
     if (!activeConfig.allowThirdPartyPayments) {
@@ -831,11 +672,7 @@ export function createRequestHandler({
     }
     if (requested === 'neon_pay') return 'neon_pay';
     if (requested === 'google_play') return 'google_play';
-    if (requested === 'stripe') return 'stripe';
     if (requested === 'paypal') return 'paypal';
-    if (activeConfig.defaultPaymentProvider === 'stripe' && services.stripe.isConfigured) {
-      return 'stripe';
-    }
     if (activeConfig.defaultPaymentProvider === 'paypal' && services.paypal.isConfigured) {
       return 'paypal';
     }
@@ -1063,372 +900,6 @@ export function createRequestHandler({
 
     activeStore.markEventProcessed(eventId);
     return sendJson(res, 200, { received: true, ignored: true });
-  }
-
-  async function handleStripeWebhook(req, res, activeConfig, services) {
-    const rawBody = await readBoundedBody(req);
-    const verification = verifyStripeWebhookSignature({
-      rawBody,
-      signatureHeader: req.headers['stripe-signature'],
-      webhookSecret: activeConfig.stripe.webhookSecret,
-      nowMs: now(),
-    });
-    if (!verification.valid) {
-      return sendJson(res, 400, { error: verification.reason });
-    }
-
-    const event = parseJsonBody(rawBody);
-    const eventId = String(event?.id || '').trim();
-    const eventType = String(event?.type || '').trim();
-    if (!eventId || !eventType) {
-      return sendJson(res, 400, { error: 'Malformed Stripe event payload.' });
-    }
-    if (activeStore.hasProcessedEvent(eventId)) {
-      return sendJson(res, 200, { received: true, duplicate: true });
-    }
-
-    const obj = event?.data?.object || {};
-
-    function resolveVerifiedSubscriptionTier(verifiedSub, fallbackObj, activeConfig) {
-      const items = verifiedSub?.items?.data;
-      if (Array.isArray(items) && items.length > 0) {
-        const priceId = String(items[0]?.price?.id || '').trim();
-        if (activeConfig.stripe.priceUltra && priceId === activeConfig.stripe.priceUltra) {
-          return 'ULTRA';
-        }
-        if (activeConfig.stripe.pricePro && priceId === activeConfig.stripe.pricePro) {
-          return 'PRO';
-        }
-        if (activeConfig.stripe.pricePro || activeConfig.stripe.priceUltra) {
-          return 'FREE';
-        }
-      }
-      const rawTier = String(verifiedSub?.metadata?.tier || fallbackObj?.metadata?.tier || '')
-        .trim()
-        .toUpperCase();
-      return rawTier === 'ULTRA' || rawTier === 'PRO' ? rawTier : 'FREE';
-    }
-
-    // Subscription entitlement lifecycle webhooks (verified against Stripe API)
-    if (
-      eventType === 'customer.subscription.created' ||
-      eventType === 'customer.subscription.updated' ||
-      eventType === 'customer.subscription.deleted'
-    ) {
-      const subscriptionId = String(obj?.id || '').trim();
-      if (!services.stripe.isConfigured) {
-        return sendJson(res, 503, { error: 'Stripe verification unavailable; retry webhook.' });
-      }
-      let verifiedSub;
-      try {
-        verifiedSub = await services.stripe.retrieveSubscription(subscriptionId);
-      } catch {
-        return sendJson(res, 502, { error: 'Unable to verify subscription with Stripe; retry webhook.' });
-      }
-      const rawOwner = String(
-        verifiedSub?.metadata?.owner_subject || obj?.metadata?.owner_subject || ''
-      ).trim();
-      const matchedAccountKey = rawOwner
-        ? ''
-        : activeQuotaStore.findAccountKeyBySubscriptionId(subscriptionId);
-      const subStatus = String(verifiedSub?.status || '').trim().toLowerCase();
-      const periodEndSec = Number(verifiedSub?.current_period_end);
-      const currentPeriodEndIso = Number.isFinite(periodEndSec) && periodEndSec > 0
-        ? new Date(periodEndSec * 1000).toISOString()
-        : '';
-      if (!rawOwner && !matchedAccountKey) {
-        activeStore.markEventProcessed(eventId);
-        return sendJson(res, 200, { received: true, ignored: true, reason: 'missing_owner_subject' });
-      }
-      const targetTier =
-        eventType === 'customer.subscription.deleted'
-          ? 'FREE'
-          : resolveVerifiedSubscriptionTier(verifiedSub, obj, activeConfig);
-      const entitlement = activeQuotaStore.setEntitlement({
-        rawSubject: rawOwner,
-        accountKey: matchedAccountKey,
-        tier: targetTier,
-        subscriptionId,
-        subscriptionStatus: eventType === 'customer.subscription.deleted' ? 'canceled' : subStatus,
-        currentPeriodEndIso,
-      });
-      activeStore.markEventProcessed(eventId);
-      return sendJson(res, 200, {
-        received: true,
-        subscriptionId,
-        tier: entitlement.status?.tier || 'FREE',
-      });
-    }
-
-    if (eventType === 'invoice.payment_failed' && obj?.subscription) {
-      const subscriptionId = String(obj.subscription || '').trim();
-      if (!services.stripe.isConfigured) {
-        return sendJson(res, 503, { error: 'Stripe verification unavailable; retry webhook.' });
-      }
-      let verifiedSub;
-      try {
-        verifiedSub = await services.stripe.retrieveSubscription(subscriptionId);
-      } catch {
-        return sendJson(res, 502, { error: 'Unable to verify subscription with Stripe; retry webhook.' });
-      }
-      const subStatus = String(verifiedSub?.status || 'past_due').trim().toLowerCase();
-      const rawOwner = String(
-        verifiedSub?.metadata?.owner_subject ||
-          obj?.subscription_details?.metadata?.owner_subject ||
-          obj?.metadata?.owner_subject ||
-          ''
-      ).trim();
-      const matchedAccountKey = rawOwner
-        ? ''
-        : activeQuotaStore.findAccountKeyBySubscriptionId(subscriptionId);
-      const periodEndSec = Number(verifiedSub?.current_period_end);
-      const currentPeriodEndIso = Number.isFinite(periodEndSec) && periodEndSec > 0
-        ? new Date(periodEndSec * 1000).toISOString()
-        : '';
-      const stillActive = subStatus === 'active' || subStatus === 'trialing';
-      if ((rawOwner || matchedAccountKey) && !stillActive) {
-        activeQuotaStore.setEntitlement({
-          rawSubject: rawOwner,
-          accountKey: matchedAccountKey,
-          tier: 'FREE',
-          subscriptionId,
-          subscriptionStatus: subStatus || 'past_due',
-          currentPeriodEndIso,
-        });
-      }
-      activeStore.markEventProcessed(eventId);
-      return sendJson(res, 200, {
-        received: true,
-        subscriptionId,
-        downgraded: Boolean((rawOwner || matchedAccountKey) && !stillActive),
-      });
-    }
-
-    if (eventType === 'checkout.session.completed' && obj?.mode === 'subscription') {
-      const subId = String(obj?.subscription || '').trim();
-      if (subId) {
-        if (!services.stripe.isConfigured) {
-          return sendJson(res, 503, { error: 'Stripe verification unavailable; retry webhook.' });
-        }
-        let verifiedSub;
-        try {
-          verifiedSub = await services.stripe.retrieveSubscription(subId);
-        } catch {
-          return sendJson(res, 502, { error: 'Unable to verify subscription with Stripe; retry webhook.' });
-        }
-        const rawOwner = String(
-          verifiedSub?.metadata?.owner_subject ||
-            obj?.metadata?.owner_subject ||
-            obj?.client_reference_id ||
-            ''
-        ).trim();
-        const matchedAccountKey = rawOwner
-          ? ''
-          : activeQuotaStore.findAccountKeyBySubscriptionId(subId);
-        if (!rawOwner && !matchedAccountKey) {
-          activeStore.markEventProcessed(eventId);
-          return sendJson(res, 200, { received: true, ignored: true });
-        }
-        const subStatus = String(verifiedSub?.status || '').trim().toLowerCase();
-        const periodEndSec = Number(verifiedSub?.current_period_end);
-        const currentPeriodEndIso = Number.isFinite(periodEndSec) && periodEndSec > 0
-          ? new Date(periodEndSec * 1000).toISOString()
-          : '';
-        const targetTier = resolveVerifiedSubscriptionTier(verifiedSub, obj, activeConfig);
-        const entitlement = activeQuotaStore.setEntitlement({
-          rawSubject: rawOwner,
-          accountKey: matchedAccountKey,
-          tier: targetTier,
-          subscriptionId: subId,
-          subscriptionStatus: subStatus,
-          currentPeriodEndIso,
-        });
-        activeStore.markEventProcessed(eventId);
-        return sendJson(res, 200, {
-          received: true,
-          subscriptionId: subId,
-          tier: entitlement.status?.tier || 'FREE',
-        });
-      }
-      activeStore.markEventProcessed(eventId);
-      return sendJson(res, 200, { received: true, ignored: true });
-    }
-
-    const orderIdFromMeta = String(obj?.metadata?.order_id || obj?.client_reference_id || '').trim();
-    const sessionId = String(obj?.id || '').trim();
-    let order =
-      (orderIdFromMeta && isValidOrderId(orderIdFromMeta) ? activeStore.getOrder(orderIdFromMeta) : null) ||
-      (sessionId ? activeStore.getOrderByStripeSessionId(sessionId) : null);
-
-    if (!order) {
-      // If event references a valid flight order ID that is not yet persisted, let Stripe retry
-      // rather than permanently discarding the webhook event.
-      if (orderIdFromMeta && isValidOrderId(orderIdFromMeta)) {
-        return sendJson(res, 503, { error: 'Order not yet persisted; retry webhook.' });
-      }
-      activeStore.markEventProcessed(eventId);
-      return sendJson(res, 200, { received: true, ignored: true });
-    }
-
-    if (!sessionId || order.stripeSessionId !== sessionId) {
-      // A provider event may arrive while a session is being saved. Let Stripe retry.
-      if (order.status === 'CHECKOUT_CREATING') {
-        return sendJson(res, 503, { error: 'Checkout session is being saved; retry webhook.' });
-      }
-      return sendJson(res, 400, { error: 'Stripe session does not match this order.' });
-    }
-    if (order.paymentVerified || order.status === 'TICKETED' || order.status === 'CANCELLED') {
-      activeStore.markEventProcessed(eventId);
-      return sendJson(res, 200, { received: true, status: order.status });
-    }
-
-    if (eventType === 'checkout.session.completed' || eventType === 'checkout.session.async_payment_succeeded') {
-      if (obj.payment_status !== 'paid') {
-        activeStore.saveOrder({
-          ...order,
-          status: 'PENDING_PAYMENT',
-          paymentVerified: false,
-          paymentStatus: String(obj.payment_status || 'unpaid'),
-          statusMessage: 'Awaiting verified paid settlement from payment provider.',
-        });
-        activeStore.markEventProcessed(eventId);
-        return sendJson(res, 200, { received: true, orderId: order.orderId, status: 'PENDING_PAYMENT' });
-      }
-
-      const paidAmount = Number(obj.amount_total);
-      const paidCurrency = String(obj.currency || '').trim().toUpperCase();
-      if (
-        !Number.isSafeInteger(paidAmount) ||
-        paidAmount !== order.amountCents ||
-        !paidCurrency ||
-        paidCurrency !== order.currency
-      ) {
-        const flagged = activeStore.saveOrder({
-          ...order,
-          status: 'PAID_ISSUING',
-          paymentVerified: false,
-          paymentStatus: 'amount_mismatch',
-          amountPaidCents: Number.isSafeInteger(paidAmount) ? paidAmount : 0,
-          paymentMethodSummary: summarizeStripePaymentMethod(obj),
-          statusMessage: 'Paid amount or currency did not match quoted fare; manual review required.',
-        });
-        activeStore.markEventProcessed(eventId);
-        return sendJson(res, 200, {
-          received: true,
-          orderId: flagged.orderId,
-          status: flagged.status,
-          flagged: true,
-        });
-      }
-
-      if (!services.stripe.isConfigured) {
-        return sendJson(res, 503, { error: 'Stripe verification is unavailable. Retry webhook after configuration is restored.' });
-      }
-      let providerSession;
-      try {
-        providerSession = await services.stripe.retrieveCheckoutSession(sessionId);
-      } catch {
-        return sendJson(res, 502, { error: 'Unable to verify payment session with Stripe; retry webhook.' });
-      }
-      const current = activeStore.getOrder(order.orderId);
-      if (current?.paymentVerified || current?.status === 'TICKETED' || current?.status === 'CANCELLED') {
-        activeStore.markEventProcessed(eventId);
-        return sendJson(res, 200, { received: true, status: current.status });
-      }
-      if (providerSession?.id !== sessionId) {
-        return sendJson(res, 502, { error: 'Stripe returned a different checkout session; retry webhook.' });
-      }
-      const verifiedResult = verifyStripeSessionPayment(providerSession, order);
-      if (verifiedResult.outcome === 'AMOUNT_MISMATCH') {
-        const flagged = activeStore.saveOrder({
-          ...order,
-          status: 'PAID_ISSUING',
-          paymentVerified: false,
-          paymentStatus: 'amount_mismatch',
-          paymentTransactionId: verifiedResult.transactionId,
-          amountPaidCents: verifiedResult.amountPaidCents || 0,
-          paymentMethodSummary: verifiedResult.paymentMethodSummary,
-          statusMessage: verifiedResult.reason,
-        });
-        activeStore.markEventProcessed(eventId);
-        return sendJson(res, 200, {
-          received: true,
-          orderId: flagged.orderId,
-          status: flagged.status,
-          flagged: true,
-        });
-      }
-      if (!verifiedResult.verified) {
-        const nextStatus =
-          verifiedResult.outcome === 'EXPIRED'
-            ? 'EXPIRED'
-            : verifiedResult.outcome === 'FAILED'
-              ? 'FAILED'
-              : 'PENDING_PAYMENT';
-        activeStore.saveOrder({
-          ...order,
-          status: nextStatus,
-          paymentVerified: false,
-          paymentStatus: verifiedResult.paymentStatus,
-          paymentTransactionId: verifiedResult.transactionId,
-          statusMessage: verifiedResult.reason,
-        });
-        activeStore.markEventProcessed(eventId);
-        return sendJson(res, 200, {
-          received: true,
-          orderId: order.orderId,
-          status: nextStatus,
-          verified: false,
-        });
-      }
-
-      order = activeStore.saveOrder({
-        ...order,
-        status: 'PAID_ISSUING',
-        paymentVerified: true,
-        paymentStatus: verifiedResult.paymentStatus,
-        paymentTransactionId: verifiedResult.transactionId,
-        amountPaidCents: verifiedResult.amountPaidCents,
-        paymentMethodSummary: verifiedResult.paymentMethodSummary,
-        statusMessage: 'Payment verified. Issuing airline ticket…',
-      });
-
-      const updated = await issueAirlineOrder(order, services.duffel);
-      activeStore.markEventProcessed(eventId);
-      return sendJson(res, 200, {
-        received: true,
-        orderId: updated.orderId,
-        status: updated.status,
-        verified: true,
-      });
-    }
-
-    if (eventType === 'checkout.session.expired') {
-      if (order.status === 'PENDING_PAYMENT') {
-        activeStore.saveOrder({
-          ...order,
-          status: 'EXPIRED',
-          statusMessage: 'Checkout session expired before payment completed.',
-        });
-      }
-      activeStore.markEventProcessed(eventId);
-      return sendJson(res, 200, { received: true, orderId: order.orderId, status: 'EXPIRED' });
-    }
-
-    if (eventType === 'checkout.session.async_payment_failed') {
-      if (order.status !== 'TICKETED') {
-        activeStore.saveOrder({
-          ...order,
-          status: 'FAILED',
-          statusMessage: 'Payment failed during settlement.',
-        });
-      }
-      activeStore.markEventProcessed(eventId);
-      return sendJson(res, 200, { received: true, orderId: order.orderId, status: 'FAILED' });
-    }
-
-    activeStore.markEventProcessed(eventId);
-    return sendJson(res, 200, { received: true, unhandledEvent: eventType });
   }
 
   async function handleDuffelWebhook(req, res, activeConfig) {
@@ -1685,9 +1156,6 @@ export function createRequestHandler({
             paypalWebhookConfigured:
               activeConfig.allowThirdPartyPayments && services.paypal.webhookConfigured,
             paypalEnv: activeConfig.paypal.env,
-            stripeConfigured: activeConfig.allowThirdPartyPayments && services.stripe.isConfigured,
-            stripeWebhookConfigured:
-              activeConfig.allowThirdPartyPayments && Boolean(activeConfig.stripe.webhookSecret),
             duffelWebhookConfigured: Boolean(activeConfig.duffel.webhookSecret),
             publicBaseUrlConfigured: publicUrlOk,
             persistentStoreEnabled: Boolean(activeStore.storeFilePath),
@@ -1716,9 +1184,7 @@ export function createRequestHandler({
           },
           readiness: {
             flightBookingReady: activeConfig.allowThirdPartyPayments
-              ? services.duffel.isConfigured &&
-                (services.paypal.isConfigured || services.stripe.isConfigured) &&
-                publicUrlOk
+              ? services.duffel.isConfigured && services.paypal.isConfigured && publicUrlOk
               : false,
             subscriptionBillingReady: true,
             neonPayReady: true,
@@ -1731,11 +1197,10 @@ export function createRequestHandler({
         });
       }
 
-      // Checkout redirect landing pages (XSS-safe HTML, verified against PayPal or Stripe server-side)
+      // Checkout redirect landing pages (XSS-safe HTML, verified against PayPal server-side)
       if (req.method === 'GET' && pathname === '/v1/flights/checkout/return') {
         const orderId = url.searchParams.get('order_id') || '';
         const providerParam = String(url.searchParams.get('provider') || '').trim().toLowerCase();
-        const querySessionId = String(url.searchParams.get('session_id') || '').trim();
         const paypalToken = String(url.searchParams.get('token') || '').trim();
         let order = isValidOrderId(orderId) ? activeStore.getOrder(orderId) : null;
         if (order && providerParam === 'paypal' && paypalToken && order.paypalOrderId && paypalToken !== order.paypalOrderId) {
@@ -1753,27 +1218,8 @@ export function createRequestHandler({
             })
           );
         }
-        if (order && querySessionId && order.stripeSessionId && querySessionId !== order.stripeSessionId) {
-          return sendHtml(
-            res,
-            400,
-            renderCheckoutResultPage({
-              title: 'Verification Mismatch',
-              subtitle:
-                'The checkout session did not match this order. Return to Neon AI to check your real order status before retrying.',
-              badgeText: 'UNVERIFIED RETURN',
-              accent: '#FF6B6B',
-              orderId,
-              appReturnScheme: activeConfig.appReturnScheme,
-            })
-          );
-        }
-        if (order && order.status === 'PENDING_PAYMENT') {
-          if (order.paymentProvider === 'paypal' || providerParam === 'paypal') {
-            order = await reconcileOrderWithPayPal(order, services, { capture: true });
-          } else {
-            order = await reconcileOrderWithStripe(order, services);
-          }
+        if (order && order.status === 'PENDING_PAYMENT' && (order.paymentProvider === 'paypal' || providerParam === 'paypal')) {
+          order = await reconcileOrderWithPayPal(order, services, { capture: true });
         }
 
         let title = 'Payment Verification Pending';
@@ -1792,7 +1238,7 @@ export function createRequestHandler({
           } else if (order.status === 'PAID_ISSUING' && order.paymentVerified) {
             title = 'Payment Verified';
             subtitle =
-              'Stripe confirmed your payment and we are issuing your airline ticket. Return to Neon AI and tap Verify PNR shortly.';
+              'Your payment is verified and we are issuing your airline ticket. Return to Neon AI and tap Verify PNR shortly.';
             badgeText = 'PAYMENT VERIFIED';
             accent = '#3DF5B0';
           } else if (order.status === 'PAID_ISSUING' && !order.paymentVerified) {
@@ -1849,9 +1295,6 @@ export function createRequestHandler({
       }
       if (req.method === 'POST' && pathname === '/v1/webhooks/paypal') {
         return await handlePayPalWebhook(req, res, activeConfig, services);
-      }
-      if (req.method === 'POST' && pathname === '/v1/webhooks/stripe') {
-        return await handleStripeWebhook(req, res, activeConfig, services);
       }
       if (req.method === 'POST' && pathname === '/v1/webhooks/duffel') {
         return await handleDuffelWebhook(req, res, activeConfig);
@@ -1969,31 +1412,18 @@ export function createRequestHandler({
           });
         }
         if (activeConfig.allowThirdPartyPayments) {
-          providers.push(
-            {
-              id: 'paypal',
-              label: 'PayPal (Sign in & Pay)',
-              configured: services.paypal.isConfigured,
-              subscriptionReady: Boolean(
-                services.paypal.isConfigured &&
-                  (activeConfig.paypal.planPro || activeConfig.paypal.planUltra)
-              ),
-              env: activeConfig.paypal.env,
-              firstParty: false,
-              optional: true,
-            },
-            {
-              id: 'stripe',
-              label: 'Stripe Checkout',
-              configured: services.stripe.isConfigured,
-              subscriptionReady: Boolean(
-                services.stripe.isConfigured &&
-                  (activeConfig.stripe.pricePro || activeConfig.stripe.priceUltra)
-              ),
-              firstParty: false,
-              optional: true,
-            }
-          );
+          providers.push({
+            id: 'paypal',
+            label: 'PayPal (Sign in & Pay)',
+            configured: services.paypal.isConfigured,
+            subscriptionReady: Boolean(
+              services.paypal.isConfigured &&
+                (activeConfig.paypal.planPro || activeConfig.paypal.planUltra)
+            ),
+            env: activeConfig.paypal.env,
+            firstParty: false,
+            optional: true,
+          });
         }
         return sendJson(res, 200, {
           defaultProvider,
@@ -2209,6 +1639,13 @@ export function createRequestHandler({
           grantTier,
           quotaStore: grantTier ? activeQuotaStore : null,
         });
+        if (!outcome.ok && outcome.code === 'IDEMPOTENCY_CONFLICT') {
+          return sendJson(res, 409, {
+            ok: false,
+            code: outcome.code,
+            error: outcome.error,
+          });
+        }
         if (!outcome.ok && outcome.code === 'INSUFFICIENT_FUNDS') {
           return sendJson(res, 402, {
             ok: false,
@@ -2477,41 +1914,23 @@ export function createRequestHandler({
           return sendJson(res, 400, { error: 'tier must be PRO or ULTRA.' });
         }
         const rawProvider = String(body?.provider || body?.paymentProvider || '').trim().toLowerCase();
-        if (rawProvider && rawProvider !== 'paypal' && rawProvider !== 'stripe') {
-          return sendJson(res, 400, { error: 'provider must be paypal or stripe.' });
+        if (rawProvider && rawProvider !== 'paypal') {
+          return sendJson(res, 400, { error: 'provider must be paypal.' });
         }
-        const provider = resolvePaymentProvider(rawProvider, activeConfig, services);
         const idempotencyKey = String(req.headers['idempotency-key'] || '').trim().slice(0, 128);
-
-        if (provider === 'paypal') {
-          const planId = tier === 'ULTRA' ? activeConfig.paypal.planUltra : activeConfig.paypal.planPro;
-          if (!services.paypal.isConfigured || !planId) {
-            return sendJson(res, 503, { error: `PayPal subscription billing for ${tier} is not configured.` });
-          }
-          const session = await services.paypal.createSubscription({
-            ownerSubject: subject,
-            tier,
-            planId,
-            publicBaseUrl: activeConfig.publicBaseUrl,
-            customerEmail: req.authContext.email || '',
-            idempotencyKey,
-          });
-          return sendJson(res, 201, { ok: true, ...session });
+        const planId = tier === 'ULTRA' ? activeConfig.paypal.planUltra : activeConfig.paypal.planPro;
+        if (!services.paypal.isConfigured || !planId) {
+          return sendJson(res, 503, { error: `PayPal subscription billing for ${tier} is not configured.` });
         }
-
-        const priceId = tier === 'ULTRA' ? activeConfig.stripe.priceUltra : activeConfig.stripe.pricePro;
-        if (!services.stripe.isConfigured || !priceId) {
-          return sendJson(res, 503, { error: `Stripe subscription billing for ${tier} is not configured.` });
-        }
-        const session = await services.stripe.createSubscriptionCheckoutSession({
+        const session = await services.paypal.createSubscription({
           ownerSubject: subject,
           tier,
-          priceId,
+          planId,
           publicBaseUrl: activeConfig.publicBaseUrl,
           customerEmail: req.authContext.email || '',
           idempotencyKey,
         });
-        return sendJson(res, 201, { ok: true, provider: 'stripe', ...session });
+        return sendJson(res, 201, { ok: true, ...session });
       }
 
       if (req.method === 'GET' && pathname === '/v1/billing/subscription/return') {
@@ -2541,7 +1960,7 @@ export function createRequestHandler({
         }
 
         const isSuccess = status === 'success';
-        const providerLabel = provider === 'paypal' ? 'PayPal' : 'Stripe';
+        const providerLabel = provider === 'paypal' ? 'PayPal' : 'Billing Provider';
         return sendHtml(
           res,
           200,
@@ -2653,7 +2072,7 @@ export function createRequestHandler({
             return sendJson(res, statusCode, {
               orderId: booking.orderId,
               offerId: booking.offerId,
-              provider: booking.paymentProvider || 'stripe',
+              provider: booking.paymentProvider || 'paypal',
               checkoutUrl: booking.checkoutUrl,
               amountCents: booking.amountCents,
               currency: booking.currency,
@@ -2662,19 +2081,9 @@ export function createRequestHandler({
             });
           }
           if (order?.checkoutUrl) return reply(200, order);
-          const provider = resolvePaymentProvider(
-            order?.paymentProvider || value.paymentProvider,
-            activeConfig,
-            services
-          );
-          const providerReady = provider === 'paypal' ? services.paypal.isConfigured : services.stripe.isConfigured;
-          if (!providerReady || !services.duffel.isConfigured ||
+          if (!services.paypal.isConfigured || !services.duffel.isConfigured ||
               !validatePublicHttpsUrl(order?.checkoutBaseUrl ?? activeConfig.publicBaseUrl)) {
-            return sendJson(res, 503, {
-              error: provider === 'paypal'
-                ? 'PayPal flight checkout is not configured.'
-                : 'Stripe flight checkout is not configured.',
-            });
+            return sendJson(res, 503, { error: 'PayPal flight checkout is not configured.' });
           }
           if (offer.expiresAtIso && Date.parse(offer.expiresAtIso) <= now()) {
             return sendJson(res, 409, { error: 'The fare expired. Search again and review a new fare.' });
@@ -2690,7 +2099,7 @@ export function createRequestHandler({
               offerId: offer.offerId,
               idempotencyKey: key || '',
               ownerSubject,
-              paymentProvider: provider,
+              paymentProvider: 'paypal',
               status: 'CHECKOUT_CREATING',
               amountCents: offer.totalAmountCents,
               amountPaidCents: 0,
@@ -2698,7 +2107,7 @@ export function createRequestHandler({
               offer,
               traveler: value.traveler,
               checkoutBaseUrl: activeConfig.publicBaseUrl,
-              paymentMethodSummary: provider === 'paypal' ? 'PayPal Checkout' : 'Stripe Hosted Checkout',
+              paymentMethodSummary: 'PayPal Checkout',
               pnrCode: '',
               eTicketNumber: '',
               checkInUrl: offer.checkInUrl || getCarrierCheckInUrl(offer.carrierCode),
@@ -2708,39 +2117,20 @@ export function createRequestHandler({
             // Persist the order reference before the provider sees it, so a retry sends the same payload.
             if (key) order = activeStore.saveOrder(order);
           }
-          if (provider === 'paypal') {
-            const session = await services.paypal.createOrder({
-              orderId: order.orderId,
-              offer,
-              publicBaseUrl: order.checkoutBaseUrl,
-              idempotencyKey: key || `pp_checkout_${order.orderId}`,
-            });
-            const ready = activeStore.saveOrder({
-              ...order,
-              paymentProvider: 'paypal',
-              status: 'PENDING_PAYMENT',
-              paypalOrderId: session.sessionId,
-              checkoutUrl: session.checkoutUrl,
-              expiresAtIso: session.expiresAtIso,
-              statusMessage: 'Sign in and complete payment in the secure PayPal Checkout window.',
-            });
-            return reply(201, ready);
-          }
-          const session = await services.stripe.createCheckoutSession({
+          const session = await services.paypal.createOrder({
             orderId: order.orderId,
             offer,
-            traveler: order.traveler,
             publicBaseUrl: order.checkoutBaseUrl,
-            idempotencyKey: key || `checkout_${order.orderId}`,
+            idempotencyKey: key || `pp_checkout_${order.orderId}`,
           });
           const ready = activeStore.saveOrder({
             ...order,
-            paymentProvider: 'stripe',
+            paymentProvider: 'paypal',
             status: 'PENDING_PAYMENT',
-            stripeSessionId: session.sessionId,
+            paypalOrderId: session.sessionId,
             checkoutUrl: session.checkoutUrl,
             expiresAtIso: session.expiresAtIso,
-            statusMessage: 'Complete payment in the secure Stripe Checkout window.',
+            statusMessage: 'Sign in and complete payment in the secure PayPal Checkout window.',
           });
           return reply(201, ready);
         } finally {
@@ -2770,7 +2160,7 @@ export function createRequestHandler({
         return sendJson(res, 200, toPublicOrder(updated));
       }
 
-      // 4) Poll order status & confirmed PNR (reconciles pending orders directly with Stripe, PII scrubbed)
+      // 4) Poll order status & confirmed PNR (reconciles pending orders directly with PayPal, PII scrubbed)
       const orderMatch = pathname.match(/^\/v1\/flights\/orders\/([^/]+)$/);
       if (req.method === 'GET' && orderMatch) {
         if (!(await requireClientAuth(req, res, activeConfig))) return;
@@ -2781,12 +2171,8 @@ export function createRequestHandler({
         if (!canAccessOrder(req, order, activeConfig)) {
           return sendJson(res, 403, { error: 'You are not authorized to access this flight order.' });
         }
-        if (order.status === 'PENDING_PAYMENT') {
-          if (order.paymentProvider === 'paypal') {
-            order = await reconcileOrderWithPayPal(order, services, { capture: false });
-          } else {
-            order = await reconcileOrderWithStripe(order, services);
-          }
+        if (order.status === 'PENDING_PAYMENT' && order.paymentProvider === 'paypal') {
+          order = await reconcileOrderWithPayPal(order, services, { capture: false });
         }
         return sendJson(res, 200, toPublicOrder(order));
       }
@@ -2891,7 +2277,7 @@ export function createRequestHandler({
       if (req.method === 'POST' && pathname === '/v1/ai/council') {
         if (!allowAiRate(clientIp)) {
           res.setHeader('Retry-After', '60');
-          return sendJson(res, 429, { error: 'Too many AI research requests. Please wait a minute.' });
+          return sendJson(res, 429, { error: 'Too many AI research requests. Please wait a minute.', code: 'RATE_LIMITED' });
         }
         if (!(await requireClientAuth(req, res, activeConfig))) return;
         const body = parseJsonBody(await readBoundedBody(req));
@@ -2901,7 +2287,7 @@ export function createRequestHandler({
         const subject = resolveQuotaSubject(req, clientIp, body, activeConfig);
         if (!allowAccountAiRate(subject)) {
           res.setHeader('Retry-After', '60');
-          return sendJson(res, 429, { error: 'Too many AI requests for this account. Please wait a minute.' });
+          return sendJson(res, 429, { error: 'Too many AI requests for this account. Please wait a minute.', code: 'RATE_LIMITED' });
         }
         const requestId = resolveQuotaRequestId(req, body);
         const quota = activeQuotaStore.consumeRequest({
@@ -2941,7 +2327,7 @@ export function createRequestHandler({
       if (req.method === 'POST' && pathname === '/v1/ai/intent') {
         if (!allowAiRate(clientIp)) {
           res.setHeader('Retry-After', '60');
-          return sendJson(res, 429, { error: 'Too many AI intent requests. Please wait a minute.' });
+          return sendJson(res, 429, { error: 'Too many AI intent requests. Please wait a minute.', code: 'RATE_LIMITED' });
         }
         if (!(await requireClientAuth(req, res, activeConfig))) return;
         const body = parseJsonBody(await readBoundedBody(req));
@@ -2951,7 +2337,7 @@ export function createRequestHandler({
         const subject = resolveQuotaSubject(req, clientIp, body, activeConfig);
         if (!allowAccountAiRate(subject)) {
           res.setHeader('Retry-After', '60');
-          return sendJson(res, 429, { error: 'Too many AI requests for this account. Please wait a minute.' });
+          return sendJson(res, 429, { error: 'Too many AI requests for this account. Please wait a minute.', code: 'RATE_LIMITED' });
         }
         const requestId = resolveQuotaRequestId(req, body);
         const quota = activeQuotaStore.consumeRequest({
@@ -2991,7 +2377,7 @@ export function createRequestHandler({
       if (req.method === 'POST' && pathname === '/v1/ai/chat') {
         if (!allowAiRate(clientIp)) {
           res.setHeader('Retry-After', '60');
-          return sendJson(res, 429, { error: 'Too many AI requests. Please wait a minute.' });
+          return sendJson(res, 429, { error: 'Too many AI requests. Please wait a minute.', code: 'RATE_LIMITED' });
         }
         if (!(await requireClientAuth(req, res, activeConfig))) return;
         const body = parseJsonBody(await readBoundedBody(req, MAX_AI_CHAT_BODY_BYTES));
@@ -3005,7 +2391,7 @@ export function createRequestHandler({
         const subject = resolveQuotaSubject(req, clientIp, body, activeConfig);
         if (!allowAccountAiRate(subject)) {
           res.setHeader('Retry-After', '60');
-          return sendJson(res, 429, { error: 'Too many AI requests for this account. Please wait a minute.' });
+          return sendJson(res, 429, { error: 'Too many AI requests for this account. Please wait a minute.', code: 'RATE_LIMITED' });
         }
         const requestId = resolveQuotaRequestId(req, body);
         const quota = activeQuotaStore.consumeRequest({
@@ -3040,6 +2426,16 @@ export function createRequestHandler({
         } catch (err) {
           if (quota.charged) {
             activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+          }
+          if (err?.statusCode === 429) {
+            if (err.retryAfterSeconds) {
+              res.setHeader('Retry-After', String(err.retryAfterSeconds));
+            }
+            return sendJson(res, 429, {
+              error: redactSecrets(err.message || 'Upstream AI rate limit reached. Try again shortly.'),
+              code: err.code || 'UPSTREAM_RATE_LIMIT',
+              quota: activeQuotaStore.getStatus(subject),
+            });
           }
           throw err;
         }
@@ -3324,8 +2720,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === currentFile) {
         duffelConfigured: Boolean(bootConfig.duffel.accessToken),
         paypalConfigured: Boolean(bootConfig.paypal.clientId && bootConfig.paypal.clientSecret),
         paypalWebhookConfigured: Boolean(bootConfig.paypal.webhookId),
-        stripeConfigured: Boolean(bootConfig.stripe.secretKey),
-        webhookConfigured: Boolean(bootConfig.stripe.webhookSecret),
       })
     );
   });

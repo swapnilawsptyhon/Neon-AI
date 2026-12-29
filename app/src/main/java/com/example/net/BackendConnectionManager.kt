@@ -23,8 +23,6 @@ data class BackendFlightsStatus(
     val googlePlayProductUltra: String = "neon_ultra_monthly",
     val paypalConfigured: Boolean = false,
     val paypalWebhookConfigured: Boolean = false,
-    val stripeConfigured: Boolean = false,
-    val stripeWebhookConfigured: Boolean = false,
     val duffelWebhookConfigured: Boolean = false,
     val publicBaseUrlConfigured: Boolean = false,
     val persistentStoreEnabled: Boolean = false,
@@ -261,8 +259,6 @@ class BackendConnectionManager(
                 googlePlayProductUltra = flightsObj.optString("googlePlayProductUltra", "neon_ultra_monthly").ifBlank { "neon_ultra_monthly" },
                 paypalConfigured = flightsObj.optBoolean("paypalConfigured", false),
                 paypalWebhookConfigured = flightsObj.optBoolean("paypalWebhookConfigured", false),
-                stripeConfigured = flightsObj.optBoolean("stripeConfigured", false),
-                stripeWebhookConfigured = flightsObj.optBoolean("stripeWebhookConfigured", false),
                 duffelWebhookConfigured = flightsObj.optBoolean("duffelWebhookConfigured", false),
                 publicBaseUrlConfigured = flightsObj.optBoolean("publicBaseUrlConfigured", false),
                 persistentStoreEnabled = flightsObj.optBoolean("persistentStoreEnabled", false),
@@ -276,7 +272,7 @@ class BackendConnectionManager(
                     "flightBookingReady",
                     flights.thirdPartyPaymentsEnabled &&
                         flights.duffelConfigured &&
-                        (flights.paypalConfigured || flights.stripeConfigured) &&
+                        flights.paypalConfigured &&
                         flights.publicBaseUrlConfigured
                 ),
                 aiCouncilReadyCount = readinessObj.optInt(

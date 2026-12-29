@@ -15,7 +15,6 @@ export function createOrderStore({
 } = {}) {
   const orders = new Map();
   const idempotencyIndex = new Map();
-  const stripeSessionIndex = new Map();
   const duffelOrderIndex = new Map();
   const processedEvents = new Set();
   const offerCache = new Map();
@@ -41,7 +40,6 @@ export function createOrderStore({
       if (order && typeof order.orderId === 'string') {
         orders.set(order.orderId, order);
         if (order.idempotencyKey) idempotencyIndex.set(order.idempotencyKey, order.orderId);
-        if (order.stripeSessionId) stripeSessionIndex.set(order.stripeSessionId, order.orderId);
         if (order.duffelOrderId) duffelOrderIndex.set(order.duffelOrderId, order.orderId);
       }
     }
@@ -116,7 +114,6 @@ export function createOrderStore({
     const updated = { ...order, updatedAtIso: new Date(now()).toISOString() };
     orders.set(updated.orderId, updated);
     if (updated.idempotencyKey) idempotencyIndex.set(updated.idempotencyKey, updated.orderId);
-    if (updated.stripeSessionId) stripeSessionIndex.set(updated.stripeSessionId, updated.orderId);
     if (updated.duffelOrderId) duffelOrderIndex.set(updated.duffelOrderId, updated.orderId);
     persist();
     return updated;
@@ -129,12 +126,6 @@ export function createOrderStore({
   function getOrderByIdempotencyKey(key) {
     if (!key) return null;
     const orderId = idempotencyIndex.get(key);
-    return orderId ? orders.get(orderId) || null : null;
-  }
-
-  function getOrderByStripeSessionId(sessionId) {
-    if (!sessionId) return null;
-    const orderId = stripeSessionIndex.get(sessionId);
     return orderId ? orders.get(orderId) || null : null;
   }
 
@@ -207,7 +198,6 @@ export function createOrderStore({
     saveOrder,
     getOrder,
     getOrderByIdempotencyKey,
-    getOrderByStripeSessionId,
     getOrderByDuffelOrderId,
     claimOrderForIssuance,
     releaseOrderIssuanceClaim,

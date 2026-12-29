@@ -38,14 +38,10 @@ services:
         sync: false
       - key: FIREBASE_PROJECT_ID
         sync: false
-      - key: STRIPE_SECRET_KEY
-        sync: false
-      - key: STRIPE_WEBHOOK_SECRET
-        sync: false
-      - key: STRIPE_PRICE_PRO
-        sync: false
-      - key: STRIPE_PRICE_ULTRA
-        sync: false
+      - key: DEFAULT_PAYMENT_PROVIDER
+        value: neon_pay
+      - key: ALLOW_THIRD_PARTY_PAYMENTS
+        value: "false"
       - key: DUFFEL_ACCESS_TOKEN
         sync: false
       - key: DUFFEL_WEBHOOK_SECRET

@@ -25,6 +25,36 @@ const ALLOWED_MODULES = new Set([
 ]);
 const BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
 
+function hasValidAttachmentMagicBytes(mimeType, buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return false;
+  switch (mimeType) {
+    case 'image/jpeg':
+      return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    case 'image/png':
+      return (
+        buf.length >= 8 &&
+        buf[0] === 0x89 &&
+        buf[1] === 0x50 &&
+        buf[2] === 0x4e &&
+        buf[3] === 0x47 &&
+        buf[4] === 0x0d &&
+        buf[5] === 0x0a &&
+        buf[6] === 0x1a &&
+        buf[7] === 0x0a
+      );
+    case 'image/webp':
+      return (
+        buf.length >= 12 &&
+        buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buf.subarray(8, 12).toString('ascii') === 'WEBP'
+      );
+    case 'application/pdf':
+      return buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-';
+    default:
+      return false;
+  }
+}
+
 const DEFAULT_SYSTEM_INSTRUCTION =
   'You are Neon AI, a concise, accurate, and helpful assistant. Never claim a payment, booking, or external action succeeded unless confirmed by a tool response.';
 
@@ -67,9 +97,12 @@ export function validateAiChatRequest(body) {
     if (!dataBase64 || dataBase64.length > MAX_ATTACHMENT_BASE64_CHARS || !BASE64_REGEX.test(dataBase64)) {
       return { error: 'attachment dataBase64 is invalid or exceeds the 4 MB limit.' };
     }
-    const decodedBytes = Buffer.from(dataBase64, 'base64').byteLength;
-    if (decodedBytes <= 0 || decodedBytes > MAX_ATTACHMENT_BYTES) {
+    const decodedBuf = Buffer.from(dataBase64, 'base64');
+    if (decodedBuf.byteLength <= 0 || decodedBuf.byteLength > MAX_ATTACHMENT_BYTES) {
       return { error: 'attachment exceeds the 4 MB decoded size limit.' };
+    }
+    if (!hasValidAttachmentMagicBytes(mimeType, decodedBuf)) {
+      return { error: 'attachment content does not match the declared mimeType.' };
     }
     attachment = { mimeType, dataBase64 };
   }
@@ -184,7 +217,16 @@ export function createAiChatProxyService({
           data?.error?.message || `Gemini proxy request failed (HTTP ${response.status}).`
         );
         const err = new Error(msg);
-        err.statusCode = response.status >= 400 && response.status < 500 ? 400 : 502;
+        if (response.status === 429) {
+          err.statusCode = 429;
+          err.code = 'UPSTREAM_RATE_LIMIT';
+          const retryAfter = Number.parseInt(String(response.headers?.get?.('retry-after') || ''), 10);
+          if (Number.isFinite(retryAfter) && retryAfter > 0) {
+            err.retryAfterSeconds = Math.min(retryAfter, 3600);
+          }
+        } else {
+          err.statusCode = response.status >= 400 && response.status < 500 ? 400 : 502;
+        }
         throw err;
       }
     } catch (err) {

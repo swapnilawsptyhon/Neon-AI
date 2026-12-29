@@ -222,7 +222,7 @@ class NeonAgentPlannerTest {
         val session = HostedCheckoutSession(
             orderId = "ord_100",
             offerId = "off_100",
-            checkoutUrl = "https://checkout.stripe.com/c/pay/cs_100",
+            checkoutUrl = "https://www.paypal.com/checkoutnow?token=PP_100",
             amountCents = 74500,
             currency = "USD"
         )
@@ -491,13 +491,13 @@ class NeonAgentPlannerTest {
             {
               "summary": "Architect API and draft stakeholder memo.",
               "wantsCoding": true,
-              "codingTask": "Design idempotent Stripe webhook handler",
+              "codingTask": "Design idempotent PayPal webhook handler",
               "wantsDocument": true,
               "documentTopic": "Q1 rollout memo"
             }
             """.trimIndent()
         )
-        assertEquals("Design idempotent Stripe webhook handler", parsed.coding?.task)
+        assertEquals("Design idempotent PayPal webhook handler", parsed.coding?.task)
         assertEquals("Q1 rollout memo", parsed.document?.topic)
 
         val run = NeonAgentPlanner.buildPlanFromIntent(
@@ -523,10 +523,10 @@ class NeonAgentPlannerTest {
     @Test
     fun parallelBatch_runsIndependentSpecialistsAndRespectsBarriers() {
         val run = NeonAgentPlanner.buildPlanFromIntent(
-            goal = "Research Stripe webhooks, design code, write memo, and save preference",
+            goal = "Research PayPal webhooks, design code, write memo, and save preference",
             intent = AgentIntentPlan(
                 summary = "Parallel workflow",
-                research = AgentResearchIntent("Stripe webhooks"),
+                research = AgentResearchIntent("PayPal webhooks"),
                 coding = AgentCodingIntent("Idempotent webhook handler"),
                 document = AgentDocumentIntent("Rollout memo"),
                 memory = AgentMemoryIntent("Prefer concise bullet points")

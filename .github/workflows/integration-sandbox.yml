@@ -10,11 +10,6 @@ on:
         required: false
         type: boolean
         default: true
-      run_stripe_sandbox:
-        description: 'Run Stripe test-mode connectivity check'
-        required: false
-        type: boolean
-        default: true
       run_duffel_sandbox:
         description: 'Run Duffel test-mode connectivity check'
         required: false
@@ -33,7 +28,7 @@ on:
 
 jobs:
   sqlite_and_mock_suite:
-    name: Backend ACID SQLite, Stripe Mock & 20-Question Quota
+    name: Backend ACID SQLite, Billing & 20-Question Quota
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -105,29 +100,6 @@ jobs:
               body: "grant_type=client_credentials"
             }).then(r => {
               console.log("PayPal sandbox OAuth2 HTTP status:", r.status);
-              if (!r.ok) process.exit(1);
-            });
-          '
-
-      - name: Check Stripe test-mode key validity (read-only)
-        if: ${{ inputs.run_stripe_sandbox }}
-        env:
-          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_TEST_SECRET_KEY }}
-        run: |
-          if [ -z "${STRIPE_SECRET_KEY}" ]; then
-            echo "Skipping Stripe sandbox check: STRIPE_TEST_SECRET_KEY secret not configured."
-            exit 0
-          fi
-          node -e '
-            const key = process.env.STRIPE_SECRET_KEY || "";
-            if (!key.startsWith("sk_test_")) {
-              console.error("Refusing to run sandbox check with a non-test Stripe key.");
-              process.exit(1);
-            }
-            fetch("https://api.stripe.com/v1/prices?limit=1", {
-              headers: { Authorization: "Bearer " + key }
-            }).then(r => {
-              console.log("Stripe test-mode HTTP status:", r.status);
               if (!r.ok) process.exit(1);
             });
           '

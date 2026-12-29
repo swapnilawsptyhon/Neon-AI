@@ -79,7 +79,7 @@ class FlightBookingDelegateTest {
     private fun sampleSession(
         orderId: String = "ord_100",
         offerId: String = "off_123",
-        checkoutUrl: String = "https://checkout.stripe.com/c/pay/cs_test_123",
+        checkoutUrl: String = "https://www.paypal.com/checkoutnow?token=PP_TEST_123",
         amountCents: Int = 65000,
         currency: String = "USD"
     ) = HostedCheckoutSession(
@@ -116,7 +116,7 @@ class FlightBookingDelegateTest {
         passengerName = "Alice Smith",
         amountPaidCents = amountPaidCents,
         currency = currency,
-        paymentMethodSummary = "Stripe Checkout",
+        paymentMethodSummary = "PayPal Checkout",
         paymentVerified = paymentVerified,
         paymentStatus = paymentStatus,
         expectedAmountCents = expectedAmountCents
@@ -344,7 +344,7 @@ class FlightBookingDelegateTest {
                 delegate.liveFlightCheckoutState.value is LiveFlightCheckoutUiState.ReadyToVerify &&
                     launchedSession != null
             }
-            assertEquals("https://checkout.stripe.com/c/pay/cs_test_123", launchedSession?.checkoutUrl)
+            assertEquals("https://www.paypal.com/checkoutnow?token=PP_TEST_123", launchedSession?.checkoutUrl)
 
             // Unverified TICKETED payload must be rejected with canRetryVerification = true.
             delegate.refreshPendingFlightOrderIfNeeded()
@@ -396,7 +396,7 @@ class FlightBookingDelegateTest {
             delegate.verifyPendingFlightOrder()
             awaitUntil { delegate.liveFlightCheckoutState.value is LiveFlightCheckoutUiState.Pending }
             val pending = delegate.liveFlightCheckoutState.value as LiveFlightCheckoutUiState.Pending
-            assertEquals("https://checkout.stripe.com/c/pay/cs_test_123", pending.checkoutUrl)
+            assertEquals("https://www.paypal.com/checkoutnow?token=PP_TEST_123", pending.checkoutUrl)
 
             orderToReturn = sampleOrder(status = LiveFlightOrderStatus.PAID_ISSUING, paymentVerified = true)
             delegate.verifyPendingFlightOrder()

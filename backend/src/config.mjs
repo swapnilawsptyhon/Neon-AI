@@ -78,17 +78,6 @@ export function loadConfig(env = process.env) {
       planPro: String(env.PAYPAL_PLAN_PRO || '').trim(),
       planUltra: String(env.PAYPAL_PLAN_ULTRA || '').trim(),
     }),
-    stripe: Object.freeze({
-      secretKey: String(env.STRIPE_SECRET_KEY || '').trim(),
-      webhookSecret: String(env.STRIPE_WEBHOOK_SECRET || '').trim(),
-      baseUrl: normalizeUpstreamBase(env.STRIPE_API_BASE_URL, 'https://api.stripe.com'),
-      pricePro: String(env.STRIPE_PRICE_PRO || '').trim(),
-      priceUltra: String(env.STRIPE_PRICE_ULTRA || '').trim(),
-      paymentMethodTypes: String(env.STRIPE_PAYMENT_METHOD_TYPES || '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-    }),
     ai: Object.freeze({
       grokApiKey: String(env.XAI_API_KEY || '').trim(),
       grokModel: String(env.XAI_MODEL || 'grok-3-mini').trim(),
@@ -139,7 +128,6 @@ function normalizeDefaultProvider(raw) {
   const clean = String(raw || '').trim().toLowerCase();
   if (clean === 'google_play') return 'google_play';
   if (clean === 'paypal') return 'paypal';
-  if (clean === 'stripe') return 'stripe';
   return 'neon_pay';
 }
 

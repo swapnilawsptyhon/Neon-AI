@@ -33,16 +33,7 @@ import {
 } from '../src/validation.mjs';
 
 const TEST_NOW_MS = Date.parse('2026-12-23T20:00:00.000Z');
-const STRIPE_WEBHOOK_SECRET = 'whsec_test_local_signing_secret_123456';
 const DUFFEL_WEBHOOK_SECRET = 'duffel_whsec_test_secret_654321';
-
-function signStripe(rawBody, secret = STRIPE_WEBHOOK_SECRET, timestampSec = Math.floor(TEST_NOW_MS / 1000)) {
-  const hmac = crypto
-    .createHmac('sha256', secret)
-    .update(`${timestampSec}.${rawBody}`)
-    .digest('hex');
-  return `t=${timestampSec},v1=${hmac}`;
-}
 
 function makeBaseConfig(overrides = {}) {
   return loadConfig({
@@ -50,11 +41,14 @@ function makeBaseConfig(overrides = {}) {
     PUBLIC_BASE_URL: 'https://api.neonai.example',
     DUFFEL_ACCESS_TOKEN: 'duffel_test_token',
     DUFFEL_WEBHOOK_SECRET,
-    STRIPE_SECRET_KEY: 'sk_test_secret',
-    STRIPE_WEBHOOK_SECRET,
+    PAYPAL_ENV: 'sandbox',
+    PAYPAL_CLIENT_ID: 'pp_client_id_base',
+    PAYPAL_CLIENT_SECRET: 'pp_client_secret_base',
+    PAYPAL_WEBHOOK_ID: 'WH-BASE-TEST',
     ADMIN_API_TOKEN: 'admin_test_token_value',
     APP_RETURN_SCHEME: 'neonai://flights/return',
     ALLOW_THIRD_PARTY_PAYMENTS: 'true',
+    DEFAULT_PAYMENT_PROVIDER: 'paypal',
     ...overrides,
   });
 }
@@ -117,14 +111,15 @@ test('health endpoint reports boolean flags and never leaks secret values', asyn
     const body = await res.json();
     assert.equal(body.ok, true);
     assert.equal(body.flights.duffelConfigured, true);
-    assert.equal(body.flights.stripeConfigured, true);
-    assert.equal(body.flights.stripeWebhookConfigured, true);
+    assert.equal(body.flights.paypalConfigured, true);
+    assert.equal(body.flights.paypalWebhookConfigured, true);
+    assert.equal('stripeConfigured' in body.flights, false);
     assert.equal(body.aiCouncil.grok, true);
     assert.equal(body.aiCouncil.claude, true);
     assert.equal(body.aiCouncil.chatgpt, false);
     const raw = JSON.stringify(body);
     assert.equal(raw.includes('duffel_test_token'), false);
-    assert.equal(raw.includes('sk_test_secret'), false);
+    assert.equal(raw.includes('pp_client_secret_base'), false);
     assert.equal(raw.includes('xai_super_secret'), false);
     assert.equal(raw.includes('sk-ant-secret'), false);
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
@@ -132,8 +127,8 @@ test('health endpoint reports boolean flags and never leaks secret values', asyn
 });
 
 test('validatePublicHttpsUrl blocks http, credentials, loopback, private IPs, and IPv4-mapped IPv6', () => {
-  assert.ok(validatePublicHttpsUrl('https://checkout.stripe.com/c/pay/cs_test_123'));
-  assert.equal(validatePublicHttpsUrl('http://checkout.stripe.com/c/pay/cs_test_123'), null);
+  assert.ok(validatePublicHttpsUrl('https://www.sandbox.paypal.com/checkoutnow?token=PP_TEST_123'));
+  assert.equal(validatePublicHttpsUrl('http://www.sandbox.paypal.com/checkoutnow?token=PP_TEST_123'), null);
   assert.equal(validatePublicHttpsUrl('https://user:pass@example.com/pay'), null);
   assert.equal(validatePublicHttpsUrl('https://localhost:8080/pay'), null);
   assert.equal(validatePublicHttpsUrl('https://127.0.0.1/pay'), null);
@@ -143,48 +138,62 @@ test('validatePublicHttpsUrl blocks http, credentials, loopback, private IPs, an
   assert.equal(validatePublicHttpsUrl('https://[::ffff:127.0.0.1]/pay'), null);
 });
 
-test('full end-to-end live flow: search -> checkout (authoritative fare + idempotency) -> signed Stripe webhook -> Duffel ticketing -> PII-scrubbed order lookup', async () => {
+test('full end-to-end live flow: search -> checkout (authoritative fare + idempotency) -> signed PayPal webhook -> Duffel ticketing -> PII-scrubbed order lookup', async () => {
   let duffelOrderCalls = 0;
-  let stripeSessionCalls = 0;
-  let capturedStripeBody = '';
+  let paypalOrderCalls = 0;
+  let capturedPayPalBody = null;
   let capturedDuffelOrderBody = null;
+  let lastCustomOrderId = '';
+  let webhookVerifyValid = true;
 
   const stubFetch = async (url, init = {}) => {
     const u = String(url);
     if (u.includes('/air/offer_requests')) {
       return new Response(JSON.stringify({ data: { offers: [makeDuffelOfferFixture()] } }), { status: 200 });
     }
-    if (u.includes('/v1/checkout/sessions') && init.method === 'POST') {
-      stripeSessionCalls += 1;
-      capturedStripeBody = String(init.body || '');
+    if (u.includes('/v1/oauth2/token')) {
+      return new Response(JSON.stringify({ access_token: 'pp_e2e_tok', expires_in: 3600 }), { status: 200 });
+    }
+    if (u.includes('/v2/checkout/orders') && init.method === 'POST' && !u.includes('/capture')) {
+      paypalOrderCalls += 1;
+      capturedPayPalBody = JSON.parse(String(init.body || '{}'));
+      lastCustomOrderId = capturedPayPalBody.purchase_units[0].custom_id;
       return new Response(
         JSON.stringify({
-          id: 'cs_test_session_001',
-          url: 'https://checkout.stripe.com/c/pay/cs_test_session_001',
-          expires_at: Math.floor(TEST_NOW_MS / 1000) + 1800,
+          id: 'PP_SESSION_001',
+          links: [{ rel: 'approve', href: 'https://www.sandbox.paypal.com/checkoutnow?token=PP_SESSION_001' }],
+        }),
+        { status: 201 }
+      );
+    }
+    if (u.includes('/v2/checkout/orders/PP_SESSION_001') && (!init.method || init.method === 'GET')) {
+      return new Response(
+        JSON.stringify({
+          id: 'PP_SESSION_001',
+          status: 'COMPLETED',
+          payer: { email_address: 'ada@paypal.example' },
+          purchase_units: [
+            {
+              custom_id: lastCustomOrderId,
+              payments: {
+                captures: [
+                  {
+                    id: 'CAP_LIVE_001',
+                    status: 'COMPLETED',
+                    amount: { currency_code: 'USD', value: '890.50' },
+                  },
+                ],
+              },
+            },
+          ],
         }),
         { status: 200 }
       );
     }
-    if (u.includes('/v1/checkout/sessions/cs_test_session_001') && init.method === 'GET') {
-      return new Response(
-        JSON.stringify({
-          id: 'cs_test_session_001',
-          status: 'complete',
-          payment_status: 'paid',
-          amount_total: 89050,
-          currency: 'usd',
-          payment_intent: {
-            id: 'pi_test_001',
-            status: 'succeeded',
-            payment_method: {
-              type: 'card',
-              card: { brand: 'visa', last4: '4242', wallet: { type: 'google_pay' } },
-            },
-          },
-        }),
-        { status: 200 }
-      );
+    if (u.includes('/v1/notifications/verify-webhook-signature')) {
+      return new Response(JSON.stringify({ verification_status: webhookVerifyValid ? 'SUCCESS' : 'FAILURE' }), {
+        status: 200,
+      });
     }
     if (u.includes('/air/orders') && init.method === 'POST') {
       duffelOrderCalls += 1;
@@ -258,10 +267,10 @@ test('full end-to-end live flow: search -> checkout (authoritative fare + idempo
     assert.equal(session1.amountCents, 89050);
     assert.equal(session1.currency, 'USD');
     assert.equal(session1.status, 'PENDING_PAYMENT');
-    assert.ok(capturedStripeBody.includes('unit_amount%5D=89050'));
-    assert.ok(capturedStripeBody.includes('currency%5D=usd'));
+    assert.equal(capturedPayPalBody.purchase_units[0].amount.value, '890.50');
+    assert.equal(capturedPayPalBody.purchase_units[0].amount.currency_code, 'USD');
 
-    // Idempotency replay returns same order without creating a second Stripe session
+    // Idempotency replay returns same order without creating a second PayPal order
     const coRes2 = await fetch(`${baseUrl}/v1/flights/checkout`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-key-flight-001' },
@@ -270,57 +279,58 @@ test('full end-to-end live flow: search -> checkout (authoritative fare + idempo
     assert.equal(coRes2.status, 200);
     const session2 = await coRes2.json();
     assert.equal(session2.orderId, session1.orderId);
-    assert.equal(stripeSessionCalls, 1);
+    assert.equal(paypalOrderCalls, 1);
 
-    // 4. Reject unsigned webhook
+    // 4. Reject unsigned PayPal webhook
     const webhookBody = JSON.stringify({
-      id: 'evt_stripe_paid_001',
-      type: 'checkout.session.completed',
-      data: {
-        object: {
-          id: 'cs_test_session_001',
-          payment_status: 'paid',
-          amount_total: 89050,
-          currency: 'usd',
-          metadata: { order_id: session1.orderId, offer_id: 'off_test_sfo_hnd_001' },
-        },
+      id: 'WH-PP-PAID-001',
+      event_type: 'PAYMENT.CAPTURE.COMPLETED',
+      resource: {
+        id: 'CAP_LIVE_001',
+        custom_id: session1.orderId,
       },
     });
-    const unsignedRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+    const unsignedRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: webhookBody,
     });
-    assert.equal(unsignedRes.status, 400);
+    assert.equal(unsignedRes.status, 401);
 
-    // 5. Reject expired webhook timestamp
-    const staleSig = signStripe(webhookBody, STRIPE_WEBHOOK_SECRET, Math.floor(TEST_NOW_MS / 1000) - 999);
-    const staleRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+    // 5. Reject failed cryptographic PayPal webhook verification
+    const ppHeaders = {
+      'Content-Type': 'application/json',
+      'paypal-auth-algo': 'SHA256withRSA',
+      'paypal-cert-url': 'https://api.sandbox.paypal.com/v1/notifications/certs/CERT-E2E',
+      'paypal-transmission-id': 'tx-e2e-1',
+      'paypal-transmission-sig': 'sig-e2e-1',
+      'paypal-transmission-time': new Date(TEST_NOW_MS).toISOString(),
+    };
+    webhookVerifyValid = false;
+    const failedSigRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': staleSig },
+      headers: ppHeaders,
       body: webhookBody,
     });
-    assert.equal(staleRes.status, 400);
+    assert.equal(failedSigRes.status, 401);
 
-    // 6. Accept valid signed Stripe webhook -> issues Duffel order
-    const validSig = signStripe(webhookBody);
-    const whRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+    // 6. Accept valid signed PayPal webhook -> reconciles & issues Duffel order
+    webhookVerifyValid = true;
+    const whRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': validSig },
+      headers: ppHeaders,
       body: webhookBody,
     });
     assert.equal(whRes.status, 200);
-    const whData = await whRes.json();
-    assert.equal(whData.status, 'TICKETED');
     assert.equal(duffelOrderCalls, 1);
     assert.equal(capturedDuffelOrderBody.data.passengers[0].title, 'ms');
     assert.equal(capturedDuffelOrderBody.data.passengers[0].gender, 'f');
     assert.equal(capturedDuffelOrderBody.data.payments[0].amount, '890.50');
 
     // Duplicate webhook replay must NOT double-book Duffel
-    const dupRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+    const dupRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': validSig },
+      headers: ppHeaders,
       body: webhookBody,
     });
     assert.equal(dupRes.status, 200);
@@ -336,13 +346,13 @@ test('full end-to-end live flow: search -> checkout (authoritative fare + idempo
     assert.equal(order.eTicketNumber, '205-9876543210');
     assert.equal(order.passengerName, 'Ada Lovelace');
     assert.equal(order.amountPaidCents, 89050);
-    assert.equal(order.paymentMethodSummary, 'VISA •••• 4242 (google pay)');
+    assert.equal(order.paymentMethodSummary, 'PayPal (ada@paypal.example)');
     assert.equal(order.checkInUrl, 'https://www.ana.co.jp/en/us/travel-information/check-in/');
     const orderRaw = JSON.stringify(order);
     assert.equal(orderRaw.includes('ada@example.com'), false);
     assert.equal(orderRaw.includes('1992-05-14'), false);
     assert.equal(orderRaw.includes('+14155550199'), false);
-    assert.equal(orderRaw.includes('cs_test_session_001'), false);
+    assert.equal(orderRaw.includes('PP_SESSION_001'), false);
 
     // Bad percent encoding returns 400 cleanly
     const badEncodingRes = await fetch(`${baseUrl}/v1/flights/orders/%E0%A4%A`);
@@ -352,29 +362,52 @@ test('full end-to-end live flow: search -> checkout (authoritative fare + idempo
 
 test('amount mismatch blocks auto-ticketing; transient Duffel failure keeps PAID_ISSUING until admin retry succeeds', async () => {
   let failFirstIssue = true;
+  let nextOrderSeq = 0;
+  let captureAmount = '1.00';
+  const customOrderIds = {};
   const stubFetch = async (url, init = {}) => {
     const u = String(url);
     if (u.includes('/air/offer_requests')) {
       return new Response(JSON.stringify({ data: { offers: [makeDuffelOfferFixture()] } }), { status: 200 });
     }
-    if (u.includes('/v1/checkout/sessions') && init.method === 'POST') {
-      return new Response(
-        JSON.stringify({ id: 'cs_retry_01', url: 'https://checkout.stripe.com/c/pay/cs_retry_01' }),
-        { status: 200 }
-      );
+    if (u.includes('/v1/oauth2/token')) {
+      return new Response(JSON.stringify({ access_token: 'pp_retry_tok', expires_in: 3600 }), { status: 200 });
     }
-    if (u.includes('/v1/checkout/sessions/cs_retry_01')) {
+    if (u.includes('/v2/checkout/orders') && init.method === 'POST' && !u.includes('/capture')) {
+      nextOrderSeq += 1;
+      const ppId = `PP_RETRY_${nextOrderSeq}`;
+      const body = JSON.parse(String(init.body || '{}'));
+      customOrderIds[ppId] = body.purchase_units[0].custom_id;
       return new Response(
         JSON.stringify({
-          id: 'cs_retry_01',
-          status: 'complete',
-          payment_status: 'paid',
-          amount_total: 89050,
-          currency: 'usd',
-          payment_intent: { id: 'pi_retry_01', status: 'succeeded' },
-          payment_method_types: ['card'],
+          id: ppId,
+          links: [{ rel: 'approve', href: `https://www.sandbox.paypal.com/checkoutnow?token=${ppId}` }],
         }),
-        { status: 200 }
+        { status: 201 }
+      );
+    }
+    if (u.includes('/v2/checkout/orders/') && u.includes('/capture')) {
+      const ppId = u.split('/v2/checkout/orders/')[1].split('/')[0];
+      return new Response(
+        JSON.stringify({
+          id: ppId,
+          status: 'COMPLETED',
+          purchase_units: [
+            {
+              custom_id: customOrderIds[ppId],
+              payments: {
+                captures: [
+                  {
+                    id: `CAP_${ppId}`,
+                    status: 'COMPLETED',
+                    amount: { currency_code: 'USD', value: captureAmount },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 201 }
       );
     }
     if (u.includes('/air/orders')) {
@@ -396,10 +429,10 @@ test('amount mismatch blocks auto-ticketing; transient Duffel failure keeps PAID
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ originCode: 'SFO', destCode: 'HND', departureDate: '2026-12-24', cabinClass: 'Business', adults: 1 }),
     });
-    const session = await (
+    const sessionUnderpaid = await (
       await fetch(`${baseUrl}/v1/flights/checkout`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-underpaid-1' },
         body: JSON.stringify({
           offerId: 'off_test_sfo_hnd_001',
           traveler: { firstName: 'Grace', lastName: 'Hopper', dateOfBirth: '1988-12-09', email: 'grace@example.com', phone: '+14155550100' },
@@ -407,45 +440,46 @@ test('amount mismatch blocks auto-ticketing; transient Duffel failure keeps PAID
       })
     ).json();
 
-    // Underpaid webhook must NOT issue ticket
-    const underpaidBody = JSON.stringify({
-      id: 'evt_underpaid',
-      type: 'checkout.session.completed',
-      data: { object: { id: 'cs_retry_01', payment_status: 'paid', amount_total: 100, currency: 'usd', metadata: { order_id: session.orderId } } },
-    });
-    const underpaidRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
-      method: 'POST',
-      headers: { 'Stripe-Signature': signStripe(underpaidBody) },
-      body: underpaidBody,
-    });
-    assert.equal((await underpaidRes.json()).flagged, true);
+    // Underpaid capture must NOT issue ticket
+    captureAmount = '1.00';
+    const underpaidRes = await fetch(
+      `${baseUrl}/v1/flights/checkout/return?provider=paypal&order_id=${sessionUnderpaid.orderId}&token=PP_RETRY_1`
+    );
+    assert.equal(underpaidRes.status, 200);
+    assert.ok((await underpaidRes.text()).includes('Payment Under Review'));
 
     // Retry blocked because paid amount doesn't match fare
-    const blockedRetry = await fetch(`${baseUrl}/v1/flights/orders/${session.orderId}/retry-issue`, {
+    const blockedRetry = await fetch(`${baseUrl}/v1/flights/orders/${sessionUnderpaid.orderId}/retry-issue`, {
       method: 'POST',
       headers: { Authorization: 'Bearer admin_test_token_value' },
     });
     assert.equal(blockedRetry.status, 409);
 
-    // Now simulate valid payment webhook hitting transient Duffel failure
-    const paidBody = JSON.stringify({
-      id: 'evt_full_paid',
-      type: 'checkout.session.completed',
-      data: { object: { id: 'cs_retry_01', payment_status: 'paid', amount_total: 89050, currency: 'usd', metadata: { order_id: session.orderId } } },
-    });
-    const failRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
-      method: 'POST',
-      headers: { 'Stripe-Signature': signStripe(paidBody) },
-      body: paidBody,
-    });
-    assert.equal((await failRes.json()).status, 'PAID_ISSUING');
+    // Second order: valid full payment capture hitting transient Duffel 503 failure
+    const sessionRetry = await (
+      await fetch(`${baseUrl}/v1/flights/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-valid-retry-2' },
+        body: JSON.stringify({
+          offerId: 'off_test_sfo_hnd_001',
+          traveler: { firstName: 'Grace', lastName: 'Hopper', dateOfBirth: '1988-12-09', email: 'grace@example.com', phone: '+14155550100' },
+        }),
+      })
+    ).json();
+    captureAmount = '890.50';
+    const failRes = await fetch(
+      `${baseUrl}/v1/flights/checkout/return?provider=paypal&order_id=${sessionRetry.orderId}&token=PP_RETRY_2`
+    );
+    assert.equal(failRes.status, 200);
+    const pendingOrder = await (await fetch(`${baseUrl}/v1/flights/orders/${sessionRetry.orderId}`)).json();
+    assert.equal(pendingOrder.status, 'PAID_ISSUING');
 
     // Retry without admin token fails closed
-    const unauthRetry = await fetch(`${baseUrl}/v1/flights/orders/${session.orderId}/retry-issue`, { method: 'POST' });
+    const unauthRetry = await fetch(`${baseUrl}/v1/flights/orders/${sessionRetry.orderId}/retry-issue`, { method: 'POST' });
     assert.equal(unauthRetry.status, 401);
 
     // Admin retry succeeds
-    const okRetry = await fetch(`${baseUrl}/v1/flights/orders/${session.orderId}/retry-issue`, {
+    const okRetry = await fetch(`${baseUrl}/v1/flights/orders/${sessionRetry.orderId}/retry-issue`, {
       method: 'POST',
       headers: { Authorization: 'Bearer admin_test_token_value' },
     });
@@ -470,8 +504,8 @@ test('checkout return HTML page escapes/rejects XSS payloads, never fakes paymen
   });
 });
 
-test('webhook and return page verify Stripe actual transaction status before reporting success or ticketing', async () => {
-  let providerPaymentState = { status: 'open', payment_status: 'unpaid', amount_total: 89050, currency: 'usd', payment_intent: { id: 'pi_chk_1', status: 'processing' } };
+test('webhook and return page verify PayPal actual transaction status before reporting success or ticketing', async () => {
+  let ppOrderState = { status: 'APPROVED', captureStatus: '', amount: '890.50' };
   let duffelOrders = 0;
 
   const stubFetch = async (url, init = {}) => {
@@ -479,14 +513,38 @@ test('webhook and return page verify Stripe actual transaction status before rep
     if (u.includes('/air/offer_requests')) {
       return new Response(JSON.stringify({ data: { offers: [makeDuffelOfferFixture()] } }), { status: 200 });
     }
-    if (u.includes('/v1/checkout/sessions') && init.method === 'POST') {
+    if (u.includes('/v1/oauth2/token')) {
+      return new Response(JSON.stringify({ access_token: 'pp_verify_tok', expires_in: 3600 }), { status: 200 });
+    }
+    if (u.includes('/v2/checkout/orders') && init.method === 'POST' && !u.includes('/capture')) {
       return new Response(
-        JSON.stringify({ id: 'cs_verify_01', url: 'https://checkout.stripe.com/c/pay/cs_verify_01' }),
+        JSON.stringify({
+          id: 'PP_VERIFY_01',
+          links: [{ rel: 'approve', href: 'https://www.sandbox.paypal.com/checkoutnow?token=PP_VERIFY_01' }],
+        }),
+        { status: 201 }
+      );
+    }
+    if (u.includes('/v2/checkout/orders/PP_VERIFY_01')) {
+      return new Response(
+        JSON.stringify({
+          id: 'PP_VERIFY_01',
+          status: ppOrderState.status,
+          purchase_units: [
+            {
+              payments: {
+                captures: ppOrderState.captureStatus
+                  ? [{ id: 'CAP_CHK_1', status: ppOrderState.captureStatus, amount: { currency_code: 'USD', value: ppOrderState.amount } }]
+                  : [],
+              },
+            },
+          ],
+        }),
         { status: 200 }
       );
     }
-    if (u.includes('/v1/checkout/sessions/cs_verify_01') && init.method === 'GET') {
-      return new Response(JSON.stringify({ id: 'cs_verify_01', ...providerPaymentState }), { status: 200 });
+    if (u.includes('/v1/notifications/verify-webhook-signature')) {
+      return new Response(JSON.stringify({ verification_status: 'SUCCESS' }), { status: 200 });
     }
     if (u.includes('/air/orders')) {
       duffelOrders += 1;
@@ -512,51 +570,55 @@ test('webhook and return page verify Stripe actual transaction status before rep
       })
     ).json();
 
-    // 1. Return URL with mismatched session_id is rejected
-    const mismatchRes = await fetch(`${baseUrl}/v1/flights/checkout/return?order_id=${session.orderId}&session_id=cs_wrong`);
+    // 1. Return URL with mismatched token is rejected
+    const mismatchRes = await fetch(
+      `${baseUrl}/v1/flights/checkout/return?provider=paypal&order_id=${session.orderId}&token=PP_WRONG`
+    );
     assert.equal(mismatchRes.status, 400);
     assert.ok((await mismatchRes.text()).includes('Verification Mismatch'));
 
-    // 2. Return URL while Stripe says unpaid MUST NOT claim Payment Received
-    const unpaidReturn = await fetch(`${baseUrl}/v1/flights/checkout/return?order_id=${session.orderId}&session_id=cs_verify_01`);
+    // 2. Return URL while PayPal says APPROVED (unpaid) MUST NOT claim Payment Verified
+    const unpaidReturn = await fetch(
+      `${baseUrl}/v1/flights/checkout/return?provider=paypal&order_id=${session.orderId}&token=PP_VERIFY_01`
+    );
     const unpaidHtml = await unpaidReturn.text();
     assert.equal(unpaidHtml.includes('Payment Verified'), false);
     assert.ok(unpaidHtml.includes('Payment Verification Pending'));
 
-    // 3. Webhook claiming paid while Stripe API says unpaid MUST NOT issue ticket
-    const whBody = JSON.stringify({
-      id: 'evt_unverified_paid',
-      type: 'checkout.session.completed',
-      data: { object: { id: 'cs_verify_01', payment_status: 'paid', amount_total: 89050, currency: 'usd', metadata: { order_id: session.orderId } } },
-    });
-    const whRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+    // 3. Webhook while PayPal API still reports APPROVED MUST NOT issue ticket
+    const whRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signStripe(whBody) },
-      body: whBody,
+      headers: {
+        'Content-Type': 'application/json',
+        'paypal-auth-algo': 'SHA256withRSA',
+        'paypal-cert-url': 'https://api.sandbox.paypal.com/v1/notifications/certs/CERT-V',
+        'paypal-transmission-id': 'tx-v-1',
+        'paypal-transmission-sig': 'sig-v-1',
+        'paypal-transmission-time': new Date(TEST_NOW_MS).toISOString(),
+      },
+      body: JSON.stringify({
+        id: 'WH-PP-UNVERIFIED-1',
+        event_type: 'PAYMENT.CAPTURE.COMPLETED',
+        resource: { custom_id: session.orderId },
+      }),
     });
-    const whData = await whRes.json();
-    assert.equal(whData.status, 'PENDING_PAYMENT');
-    assert.equal(whData.verified, false);
+    assert.equal(whRes.status, 200);
     assert.equal(duffelOrders, 0);
 
-    // 4. Once Stripe actually confirms paid + succeeded, GET order reconciles and tickets
-    providerPaymentState = {
-      status: 'complete',
-      payment_status: 'paid',
-      amount_total: 89050,
-      currency: 'usd',
-      payment_intent: { id: 'pi_chk_1', status: 'succeeded' },
-    };
+    // 4. Once PayPal confirms COMPLETED, GET order reconciles and tickets
+    ppOrderState = { status: 'COMPLETED', captureStatus: 'COMPLETED', amount: '890.50' };
     const reconciled = await (await fetch(`${baseUrl}/v1/flights/orders/${session.orderId}`)).json();
     assert.equal(reconciled.status, 'TICKETED');
     assert.equal(reconciled.paymentVerified, true);
     assert.equal(reconciled.paymentStatus, 'paid');
-    assert.equal(reconciled.paymentTransactionId, 'pi_chk_1');
+    assert.equal(reconciled.paymentTransactionId, 'CAP_CHK_1');
     assert.equal(reconciled.expectedAmountCents, 89050);
     assert.equal(duffelOrders, 1);
 
     // 5. Return URL now accurately reports Payment Verified & Ticketed
-    const paidReturn = await (await fetch(`${baseUrl}/v1/flights/checkout/return?order_id=${session.orderId}&session_id=cs_verify_01`)).text();
+    const paidReturn = await (
+      await fetch(`${baseUrl}/v1/flights/checkout/return?provider=paypal&order_id=${session.orderId}&token=PP_VERIFY_01`)
+    ).text();
     assert.ok(paidReturn.includes('Payment Verified &amp; Ticketed'));
   });
 });
@@ -583,7 +645,7 @@ test('file-backed order store persists orders and processed events atomically ac
       orderId: 'ord_persist_01',
       offerId: 'off_1',
       idempotencyKey: 'idem_1',
-      stripeSessionId: 'cs_1',
+      duffelOrderId: 'ord_duf_1',
       status: 'TICKETED',
       amountCents: 50000,
       currency: 'USD',
@@ -592,7 +654,7 @@ test('file-backed order store persists orders and processed events atomically ac
 
     const store2 = createOrderStore({ persistDir: tmpDir, now: () => TEST_NOW_MS });
     assert.equal(store2.getOrder('ord_persist_01')?.status, 'TICKETED');
-    assert.equal(store2.getOrderByStripeSessionId('cs_1')?.orderId, 'ord_persist_01');
+    assert.equal(store2.getOrderByDuffelOrderId('ord_duf_1')?.orderId, 'ord_persist_01');
     assert.equal(store2.hasProcessedEvent('evt_persist_01'), true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -656,7 +718,7 @@ test('non-variable encrypted vault: claim locks route, encrypts keys on disk, ho
       const health0 = await (await fetch(`${baseUrl}/health`)).json();
       assert.equal(health0.vaultState, 'unclaimed');
       assert.equal(health0.flights.duffelConfigured, false);
-      assert.equal(health0.flights.stripeConfigured, false);
+      assert.equal(health0.flights.paypalConfigured, false);
 
       // Reject too-short passphrase
       const shortClaim = await fetch(`${baseUrl}/api/setup/claim`, {
@@ -701,8 +763,9 @@ test('non-variable encrypted vault: claim locks route, encrypts keys on disk, ho
             PUBLIC_BASE_URL: 'https://flights.neonai.example',
             ALLOW_THIRD_PARTY_PAYMENTS: 'true',
             DUFFEL_ACCESS_TOKEN: 'duffel_vault_plain_should_not_leak',
-            STRIPE_SECRET_KEY: 'sk_vault_plain_should_not_leak',
-            STRIPE_WEBHOOK_SECRET: 'whsec_vault_plain_should_not_leak',
+            PAYPAL_CLIENT_ID: 'pp_id_vault_plain_should_not_leak',
+            PAYPAL_CLIENT_SECRET: 'pp_sec_vault_plain_should_not_leak',
+            PAYPAL_WEBHOOK_ID: 'wh_pp_vault_plain_should_not_leak',
             OPENAI_API_KEY: 'sk_openai_vault_secret',
           },
         }),
@@ -712,8 +775,8 @@ test('non-variable encrypted vault: claim locks route, encrypts keys on disk, ho
       // Verify plaintext NEVER appears in encrypted vault file or status endpoint
       const encFile = fs.readFileSync(path.join(tmpVaultDir, 'secrets.enc.json'), 'utf8');
       assert.equal(encFile.includes('duffel_vault_plain_should_not_leak'), false);
-      assert.equal(encFile.includes('sk_vault_plain_should_not_leak'), false);
-      assert.equal(encFile.includes('whsec_vault_plain_should_not_leak'), false);
+      assert.equal(encFile.includes('pp_sec_vault_plain_should_not_leak'), false);
+      assert.equal(encFile.includes('wh_pp_vault_plain_should_not_leak'), false);
       const statusJson = await (await fetch(`${baseUrl}/api/setup/status`)).text();
       assert.equal(statusJson.includes('duffel_vault_plain_should_not_leak'), false);
 
@@ -721,8 +784,8 @@ test('non-variable encrypted vault: claim locks route, encrypts keys on disk, ho
       const health1 = await (await fetch(`${baseUrl}/health`)).json();
       assert.equal(health1.vaultState, 'unlocked');
       assert.equal(health1.flights.duffelConfigured, true);
-      assert.equal(health1.flights.stripeConfigured, true);
-      assert.equal(health1.flights.stripeWebhookConfigured, true);
+      assert.equal(health1.flights.paypalConfigured, true);
+      assert.equal(health1.flights.paypalWebhookConfigured, true);
       assert.equal(health1.flights.publicBaseUrlConfigured, true);
       assert.equal(health1.aiCouncil.chatgpt, true);
 
@@ -758,7 +821,7 @@ test('non-variable encrypted vault: claim locks route, encrypts keys on disk, ho
       const healthAfter = await (await fetch(`${baseUrl}/health`)).json();
       assert.equal(healthAfter.vaultState, 'unlocked');
       assert.equal(healthAfter.flights.duffelConfigured, true);
-      assert.equal(healthAfter.flights.stripeConfigured, true);
+      assert.equal(healthAfter.flights.paypalConfigured, true);
       assert.equal(healthAfter.aiCouncil.chatgpt, true);
     });
   } finally {
@@ -771,20 +834,21 @@ test('mounted secret files work unattended with zero env vars and zero vault unl
   try {
     fs.writeFileSync(path.join(tmpSecretsDir, 'duffel_access_token'), 'duffel_file_token\n', 'utf8');
     fs.writeFileSync(path.join(tmpSecretsDir, 'allow_third_party_payments'), 'true\n', 'utf8');
-    fs.writeFileSync(path.join(tmpSecretsDir, 'stripe_secret_key'), 'sk_file_key', 'utf8');
-    fs.writeFileSync(path.join(tmpSecretsDir, 'STRIPE_WEBHOOK_SECRET'), 'whsec_file_secret', 'utf8');
+    fs.writeFileSync(path.join(tmpSecretsDir, 'paypal_client_id'), 'pp_file_id', 'utf8');
+    fs.writeFileSync(path.join(tmpSecretsDir, 'paypal_client_secret'), 'pp_file_secret', 'utf8');
+    fs.writeFileSync(path.join(tmpSecretsDir, 'PAYPAL_WEBHOOK_ID'), 'WH_FILE_PP', 'utf8');
     const secretStore = createSecretStore({ vaultDir: '', secretFileDirs: [tmpSecretsDir], baseEnv: {} });
 
     await withServer({ secretStore }, async (baseUrl) => {
       const health = await (await fetch(`${baseUrl}/health`)).json();
       assert.equal(health.flights.duffelConfigured, true);
-      assert.equal(health.flights.stripeConfigured, true);
-      assert.equal(health.flights.stripeWebhookConfigured, true);
+      assert.equal(health.flights.paypalConfigured, true);
+      assert.equal(health.flights.paypalWebhookConfigured, true);
 
       const status = await (await fetch(`${baseUrl}/api/setup/status`)).json();
       const byKey = Object.fromEntries(status.items.map((i) => [i.key, i]));
       assert.equal(byKey.DUFFEL_ACCESS_TOKEN.source, 'file');
-      assert.equal(byKey.STRIPE_SECRET_KEY.source, 'file');
+      assert.equal(byKey.PAYPAL_CLIENT_SECRET.source, 'file');
       assert.equal(JSON.stringify(status).includes('duffel_file_token'), false);
     });
   } finally {
@@ -825,17 +889,18 @@ test('ADMIN_API_TOKEN env var disables first-run claim and /setup emits fresh CS
 
 test('trusted checkout URL allowlist and past/future date validation block unsafe inputs', () => {
   assert.equal(
-    validateTrustedCheckoutUrl('https://checkout.stripe.com/c/pay/cs_test_123'),
-    'https://checkout.stripe.com/c/pay/cs_test_123'
+    validateTrustedCheckoutUrl('https://www.paypal.com/checkoutnow?token=PP_TEST_123'),
+    'https://www.paypal.com/checkoutnow?token=PP_TEST_123'
   );
   assert.equal(
     validateTrustedCheckoutUrl('https://www.united.com/en/us/book-flight'),
     'https://www.united.com/en/us/book-flight'
   );
-  assert.equal(validateTrustedCheckoutUrl('https://evil-stripe.com/pay'), null);
-  assert.equal(validateTrustedCheckoutUrl('https://checkout.stripe.com.evil.com/pay'), null);
-  assert.equal(validateTrustedCheckoutUrl('https://checkout.stripe.com:8443/pay'), null);
-  assert.equal(validateTrustedCheckoutUrl('http://checkout.stripe.com/pay'), null);
+  assert.equal(validateTrustedCheckoutUrl('https://checkout.stripe.com/c/pay/cs_test_123'), null);
+  assert.equal(validateTrustedCheckoutUrl('https://evil-paypal.com/pay'), null);
+  assert.equal(validateTrustedCheckoutUrl('https://www.paypal.com.evil.com/pay'), null);
+  assert.equal(validateTrustedCheckoutUrl('https://www.paypal.com:8443/pay'), null);
+  assert.equal(validateTrustedCheckoutUrl('http://www.paypal.com/pay'), null);
 
   const pastSearch = validateSearchRequest(
     { originCode: 'SFO', destCode: 'HND', departureDate: '2026-12-22', cabinClass: 'Economy', adults: 1 },
@@ -2151,19 +2216,21 @@ test('Per-user signed session auth, order IDOR isolation, and production 503 err
     if (s.includes('/air/offer_requests')) {
       return new Response(JSON.stringify({ data: { offers: [makeDuffelOfferFixture()] } }), { status: 200 });
     }
-    if (s.includes('/v1/checkout/sessions') && init.method === 'POST') {
+    if (s.includes('/v1/oauth2/token')) {
+      return new Response(JSON.stringify({ access_token: 'pp_idor_tok', expires_in: 3600 }), { status: 200 });
+    }
+    if (s.includes('/v2/checkout/orders') && init.method === 'POST' && !s.includes('/capture')) {
       return new Response(
         JSON.stringify({
-          id: 'cs_test_owner_001',
-          url: 'https://checkout.stripe.com/c/pay/cs_test_owner_001',
-          expires_at: Math.floor(TEST_NOW_MS / 1000) + 1800,
+          id: 'PP_TEST_OWNER_001',
+          links: [{ rel: 'approve', href: 'https://www.sandbox.paypal.com/checkoutnow?token=PP_TEST_OWNER_001' }],
         }),
-        { status: 200 }
+        { status: 201 }
       );
     }
-    if (s.includes('/v1/checkout/sessions/cs_test_owner_001') && init.method === 'GET') {
+    if (s.includes('/v2/checkout/orders/PP_TEST_OWNER_001') && (!init.method || init.method === 'GET')) {
       return new Response(
-        JSON.stringify({ id: 'cs_test_owner_001', status: 'open', payment_status: 'unpaid', amount_total: 89050, currency: 'usd' }),
+        JSON.stringify({ id: 'PP_TEST_OWNER_001', status: 'CREATED' }),
         { status: 200 }
       );
     }
@@ -2542,7 +2609,7 @@ test('final hardening: idempotency replay enforces ownership, timeouts map to 50
     idempotencyKey: 'idem-shared-key-001',
     ownerSubject: normalizeQuotaSubject('user_alpha_owner'),
     status: 'PENDING_PAYMENT',
-    checkoutUrl: 'https://checkout.stripe.com/c/pay/cs_test_owner_secret',
+    checkoutUrl: 'https://www.sandbox.paypal.com/checkoutnow?token=PP_OWNER_SECRET_TOK',
     amountCents: 65000,
     currency: 'USD',
     traveler: {
@@ -2565,7 +2632,7 @@ test('final hardening: idempotency replay enforces ownership, timeouts map to 50
       err.name = 'AbortError';
       throw err;
     }
-    if (timeoutTarget === 'stripe' && u.includes('api.stripe.com')) {
+    if (timeoutTarget === 'paypal' && u.includes('paypal.com')) {
       const err = new Error('aborted');
       err.name = 'AbortError';
       throw err;
@@ -2632,9 +2699,9 @@ test('final hardening: idempotency replay enforces ownership, timeouts map to 50
       body: JSON.stringify(checkoutPayload),
     });
     assert.equal(intruderRes.status, 403);
-    assert.equal((await intruderRes.text()).includes('cs_test_owner_secret'), false);
+    assert.equal((await intruderRes.text()).includes('PP_OWNER_SECRET_TOK'), false);
 
-    // 2) Duffel & Stripe AbortError map to HTTP 504
+    // 2) Duffel & PayPal AbortError map to HTTP 504
     timeoutTarget = 'duffel';
     const duffelTimeout = await fetch(`${baseUrl}/v1/flights/offers/search`, {
       method: 'POST',
@@ -2643,17 +2710,17 @@ test('final hardening: idempotency replay enforces ownership, timeouts map to 50
     });
     assert.equal(duffelTimeout.status, 504);
 
-    timeoutTarget = 'stripe';
-    const stripeTimeout = await fetch(`${baseUrl}/v1/flights/checkout`, {
+    timeoutTarget = 'paypal';
+    const paypalTimeout = await fetch(`${baseUrl}/v1/flights/checkout`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${tokAlpha}`,
         'Content-Type': 'application/json',
-        'Idempotency-Key': 'idem-stripe-timeout-001',
+        'Idempotency-Key': 'idem-paypal-timeout-001',
       },
       body: JSON.stringify(checkoutPayload),
     });
-    assert.equal(stripeTimeout.status, 504);
+    assert.equal(paypalTimeout.status, 504);
 
     // 3) AI Council error redacts secret prefixes & maps timeout cleanly
     timeoutTarget = 'none';
@@ -3037,14 +3104,17 @@ test('C1/H2/H3/H4/H5/H6/M1/M3/M7 security remediation regression suite', async (
     NODE_ENV: 'production',
     FIREBASE_PROJECT_ID: 'neon-test-proj',
     AUTH_TOKEN_SECRET: 'hmac_signing_secret_at_least_32_chars_long',
-    STRIPE_WEBHOOK_SECRET: 'whsec_test_sub_secret_123',
-    STRIPE_PRICE_PRO: 'price_pro_test_001',
+    PAYPAL_CLIENT_ID: 'pp_sub_client_123',
+    PAYPAL_CLIENT_SECRET: 'pp_sub_secret_123',
+    PAYPAL_WEBHOOK_ID: 'WH-PP-SUB-TEST',
+    PAYPAL_PLAN_PRO: 'P-PRO-TEST-001',
     GEMINI_API_KEY: 'gem_test_key',
     RATE_LIMIT_PER_MINUTE: '100',
   });
-  let subStatusRemote = 'active';
+  let subStatusRemote = 'ACTIVE';
   let subPeriodEndSec = Math.floor(TEST_NOW_MS / 1000) + 30 * 86_400;
   let clockNow = TEST_NOW_MS;
+  let ppWebhookVerifyOk = true;
   const subFetch = async (url, init = {}) => {
     const s = String(url);
     if (s.includes('/air/orders')) {
@@ -3054,13 +3124,22 @@ test('C1/H2/H3/H4/H5/H6/M1/M3/M7 security remediation regression suite', async (
         { status: 201 }
       );
     }
-    if (s.includes('/v1/subscriptions/sub_test_pro_1')) {
+    if (s.includes('/v1/oauth2/token')) {
+      return new Response(JSON.stringify({ access_token: 'pp_sub_tok', expires_in: 3600 }), { status: 200 });
+    }
+    if (s.includes('/v1/notifications/verify-webhook-signature')) {
+      return new Response(JSON.stringify({ verification_status: ppWebhookVerifyOk ? 'SUCCESS' : 'FAILURE' }), {
+        status: 200,
+      });
+    }
+    if (s.includes('/v1/billing/subscriptions/I-SUBTEST1')) {
       return new Response(
         JSON.stringify({
-          id: 'sub_test_pro_1',
+          id: 'I-SUBTEST1',
+          plan_id: 'P-PRO-TEST-001',
           status: subStatusRemote,
-          current_period_end: subPeriodEndSec,
-          metadata: { owner_subject: 'fb_uid_alice_firebase', tier: 'PRO' },
+          custom_id: 'fb_uid_alice_firebase',
+          billing_info: { next_billing_time: new Date(subPeriodEndSec * 1000).toISOString() },
         }),
         { status: 200 }
       );
@@ -3154,47 +3233,38 @@ test('C1/H2/H3/H4/H5/H6/M1/M3/M7 security remediation regression suite', async (
       });
       assert.equal(afterRevoke.status, 401);
 
-      // M7: Signed Stripe webhook for unpersisted flight order returns retryable 503 (never permanently ignored)
-      const missingOrderBody = JSON.stringify({
-        id: 'evt_missing_ord_01',
-        type: 'checkout.session.completed',
-        data: { object: { id: 'cs_not_saved_yet', metadata: { order_id: 'ord_missing1234' }, payment_status: 'paid' } },
-      });
-      const signStripe = (raw) => {
-        const ts = Math.floor(clockNow / 1000);
-        const sig = crypto
-          .createHmac('sha256', configProd.stripe.webhookSecret)
-          .update(`${ts}.${raw}`)
-          .digest('hex');
-        return `t=${ts},v1=${sig}`;
+      // Invalid PayPal webhook fails closed (401) without marking event processed
+      const ppHeaders = {
+        'Content-Type': 'application/json',
+        'paypal-auth-algo': 'SHA256withRSA',
+        'paypal-cert-url': 'https://api.sandbox.paypal.com/v1/notifications/certs/CERT-SUB',
+        'paypal-transmission-id': 'tx-sub-1',
+        'paypal-transmission-sig': 'sig-sub-1',
+        'paypal-transmission-time': new Date(clockNow).toISOString(),
       };
-      const missingRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+      ppWebhookVerifyOk = false;
+      const badWhRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Stripe-Signature': signStripe(missingOrderBody),
-        },
-        body: missingOrderBody,
+        headers: ppHeaders,
+        body: JSON.stringify({
+          id: 'WH-BAD-SIG-01',
+          event_type: 'BILLING.SUBSCRIPTION.ACTIVATED',
+          resource: { id: 'I-SUBTEST1' },
+        }),
       });
-      assert.equal(missingRes.status, 503);
-      assert.equal(durableStore.hasProcessedEvent('evt_missing_ord_01'), false);
+      assert.equal(badWhRes.status, 401);
+      assert.equal(durableStore.hasProcessedEvent('WH-BAD-SIG-01'), false);
 
-      // H2: Stripe subscription webhook upgrades to PRO, then expiry automatically downgrades back to FREE
-      const subActiveBody = JSON.stringify({
-        id: 'evt_sub_active_01',
-        type: 'customer.subscription.created',
-        data: {
-          object: {
-            id: 'sub_test_pro_1',
-            status: 'active',
-            metadata: { owner_subject: 'fb_uid_alice_firebase', tier: 'PRO' },
-          },
-        },
-      });
-      const subActiveRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+      // H2: PayPal subscription webhook upgrades to PRO, then expiry automatically downgrades back to FREE
+      ppWebhookVerifyOk = true;
+      const subActiveRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signStripe(subActiveBody) },
-        body: subActiveBody,
+        headers: ppHeaders,
+        body: JSON.stringify({
+          id: 'WH-SUB-ACT-01',
+          event_type: 'BILLING.SUBSCRIPTION.ACTIVATED',
+          resource: { id: 'I-SUBTEST1' },
+        }),
       });
       assert.equal(subActiveRes.status, 200);
       assert.equal(quotaStore.getStatus('fb_uid_alice_firebase').tier, 'PRO');
@@ -3202,24 +3272,17 @@ test('C1/H2/H3/H4/H5/H6/M1/M3/M7 security remediation regression suite', async (
       clockNow = (subPeriodEndSec + 10) * 1000;
       assert.equal(quotaStore.getStatus('fb_uid_alice_firebase').tier, 'FREE');
 
-      // H2: Subscription deleted webhook forces FREE even if period not ended
+      // H2: Subscription cancelled webhook forces FREE even if period not ended
       subPeriodEndSec = Math.floor(clockNow / 1000) + 86_400;
-      subStatusRemote = 'canceled';
-      const subCancelBody = JSON.stringify({
-        id: 'evt_sub_cancel_01',
-        type: 'customer.subscription.deleted',
-        data: {
-          object: {
-            id: 'sub_test_pro_1',
-            status: 'canceled',
-            metadata: { owner_subject: 'fb_uid_alice_firebase', tier: 'PRO' },
-          },
-        },
-      });
-      const subCancelRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+      subStatusRemote = 'CANCELLED';
+      const subCancelRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signStripe(subCancelBody) },
-        body: subCancelBody,
+        headers: ppHeaders,
+        body: JSON.stringify({
+          id: 'WH-SUB-CAN-01',
+          event_type: 'BILLING.SUBSCRIPTION.CANCELLED',
+          resource: { id: 'I-SUBTEST1' },
+        }),
       });
       assert.equal(subCancelRes.status, 200);
       assert.equal(quotaStore.getStatus('fb_uid_alice_firebase').tier, 'FREE');
@@ -3340,8 +3403,8 @@ test('H4/M3/M4/security regression: per-source vault cooldown, bootstrapUsed fla
     GEMINI_API_KEY: 'AIzaSyFakeKeyForRedactionCheck99999',
   });
 
-  const fakeStripeLeak = 'sk_live_' + '9999999999abcdef';
-  const fakeWhsecLeak = 'whsec_' + '8888888888abcdef';
+  const fakeNt1Leak = 'nt1.eyJhbGciOiJIUzI1NiJ9.supersecretsig';
+  const fakeYa29Leak = 'ya29.a0AfH6SMFakeOAuthAccessToken123';
   const fakeDuffelLeak = 'duffel_live_' + '7777777777abcdef';
   const fakeGeminiLeak = 'AIza' + 'SyFakeKeyForRedactionCheck99999';
 
@@ -3349,7 +3412,7 @@ test('H4/M3/M4/security regression: per-source vault cooldown, bootstrapUsed fla
     new Response(
       JSON.stringify({
         error: {
-          message: `Upstream boom ${fakeStripeLeak} ${fakeWhsecLeak} ${fakeDuffelLeak} ${fakeGeminiLeak}`,
+          message: `Upstream boom ${fakeNt1Leak} ${fakeYa29Leak} ${fakeDuffelLeak} ${fakeGeminiLeak}`,
         },
       }),
       { status: 500, headers: { 'Content-Type': 'application/json' } }
@@ -3394,15 +3457,15 @@ test('H4/M3/M4/security regression: per-source vault cooldown, bootstrapUsed fla
       });
       assert.ok(errRes.status >= 500);
       const rawErrText = await errRes.text();
-      assert.equal(rawErrText.includes(fakeStripeLeak), false);
-      assert.equal(rawErrText.includes(fakeWhsecLeak), false);
+      assert.equal(rawErrText.includes(fakeNt1Leak), false);
+      assert.equal(rawErrText.includes(fakeYa29Leak), false);
       assert.equal(rawErrText.includes(fakeDuffelLeak), false);
       assert.equal(rawErrText.includes(fakeGeminiLeak), false);
     }
   );
 });
 
-test('real client end-to-end mock journey: Firebase ID token -> session exchange -> subscription checkout ignores spoofed price -> Stripe webhook activates PRO -> revoke invalidates session', async () => {
+test('real client end-to-end mock journey: Firebase ID token -> session exchange -> subscription checkout ignores spoofed plan -> PayPal webhook activates PRO -> revoke invalidates session', async () => {
   const { createFirebaseAuthVerifier } = await import('../src/firebaseAuth.mjs');
   const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
@@ -3432,37 +3495,47 @@ test('real client end-to-end mock journey: Firebase ID token -> session exchange
     NODE_ENV: 'production',
     FIREBASE_PROJECT_ID: 'neon-e2e-proj',
     AUTH_TOKEN_SECRET: 'e2e_hmac_signing_secret_minimum_32_characters',
-    STRIPE_SECRET_KEY: 'sk_test_e2e_mock_1234',
-    STRIPE_WEBHOOK_SECRET: 'whsec_test_e2e_mock_5678',
-    STRIPE_PRICE_PRO: 'price_server_pro_official',
-    STRIPE_PRICE_ULTRA: 'price_server_ultra_official',
+    PAYPAL_CLIENT_ID: 'pp_e2e_client_1234',
+    PAYPAL_CLIENT_SECRET: 'pp_e2e_secret_1234',
+    PAYPAL_WEBHOOK_ID: 'WH-E2E-MOCK-5678',
+    PAYPAL_PLAN_PRO: 'P-SERVER-PRO-OFFICIAL',
+    PAYPAL_PLAN_ULTRA: 'P-SERVER-ULTRA-OFFICIAL',
     PUBLIC_BASE_URL: 'https://api.neonai.example',
   });
 
-  let capturedStripeCheckoutBody = '';
+  let capturedPayPalCheckoutBody = '';
   const mockFetch = async (url, init = {}) => {
     const s = String(url);
-    if (s.includes('/v1/checkout/sessions') && init.method === 'POST') {
-      capturedStripeCheckoutBody = String(init.body || '');
+    if (s.includes('/v1/oauth2/token')) {
+      return new Response(JSON.stringify({ access_token: 'pp_e2e_tok', expires_in: 3600 }), { status: 200 });
+    }
+    if (s.includes('/v1/billing/subscriptions') && init.method === 'POST') {
+      capturedPayPalCheckoutBody = String(init.body || '');
       return new Response(
         JSON.stringify({
-          id: 'cs_test_sub_e2e_1',
-          url: 'https://checkout.stripe.com/c/pay/cs_test_sub_e2e_1',
-          expires_at: nowSec + 1800,
+          id: 'I-PPSUB-E2E-1',
+          links: [{ rel: 'approve', href: 'https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=I-PPSUB-E2E-1' }],
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (s.includes('/v1/billing/subscriptions/I-PPSUB-E2E-1')) {
+      return new Response(
+        JSON.stringify({
+          id: 'I-PPSUB-E2E-1',
+          plan_id: 'P-SERVER-PRO-OFFICIAL',
+          status: 'ACTIVE',
+          custom_id: 'fb_uid_e2e_real_user',
+          billing_info: { next_billing_time: new Date((nowSec + 30 * 86_400) * 1000).toISOString() },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (s.includes('/v1/subscriptions/sub_e2e_pro_1')) {
-      return new Response(
-        JSON.stringify({
-          id: 'sub_e2e_pro_1',
-          status: 'active',
-          current_period_end: nowSec + 30 * 86_400,
-          metadata: { owner_subject: 'fb_uid_e2e_real_user', tier: 'PRO' },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
+    if (s.includes('/v1/notifications/verify-webhook-signature')) {
+      return new Response(JSON.stringify({ verification_status: 'SUCCESS' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
     return new Response('{}', { status: 404 });
   };
@@ -3492,7 +3565,7 @@ test('real client end-to-end mock journey: Firebase ID token -> session exchange
       assert.equal(me.quota.tier, 'FREE');
       assert.equal(me.quota.remaining, 20);
 
-      // 3. Start subscription checkout with spoofed client priceId/amountCents -> server MUST use STRIPE_PRICE_PRO
+      // 3. Start subscription checkout with spoofed client planId/amountCents -> server MUST use PAYPAL_PLAN_PRO
       const checkoutRes = await fetch(`${baseUrl}/v1/billing/subscription/checkout`, {
         method: 'POST',
         headers: {
@@ -3500,38 +3573,33 @@ test('real client end-to-end mock journey: Firebase ID token -> session exchange
           'Content-Type': 'application/json',
           'Idempotency-Key': 'e2e_sub_pro_001',
         },
-        body: JSON.stringify({ tier: 'PRO', priceId: 'price_evil_free', amountCents: 1 }),
+        body: JSON.stringify({ tier: 'PRO', provider: 'paypal', planId: 'P-EVIL-FREE', amountCents: 1 }),
       });
       assert.equal(checkoutRes.status, 201);
       const checkoutJson = await checkoutRes.json();
-      assert.equal(checkoutJson.checkoutUrl, 'https://checkout.stripe.com/c/pay/cs_test_sub_e2e_1');
-      assert.ok(capturedStripeCheckoutBody.includes('price_server_pro_official'));
-      assert.equal(capturedStripeCheckoutBody.includes('price_evil_free'), false);
+      assert.equal(
+        checkoutJson.checkoutUrl,
+        'https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=I-PPSUB-E2E-1'
+      );
+      assert.ok(capturedPayPalCheckoutBody.includes('P-SERVER-PRO-OFFICIAL'));
+      assert.equal(capturedPayPalCheckoutBody.includes('P-EVIL-FREE'), false);
 
-      // 4. Signed Stripe webhook activates PRO for verified owner
-      const webhookRaw = JSON.stringify({
-        id: 'evt_e2e_sub_created',
-        type: 'customer.subscription.created',
-        data: {
-          object: {
-            id: 'sub_e2e_pro_1',
-            status: 'active',
-            metadata: { owner_subject: 'fb_uid_e2e_real_user', tier: 'PRO' },
-          },
-        },
-      });
-      const ts = Math.floor(nowMs / 1000);
-      const whSig = crypto
-        .createHmac('sha256', config.stripe.webhookSecret)
-        .update(`${ts}.${webhookRaw}`)
-        .digest('hex');
-      const whRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+      // 4. Signed PayPal webhook activates PRO for verified owner
+      const whRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Stripe-Signature': `t=${ts},v1=${whSig}`,
+          'paypal-auth-algo': 'SHA256withRSA',
+          'paypal-cert-url': 'https://api.sandbox.paypal.com/v1/notifications/certs/CERT-E2E2',
+          'paypal-transmission-id': 'tx-e2e2-1',
+          'paypal-transmission-sig': 'sig-e2e2-1',
+          'paypal-transmission-time': new Date(nowMs).toISOString(),
         },
-        body: webhookRaw,
+        body: JSON.stringify({
+          id: 'WH-E2E-SUB-CREATED',
+          event_type: 'BILLING.SUBSCRIPTION.ACTIVATED',
+          resource: { id: 'I-PPSUB-E2E-1' },
+        }),
       });
       assert.equal(whRes.status, 200);
 
@@ -3557,7 +3625,7 @@ test('real client end-to-end mock journey: Firebase ID token -> session exchange
   );
 });
 
-test('remediation pass: startup config abort, persistent JTI revocation across restarts, nt1 re-exchange blocked, /v1/ai/chat authoritative proxy quota, and Stripe webhook price/invoice verification', async () => {
+test('remediation pass: startup config abort, persistent JTI revocation across restarts, nt1 re-exchange blocked, /v1/ai/chat authoritative proxy quota, and PayPal webhook plan verification', async () => {
   const { execFileSync } = await import('node:child_process');
   const { createFirebaseAuthVerifier } = await import('../src/firebaseAuth.mjs');
   const { createRevocationStore } = await import('../src/revocationStore.mjs');
@@ -3649,26 +3717,33 @@ test('remediation pass: startup config abort, persistent JTI revocation across r
       NODE_ENV: 'production',
       FIREBASE_PROJECT_ID: 'neon-persist-proj',
       AUTH_TOKEN_SECRET: 'persist_hmac_signing_secret_32_chars_min',
-      STRIPE_SECRET_KEY: 'sk_test_persist_1234',
-      STRIPE_WEBHOOK_SECRET: 'whsec_test_persist_5678',
-      STRIPE_PRICE_PRO: 'price_official_pro',
-      STRIPE_PRICE_ULTRA: 'price_official_ultra',
+      PAYPAL_CLIENT_ID: 'pp_persist_1234',
+      PAYPAL_CLIENT_SECRET: 'pp_persist_secret_5678',
+      PAYPAL_WEBHOOK_ID: 'WH-PERSIST-5678',
+      PAYPAL_PLAN_PRO: 'P-OFFICIAL-PRO',
+      PAYPAL_PLAN_ULTRA: 'P-OFFICIAL-ULTRA',
       GEMINI_API_KEY: 'AIzaSyFakePersistKey1234567890',
       GEMINI_MODEL: 'gemini-2.5-flash',
       ADMIN_API_TOKEN: 'admin_test_token_persist_123456',
     });
 
     let geminiMode = 'ok';
-    let subResponse = {
-      id: 'sub_price_check',
-      status: 'active',
-      current_period_end: nowSec + 30 * 86_400,
-      items: { data: [{ price: { id: 'price_official_pro' } }] },
-      metadata: { owner_subject: 'fb_uid_persist_user', tier: 'ULTRA' }, // spoofed metadata!
+    const subResponse = {
+      id: 'I-SUB-PRICE-CHK',
+      plan_id: 'P-OFFICIAL-PRO',
+      status: 'ACTIVE',
+      custom_id: 'fb_uid_persist_user',
+      billing_info: { next_billing_time: new Date((nowSec + 30 * 86_400) * 1000).toISOString() },
     };
     const mockFetch = async (url) => {
       const s = String(url);
-      if (s.includes('/v1/subscriptions/sub_price_check')) {
+      if (s.includes('/v1/oauth2/token')) {
+        return new Response(JSON.stringify({ access_token: 'pp_pers_tok', expires_in: 3600 }), { status: 200 });
+      }
+      if (s.includes('/v1/notifications/verify-webhook-signature')) {
+        return new Response(JSON.stringify({ verification_status: 'SUCCESS' }), { status: 200 });
+      }
+      if (s.includes('/v1/billing/subscriptions/I-SUB-PRICE-CHK')) {
         return new Response(JSON.stringify(subResponse), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -3677,7 +3752,7 @@ test('remediation pass: startup config abort, persistent JTI revocation across r
       if (s.includes(':generateContent')) {
         if (geminiMode === 'fail') {
           return new Response(
-            JSON.stringify({ error: { message: 'Boom sk_live_secretvalue99999' } }),
+            JSON.stringify({ error: { message: 'Boom duffel_live_secretvalue99999' } }),
             { status: 500, headers: { 'Content-Type': 'application/json' } }
           );
         }
@@ -3770,7 +3845,7 @@ test('remediation pass: startup config abort, persistent JTI revocation across r
         });
         assert.equal(chatFail.status, 502);
         const failText = await chatFail.text();
-        assert.equal(failText.includes('sk_live_secretvalue99999'), false);
+        assert.equal(failText.includes('duffel_live_secretvalue99999'), false);
 
         geminiMode = 'ok';
         const chat2 = await fetch(`${baseUrl}/v1/ai/chat`, {
@@ -3797,60 +3872,38 @@ test('remediation pass: startup config abort, persistent JTI revocation across r
         });
         assert.equal(chat3.status, 429);
 
-        // Stripe webhook cross-checks price.id (spoofed metadata ULTRA downgraded to PRO)
-        const signWh = (raw) => {
-          const ts = Math.floor(clockMs / 1000);
-          const wSig = crypto
-            .createHmac('sha256', config.stripe.webhookSecret)
-            .update(`${ts}.${raw}`)
-            .digest('hex');
-          return `t=${ts},v1=${wSig}`;
+        // PayPal webhook verifies authoritative plan_id from PayPal API (ignores spoofed client fields)
+        const ppHeaders = {
+          'Content-Type': 'application/json',
+          'paypal-auth-algo': 'SHA256withRSA',
+          'paypal-cert-url': 'https://api.sandbox.paypal.com/v1/notifications/certs/CERT-PERS',
+          'paypal-transmission-id': 'tx-pers-1',
+          'paypal-transmission-sig': 'sig-pers-1',
+          'paypal-transmission-time': new Date(clockMs).toISOString(),
         };
-        const subRaw = JSON.stringify({
-          id: 'evt_sub_price_check',
-          type: 'customer.subscription.created',
-          data: { object: { id: 'sub_price_check', metadata: { owner_subject: 'fb_uid_persist_user', tier: 'ULTRA' } } },
-        });
-        const subRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+        const subRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signWh(subRaw) },
-          body: subRaw,
+          headers: ppHeaders,
+          body: JSON.stringify({
+            id: 'WH-PERS-PLAN-CHECK',
+            event_type: 'BILLING.SUBSCRIPTION.ACTIVATED',
+            resource: { id: 'I-SUB-PRICE-CHK', plan_id: 'P-OFFICIAL-ULTRA' },
+          }),
         });
         assert.equal(subRes.status, 200);
         assert.equal((await subRes.json()).tier, 'PRO');
 
-        // invoice.payment_failed while verified sub is still active MUST NOT falsely downgrade
-        const invActiveRaw = JSON.stringify({
-          id: 'evt_inv_still_active',
-          type: 'invoice.payment_failed',
-          data: { object: { subscription: 'sub_price_check' } },
-        });
-        const invActiveRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+        // PAYMENT.SALE.DENIED downgrades via indexed subscriptionId lookup
+        const saleDeniedRes = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signWh(invActiveRaw) },
-          body: invActiveRaw,
+          headers: ppHeaders,
+          body: JSON.stringify({
+            id: 'WH-PERS-SALE-DENIED',
+            event_type: 'PAYMENT.SALE.DENIED',
+            resource: { billing_agreement_id: 'I-SUB-PRICE-CHK' },
+          }),
         });
-        assert.equal((await invActiveRes.json()).downgraded, false);
-
-        // invoice.payment_failed with verified past_due status + NO metadata downgrades via subscriptionId lookup
-        subResponse = {
-          id: 'sub_price_check',
-          status: 'past_due',
-          current_period_end: nowSec + 30 * 86_400,
-          items: { data: [{ price: { id: 'price_official_pro' } }] },
-          metadata: {},
-        };
-        const invFailRaw = JSON.stringify({
-          id: 'evt_inv_past_due',
-          type: 'invoice.payment_failed',
-          data: { object: { subscription: 'sub_price_check' } },
-        });
-        const invFailRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signWh(invFailRaw) },
-          body: invFailRaw,
-        });
-        assert.equal((await invFailRes.json()).downgraded, true);
+        assert.equal((await saleDeniedRes.json()).downgraded, true);
         assert.equal(quotaStore1.getStatus('fb_uid_persist_user').tier, 'FREE');
 
         // Revoke nt1.* token
@@ -3892,7 +3945,7 @@ test('remediation pass: startup config abort, persistent JTI revocation across r
   }
 });
 
-test('33. ACID SQLite replaces Postgres: migration, online backup, 20-question Free Plan counting, multimodal proxy, and Stripe mock subscription flow', async () => {
+test('33. ACID SQLite replaces Postgres: migration, online backup, 20-question Free Plan counting, multimodal proxy, and PayPal mock subscription flow', async () => {
   const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-sqlite-e2e-'));
   const backupPath = path.join(persistDir, 'neon-ai-backup.db');
   const restoredDir = path.join(persistDir, 'restored');
@@ -3933,16 +3986,16 @@ test('33. ACID SQLite replaces Postgres: migration, online backup, 20-question F
     FIREBASE_PROJECT_ID: 'neon-test-proj',
     AUTH_TOKEN_SECRET: 'sqlite_e2e_hmac_secret_at_least_32_chars_long',
     ADMIN_API_TOKEN: 'admin_sqlite_e2e_token_32chars_ok',
-    STRIPE_SECRET_KEY: 'sk_test_sqlite_mock_key',
-    STRIPE_WEBHOOK_SECRET: 'whsec_sqlite_mock_secret',
-    STRIPE_PRICE_PRO: 'price_official_pro_20',
-    STRIPE_PRICE_ULTRA: 'price_official_ultra_40',
+    PAYPAL_CLIENT_ID: 'pp_sqlite_mock_id',
+    PAYPAL_CLIENT_SECRET: 'pp_sqlite_mock_secret',
+    PAYPAL_WEBHOOK_ID: 'WH-SQLITE-MOCK',
+    PAYPAL_PLAN_PRO: 'P-SQLITE-PRO-20',
+    PAYPAL_PLAN_ULTRA: 'P-SQLITE-ULTRA-40',
     GEMINI_API_KEY: 'gem_sqlite_mock_key',
     FREE_DAILY_LIMIT: '20',
     RATE_LIMIT_PER_MINUTE: '200',
     REQUIRE_CLIENT_AUTH: 'true',
   });
-  const signWh = (raw) => signStripe(raw, config.stripe.webhookSecret, Math.floor(clockMs / 1000));
 
   try {
     // 1) Seed legacy JSON files and confirm one-time idempotent migration into SQLite
@@ -4000,11 +4053,18 @@ test('33. ACID SQLite replaces Postgres: migration, online backup, 20-question F
     assert.equal(quotaStore1.getStatus('legacy_uid_bob').tier, 'PRO');
     assert.equal(revStore1.has('jti_legacy_1'), true);
 
-    // 2) Mock Stripe + Gemini HTTP transport
+    // 2) Mock PayPal + Gemini HTTP transport
     let failNextGemini = false;
     let lastGeminiPayload = null;
-    let capturedStripeCheckoutBody = '';
-    let remoteSubStatus = 'active';
+    let capturedPayPalCheckoutBody = '';
+    const ppHeaders = {
+      'Content-Type': 'application/json',
+      'paypal-auth-algo': 'SHA256withRSA',
+      'paypal-cert-url': 'https://api.sandbox.paypal.com/v1/notifications/certs/CERT-SQL',
+      'paypal-transmission-id': 'tx-sql-1',
+      'paypal-transmission-sig': 'sig-sql-1',
+      'paypal-transmission-time': new Date(clockMs).toISOString(),
+    };
     const mockFetch = async (url, init = {}) => {
       const s = String(url);
       if (s.includes('generativelanguage.googleapis.com')) {
@@ -4022,24 +4082,30 @@ test('33. ACID SQLite replaces Postgres: migration, online backup, 20-question F
           { status: 200 }
         );
       }
-      if (s.includes('api.stripe.com/v1/checkout/sessions') && init.method === 'POST') {
-        capturedStripeCheckoutBody = String(init.body || '');
+      if (s.includes('/v1/oauth2/token')) {
+        return new Response(JSON.stringify({ access_token: 'pp_sql_tok', expires_in: 3600 }), { status: 200 });
+      }
+      if (s.includes('/v1/notifications/verify-webhook-signature')) {
+        return new Response(JSON.stringify({ verification_status: 'SUCCESS' }), { status: 200 });
+      }
+      if (s.includes('/v1/billing/subscriptions') && init.method === 'POST') {
+        capturedPayPalCheckoutBody = String(init.body || '');
         return new Response(
           JSON.stringify({
-            id: 'cs_test_sub_pro_1',
-            url: 'https://checkout.stripe.com/c/pay/cs_test_sub_pro_1',
+            id: 'I-SQLITE-SUB-PRO-1',
+            links: [{ rel: 'approve', href: 'https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=I-SQLITE-SUB-PRO-1' }],
           }),
-          { status: 200 }
+          { status: 201 }
         );
       }
-      if (s.includes('api.stripe.com/v1/subscriptions/sub_mock_pro_e2e')) {
+      if (s.includes('/v1/billing/subscriptions/I-SQLITE-SUB-PRO-1')) {
         return new Response(
           JSON.stringify({
-            id: 'sub_mock_pro_e2e',
-            status: remoteSubStatus,
-            current_period_end: Math.floor(clockMs / 1000) + 30 * 86_400,
-            items: { data: [{ price: { id: 'price_official_pro_20' } }] },
-            metadata: remoteSubStatus === 'past_due' ? {} : { owner_subject: ownerSubject, tier: 'PRO' },
+            id: 'I-SQLITE-SUB-PRO-1',
+            plan_id: 'P-SQLITE-PRO-20',
+            status: 'ACTIVE',
+            custom_id: ownerSubject,
+            billing_info: { next_billing_time: new Date((nowSec + 30 * 86_400) * 1000).toISOString() },
           }),
           { status: 200 }
         );
@@ -4168,7 +4234,7 @@ test('33. ACID SQLite replaces Postgres: migration, online backup, 20-question F
         assert.equal(q21Json.used, 20);
         assert.equal(q21Json.remaining, 0);
 
-        // Start Stripe mock subscription checkout with spoofed priceId/amountCents -> server ignores spoof
+        // Start PayPal mock subscription checkout with spoofed planId/amountCents -> server ignores spoof
         const subCheckoutRes = await fetch(`${baseUrl}/v1/billing/subscription/checkout`, {
           method: 'POST',
           headers: {
@@ -4177,40 +4243,33 @@ test('33. ACID SQLite replaces Postgres: migration, online backup, 20-question F
           },
           body: JSON.stringify({
             tier: 'PRO',
-            priceId: 'price_spoofed_free_0',
+            provider: 'paypal',
+            planId: 'P-SPOOFED-FREE-0',
             amountCents: 1,
           }),
         });
         assert.equal(subCheckoutRes.status, 201);
-        assert.ok(capturedStripeCheckoutBody.includes('price_official_pro_20'));
-        assert.equal(capturedStripeCheckoutBody.includes('price_spoofed_free_0'), false);
+        assert.ok(capturedPayPalCheckoutBody.includes('P-SQLITE-PRO-20'));
+        assert.equal(capturedPayPalCheckoutBody.includes('P-SPOOFED-FREE-0'), false);
 
-        // Signed Stripe checkout.session.completed webhook upgrades account to PRO
+        // Signed PayPal BILLING.SUBSCRIPTION.ACTIVATED webhook upgrades account to PRO
         const checkoutEvtRaw = JSON.stringify({
-          id: 'evt_sqlite_sub_checkout_1',
-          type: 'checkout.session.completed',
-          data: {
-            object: {
-              id: 'cs_test_sub_pro_1',
-              mode: 'subscription',
-              payment_status: 'paid',
-              subscription: 'sub_mock_pro_e2e',
-              metadata: { owner_subject: ownerSubject, tier: 'PRO' },
-            },
-          },
+          id: 'WH-SQLITE-SUB-ACT-1',
+          event_type: 'BILLING.SUBSCRIPTION.ACTIVATED',
+          resource: { id: 'I-SQLITE-SUB-PRO-1' },
         });
-        const wh1 = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+        const wh1 = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signWh(checkoutEvtRaw) },
+          headers: ppHeaders,
           body: checkoutEvtRaw,
         });
         assert.equal(wh1.status, 200);
         assert.equal((await wh1.json()).tier, 'PRO');
 
-        // Replaying the exact same Stripe webhook is idempotent (duplicate: true)
-        const whDup = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+        // Replaying the exact same PayPal webhook is idempotent (duplicate: true)
+        const whDup = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signWh(checkoutEvtRaw) },
+          headers: ppHeaders,
           body: checkoutEvtRaw,
         });
         assert.equal(whDup.status, 200);
@@ -4246,11 +4305,10 @@ test('33. ACID SQLite replaces Postgres: migration, online backup, 20-question F
     assert.equal(quotaStore2.getStatus(ownerSubject).tier, 'PRO');
     assert.equal(quotaStore2.getStatus(ownerSubject).dailyLimit, null);
     assert.equal(quotaStore2.getStatus(ownerSubject).used, 0);
-    assert.equal(orderStore2.hasProcessedEvent('evt_sqlite_sub_checkout_1'), true);
+    assert.equal(orderStore2.hasProcessedEvent('WH-SQLITE-SUB-ACT-1'), true);
     assert.equal(revStore2.has('jti_legacy_1'), true);
 
-    // 4) Verified invoice.payment_failed (past_due, empty metadata) downgrades back to FREE via indexed subscription_id
-    remoteSubStatus = 'past_due';
+    // 4) Verified BILLING.SUBSCRIPTION.CANCELLED downgrades back to FREE via indexed subscription_id
     await withServer(
       {
         config,
@@ -4262,15 +4320,14 @@ test('33. ACID SQLite replaces Postgres: migration, online backup, 20-question F
         now: () => clockMs,
       },
       async (baseUrl) => {
-        const failRaw = JSON.stringify({
-          id: 'evt_sqlite_inv_fail_1',
-          type: 'invoice.payment_failed',
-          data: { object: { subscription: 'sub_mock_pro_e2e' } },
-        });
-        const failWh = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+        const failWh = await fetch(`${baseUrl}/v1/webhooks/paypal`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signWh(failRaw) },
-          body: failRaw,
+          headers: ppHeaders,
+          body: JSON.stringify({
+            id: 'WH-SQLITE-SUB-CAN-1',
+            event_type: 'BILLING.SUBSCRIPTION.CANCELLED',
+            resource: { id: 'I-SQLITE-SUB-PRO-1' },
+          }),
         });
         assert.equal(failWh.status, 200);
         assert.equal((await failWh.json()).downgraded, true);
@@ -4310,7 +4367,7 @@ test('33. ACID SQLite replaces Postgres: migration, online backup, 20-question F
   }
 });
 
-test('34. PayPal Checkout default (sign in & pay) for flights & subscriptions with Stripe as optional alternative', async () => {
+test('34. PayPal Checkout fallback (sign in & pay) for flights & subscriptions with Neon Pay first-party billing', async () => {
   const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-paypal-e2e-'));
   const clockMs = Date.parse('2026-12-28T12:00:00.000Z');
   const nowSec = Math.floor(clockMs / 1000);
@@ -4352,8 +4409,6 @@ test('34. PayPal Checkout default (sign in & pay) for flights & subscriptions wi
     PAYPAL_WEBHOOK_ID: 'WH-PP-TEST-123',
     PAYPAL_PLAN_PRO: 'P-OFFICIAL-PRO',
     PAYPAL_PLAN_ULTRA: 'P-OFFICIAL-ULTRA',
-    STRIPE_SECRET_KEY: 'sk_test_optional_stripe',
-    STRIPE_PRICE_PRO: 'price_opt_pro',
     DUFFEL_ACCESS_TOKEN: 'duffel_test_pp_tok',
     PUBLIC_BASE_URL: 'https://api.neonai.example',
     REQUIRE_CLIENT_AUTH: 'true',
@@ -4384,7 +4439,6 @@ test('34. PayPal Checkout default (sign in & pay) for flights & subscriptions wi
 
   let captureAmountOverride = '650.00';
   let webhookValid = true;
-  let capturedStripe = false;
   let duffelIssuedCount = 0;
   let ppSubStatus = 'ACTIVE';
   let lastCustomOrderId = '';
@@ -4456,13 +4510,6 @@ test('34. PayPal Checkout default (sign in & pay) for flights & subscriptions wi
         status: 200,
       });
     }
-    if (s.includes('api.stripe.com/v1/checkout/sessions')) {
-      capturedStripe = true;
-      return new Response(
-        JSON.stringify({ id: 'cs_opt_1', url: 'https://checkout.stripe.com/c/pay/cs_opt_1' }),
-        { status: 200 }
-      );
-    }
     if (s.includes('api.duffel.com/air/orders')) {
       duffelIssuedCount += 1;
       return new Response(
@@ -4485,11 +4532,12 @@ test('34. PayPal Checkout default (sign in & pay) for flights & subscriptions wi
         now: () => clockMs,
       },
       async (baseUrl) => {
-        // 1) Provider discovery exposes PayPal as default and Stripe as optional
+        // 1) Provider discovery exposes PayPal and Neon Pay, with Stripe completely removed
         const providers = await (await fetch(`${baseUrl}/v1/billing/providers`)).json();
         assert.equal(providers.defaultProvider, 'paypal');
         assert.equal(providers.providers.find((x) => x.id === 'paypal').configured, true);
-        assert.equal(providers.providers.find((x) => x.id === 'stripe').optional, true);
+        assert.equal(providers.providers.find((x) => x.id === 'neon_pay').configured, true);
+        assert.equal(providers.providers.find((x) => x.id === 'stripe'), undefined);
 
         const sess = await (
           await fetch(`${baseUrl}/v1/auth/session`, {
@@ -4500,7 +4548,7 @@ test('34. PayPal Checkout default (sign in & pay) for flights & subscriptions wi
         ).json();
         const token = sess.token;
 
-        // 2) Subscription checkout defaults to PayPal (no Stripe called)
+        // 2) Subscription checkout defaults to PayPal
         const ppSub = await fetch(`${baseUrl}/v1/billing/subscription/checkout`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -4509,18 +4557,7 @@ test('34. PayPal Checkout default (sign in & pay) for flights & subscriptions wi
         assert.equal(ppSub.status, 201);
         const ppSubJson = await ppSub.json();
         assert.equal(ppSubJson.provider, 'paypal');
-        assert.equal(capturedStripe, false);
         assert.ok(ppSubJson.checkoutUrl.includes('sandbox.paypal.com'));
-
-        // 3) Explicitly choosing Stripe works as an option
-        const optStripe = await fetch(`${baseUrl}/v1/billing/subscription/checkout`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tier: 'PRO', provider: 'stripe' }),
-        });
-        assert.equal(optStripe.status, 201);
-        assert.equal((await optStripe.json()).provider, 'stripe');
-        assert.equal(capturedStripe, true);
 
         // 4) PayPal webhook rejects bad signature (401)
         const ppHeaders = {
@@ -4711,7 +4748,7 @@ test('Production safety guards: single-instance SQLite enforcement, PayPal compl
         assert.equal(body.flights.defaultPaymentProvider, 'paypal');
         assert.equal(body.flights.paypalConfigured, true);
         assert.equal(body.flights.paypalWebhookConfigured, true);
-        assert.equal(body.flights.stripeConfigured, false);
+        assert.equal('stripeConfigured' in body.flights, false);
         assert.equal(body.readiness.flightBookingReady, true);
       }
     );
@@ -5488,6 +5525,297 @@ test('38. Zero-credential Neon Pay mode: no external API keys, /setup top-up app
         assert.equal(quotaStore.getStatus('fb_zero_alice').tier, 'PRO');
       }
     );
+  } finally {
+    db.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+test('39. Permanent Stripe removal verification: routes 404, health/providers omit Stripe, URL allowlist & secretStore reject Stripe', async () => {
+  await withServer({ config: makeBaseConfig({ ALLOW_THIRD_PARTY_PAYMENTS: 'false' }) }, async (baseUrl) => {
+    const whRes = await fetch(`${baseUrl}/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'evt_removed' }),
+    });
+    assert.equal(whRes.status, 404);
+
+    const health = await (await fetch(`${baseUrl}/health`)).json();
+    assert.equal('stripeConfigured' in health.flights, false);
+    assert.equal('stripeWebhookConfigured' in health.flights, false);
+
+    const providers = await (await fetch(`${baseUrl}/v1/billing/providers`)).json();
+    assert.equal(providers.providers.some((p) => p.id === 'stripe'), false);
+  });
+
+  assert.equal(validateTrustedCheckoutUrl('https://checkout.stripe.com/c/pay/cs_removed'), null);
+  assert.equal(validateTrustedCheckoutUrl('https://pay.stripe.com/receipts/rcpt_1'), null);
+
+  const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-no-stripe-vault-'));
+  try {
+    const secretStore = createSecretStore({ vaultDir: tmpVaultDir, baseEnv: {}, now: () => TEST_NOW_MS });
+    const claim = secretStore.claimAdmin('NoStripeStrongPass!2026');
+    assert.ok(claim.token);
+    secretStore.updateSecrets({
+      STRIPE_SECRET_KEY: 'sk_live_should_be_ignored',
+      DUFFEL_ACCESS_TOKEN: 'duffel_ok_tok',
+    });
+    const status = secretStore.getPublicStatus();
+    assert.equal(status.items.some((i) => i.key.includes('STRIPE')), false);
+  } finally {
+    fs.rmSync(tmpVaultDir, { recursive: true, force: true });
+  }
+});
+
+test('40. Security audit regressions: magic-bytes guard, Gemini 429 Retry-After & refund, nt1/ya29/PEM redaction, legacy SQLite migration, and wallet meta + idempotency conflict', async () => {
+  const { redactSecrets } = await import('../src/crypto.mjs');
+  const { openSqliteDb: openDb } = await import('../src/sqliteDb.mjs');
+  const {
+    createSqliteOrderStore: mkOrders,
+    createSqliteQuotaStore: mkQuotas,
+    createSqliteRevocationStore: mkRev,
+    createSqliteWalletStore: mkWallet,
+  } = await import('../src/sqliteStores.mjs');
+  const { signUserSessionToken } = await import('../src/crypto.mjs');
+
+  // 1) Token and PEM key redaction
+  const redacted = redactSecrets(
+    'leak nt1.hdr.sig and ya29.oauth_secret_abc and -----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----'
+  );
+  assert.equal(redacted.includes('nt1.hdr.sig'), false);
+  assert.equal(redacted.includes('ya29.oauth_secret_abc'), false);
+  assert.equal(redacted.includes('BEGIN PRIVATE KEY'), false);
+
+  // 2) Legacy SQLite DB containing stripe_session_id column migrates cleanly without data loss
+  const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-legacy-sql-mig-'));
+  try {
+    const dbPath = path.join(migDir, 'neon-ai.db');
+    const { DatabaseSync } = await import('node:sqlite');
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec(`
+      CREATE TABLE orders (
+        order_id TEXT PRIMARY KEY,
+        offer_id TEXT NOT NULL DEFAULT '',
+        idempotency_key TEXT UNIQUE,
+        owner_subject TEXT NOT NULL DEFAULT '',
+        stripe_session_id TEXT,
+        paypal_order_id TEXT,
+        duffel_order_id TEXT,
+        status TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      INSERT INTO orders (order_id, offer_id, idempotency_key, owner_subject, stripe_session_id, status, updated_at_ms, payload_json)
+      VALUES ('ord_old_col_1', 'off_1', 'idem_old_1', 'alice', 'cs_old_1', 'TICKETED', 1000, '{"orderId":"ord_old_col_1","status":"TICKETED"}');
+    `);
+    rawDb.close();
+
+    const migratedDb = openDb({ persistDir: migDir });
+    const cols = migratedDb.db.prepare('PRAGMA table_info(orders)').all();
+    assert.equal(cols.some((c) => c.name === 'stripe_session_id'), false);
+    const migratedStore = mkOrders(migratedDb, { now: () => TEST_NOW_MS });
+    assert.equal(migratedStore.getOrder('ord_old_col_1')?.status, 'TICKETED');
+
+    // 3) Wallet uses persistent wallet_meta fallback signing key across reopen + blocks idempotency mismatch (409)
+    const wallet1 = mkWallet(migratedDb, { quotaStore: mkQuotas(migratedDb, { now: () => TEST_NOW_MS }), now: () => TEST_NOW_MS });
+    wallet1.creditWallet({ rawSubject: 'alice_w', amountCents: 5000, description: 'seed', idempotencyKey: 'seed_1' });
+    const aliceWalletKey = wallet1.getWallet('alice_w').accountKey;
+    const chargeOk = wallet1.chargeWallet({
+      rawSubject: 'alice_w',
+      amountCents: 1999,
+      description: 'Pro',
+      grantTier: 'PRO',
+      quotaStore: mkQuotas(migratedDb, { now: () => TEST_NOW_MS }),
+      idempotencyKey: 'wallet_idem_1',
+    });
+    assert.equal(chargeOk.ok, true);
+    assert.ok(chargeOk.transaction.receipt.startsWith('NP1.'));
+    assert.equal(wallet1.verifyReceipt(chargeOk.transaction.receipt, { accountKey: aliceWalletKey }).valid, true);
+    const conflict = wallet1.chargeWallet({
+      rawSubject: 'alice_w',
+      amountCents: 3999,
+      description: 'Ultra',
+      grantTier: 'ULTRA',
+      idempotencyKey: 'wallet_idem_1',
+    });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.code, 'IDEMPOTENCY_CONFLICT');
+    migratedDb.close();
+
+    // Reopen DB and verify receipt signature still validates using persisted wallet_meta key
+    const reopenedDb = openDb({ persistDir: migDir });
+    const wallet2 = mkWallet(reopenedDb, { quotaStore: mkQuotas(reopenedDb, { now: () => TEST_NOW_MS }), now: () => TEST_NOW_MS });
+    assert.equal(wallet2.verifyReceipt(chargeOk.transaction.receipt, { accountKey: aliceWalletKey }).valid, true);
+    reopenedDb.close();
+  } finally {
+    fs.rmSync(migDir, { recursive: true, force: true });
+  }
+
+  // 4) aiProxy magic bytes guard & Gemini 429 Retry-After atomic refund + HTTP 409 wallet charge route
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-aiproxy-sec-'));
+  const db = openDb({ persistDir });
+  try {
+    const quotaStore = mkQuotas(db, { dailyLimit: 20, now: () => TEST_NOW_MS });
+    const walletStore = mkWallet(db, { quotaStore, now: () => TEST_NOW_MS });
+    const revStore = mkRev(db, { now: () => TEST_NOW_MS });
+    const cfg = makeBaseConfig({
+      AUTH_TOKEN_SECRET: 'sec_regression_hmac_secret_32_chars_ok',
+      GEMINI_API_KEY: 'gem_sec_regression_key',
+    });
+    const tok = signUserSessionToken({
+      accountId: 'sec_user_1',
+      secret: cfg.authTokenSecret,
+      nowMs: TEST_NOW_MS,
+    }).token;
+    walletStore.creditWallet({ rawSubject: 'sec_user_1', amountCents: 5000, description: 'seed2', idempotencyKey: 'seed_2' });
+
+    const upstream429Fetch = async () =>
+      new Response(JSON.stringify({ error: { message: 'Quota rate limit' } }), {
+        status: 429,
+        headers: { 'Retry-After': '17', 'Content-Type': 'application/json' },
+      });
+
+    await withServer(
+      { config: cfg, quotaStore, walletStore, revocationStore: revStore, fetchImpl: upstream429Fetch, now: () => TEST_NOW_MS },
+      async (baseUrl) => {
+        // Spoofed PNG magic bytes rejected with 400 and zero quota charged
+        const badMagic = await fetch(`${baseUrl}/v1/ai/chat`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tok}`,
+            'Content-Type': 'application/json',
+            'X-Neon-Request-Id': 'req_bad_magic',
+          },
+          body: JSON.stringify({
+            prompt: 'Inspect',
+            attachment: { mimeType: 'image/png', dataBase64: Buffer.from('not-a-png').toString('base64') },
+          }),
+        });
+        assert.equal(badMagic.status, 400);
+        assert.equal((await (await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tok}` } })).json()).used, 0);
+
+        // Upstream Gemini 429 returns 429 UPSTREAM_RATE_LIMIT with Retry-After and refunds quota
+        const rateLimitRes = await fetch(`${baseUrl}/v1/ai/chat`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tok}`,
+            'Content-Type': 'application/json',
+            'X-Neon-Request-Id': 'req_gemini_429',
+          },
+          body: JSON.stringify({ prompt: 'Trigger 429' }),
+        });
+        assert.equal(rateLimitRes.status, 429);
+        assert.equal(rateLimitRes.headers.get('retry-after'), '17');
+        const rateJson = await rateLimitRes.json();
+        assert.equal(rateJson.code, 'UPSTREAM_RATE_LIMIT');
+        assert.equal(rateJson.quota.used, 0);
+        assert.equal(rateJson.quota.remaining, 20);
+
+        // Wallet charge idempotency conflict returns HTTP 409
+        const w1 = await fetch(`${baseUrl}/v1/wallet/charge`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'Idempotency-Key': 'http_idem_w1' },
+          body: JSON.stringify({ kind: 'subscription', tier: 'PRO' }),
+        });
+        assert.equal(w1.status, 200);
+        const wConflict = await fetch(`${baseUrl}/v1/wallet/charge`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'Idempotency-Key': 'http_idem_w1' },
+          body: JSON.stringify({ kind: 'subscription', tier: 'ULTRA' }),
+        });
+        assert.equal(wConflict.status, 409);
+      }
+    );
+  } finally {
+    db.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+test('41. Free Plan 20/UTC-day exhaustive suite: cross-module limit, 25x concurrency race, shared agent requestId, failure refund, user isolation, and midnight reset', async () => {
+  const { signUserSessionToken } = await import('../src/crypto.mjs');
+  const { openSqliteDb: openDb } = await import('../src/sqliteDb.mjs');
+  const { createSqliteQuotaStore: mkQuotas } = await import('../src/sqliteStores.mjs');
+
+  let clockMs = Date.parse('2026-12-28T23:59:00.000Z');
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-free20-suite-'));
+  const db = openDb({ persistDir });
+  try {
+    const quotaStore = mkQuotas(db, { dailyLimit: 20, now: () => clockMs });
+    const cfg = makeBaseConfig({
+      AUTH_TOKEN_SECRET: 'free20_suite_hmac_secret_32_chars_min',
+      GEMINI_API_KEY: 'gem_free20_test_key',
+      FREE_DAILY_LIMIT: '20',
+      RATE_LIMIT_PER_MINUTE: '500',
+    });
+    const tokAlice = signUserSessionToken({ accountId: 'fp_alice', secret: cfg.authTokenSecret, nowMs: clockMs }).token;
+    const tokBob = signUserSessionToken({ accountId: 'fp_bob', secret: cfg.authTokenSecret, nowMs: clockMs }).token;
+
+    const okGeminiFetch = async () =>
+      new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"summary":"OK","wantsResearch":true,"researchTopic":"Space"}' }] } }] }), {
+        status: 200,
+      });
+
+    await withServer({ config: cfg, quotaStore, fetchImpl: okGeminiFetch, now: () => clockMs }, async (baseUrl) => {
+      // 1) Shared X-Neon-Request-Id across /v1/ai/intent + /v1/ai/council + /v1/ai/chat counts ONCE
+      const agentHeaders = {
+        Authorization: `Bearer ${tokAlice}`,
+        'Content-Type': 'application/json',
+        'X-Neon-Request-Id': 'shared_agent_task_01',
+      };
+      assert.equal((await fetch(`${baseUrl}/v1/ai/intent`, { method: 'POST', headers: agentHeaders, body: JSON.stringify({ goal: 'Research space', todayIso: '2026-12-28' }) })).status, 200);
+      assert.equal((await fetch(`${baseUrl}/v1/ai/council`, { method: 'POST', headers: agentHeaders, body: JSON.stringify({ prompt: 'Research space', platforms: ['gemini'] }) })).status, 200);
+      assert.equal((await fetch(`${baseUrl}/v1/ai/chat`, { method: 'POST', headers: agentHeaders, body: JSON.stringify({ prompt: 'Synthesize', module: 'agent' }) })).status, 200);
+      const qAfterAgent = await (await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tokAlice}` } })).json();
+      assert.equal(qAfterAgent.used, 1);
+      assert.equal(qAfterAgent.remaining, 19);
+
+      // 2) Concurrent flood of 25 distinct tasks -> strictly 19 succeed (hitting 20/20), 6 get 429
+      const concurrent = await Promise.all(
+        Array.from({ length: 25 }, (_, i) =>
+          fetch(`${baseUrl}/v1/ai/chat`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${tokAlice}`,
+              'Content-Type': 'application/json',
+              'X-Neon-Request-Id': `conc_task_${i}`,
+            },
+            body: JSON.stringify({ prompt: `Task ${i}`, module: ['chat', 'coding', 'research', 'muse', 'shopper'][i % 5] }),
+          })
+        )
+      );
+      assert.equal(concurrent.filter((r) => r.status === 200).length, 19);
+      assert.equal(concurrent.filter((r) => r.status === 429).length, 6);
+
+      // 3) 21st request fails with 429 & Retry-After; Bob remains unaffected (20/20 available)
+      const q21 = await fetch(`${baseUrl}/v1/ai/chat`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokAlice}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'task_21' },
+        body: JSON.stringify({ prompt: 'Blocked', module: 'chat' }),
+      });
+      assert.equal(q21.status, 429);
+      assert.ok(Number(q21.headers.get('retry-after')) >= 1);
+
+      const bobOk = await fetch(`${baseUrl}/v1/ai/chat`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokBob}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'bob_1' },
+        body: JSON.stringify({ prompt: 'Hello Bob', module: 'chat' }),
+      });
+      assert.equal(bobOk.status, 200);
+      assert.equal((await bobOk.json()).quota.used, 1);
+
+      // 4) UTC midnight boundary (00:00:00Z next day) resets Alice to 0/20 automatically
+      clockMs = Date.parse('2026-12-29T00:00:00.000Z');
+      const resetRes = await fetch(`${baseUrl}/v1/ai/chat`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokAlice}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'alice_new_day_1' },
+        body: JSON.stringify({ prompt: 'Fresh UTC day', module: 'chat' }),
+      });
+      assert.equal(resetRes.status, 200);
+      const resetJson = await resetRes.json();
+      assert.equal(resetJson.quota.used, 1);
+      assert.equal(resetJson.quota.remaining, 19);
+    });
   } finally {
     db.close();
     fs.rmSync(persistDir, { recursive: true, force: true });

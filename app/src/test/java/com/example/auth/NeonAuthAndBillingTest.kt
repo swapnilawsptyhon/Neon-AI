@@ -218,9 +218,9 @@ class NeonAuthAndBillingTest {
     }
 
     @Test
-    fun `subscription billing client enforces auth, valid tiers, idempotency key, and trusted Stripe HTTPS URL`() = runTest {
+    fun `subscription billing client enforces auth, valid tiers, idempotency key, and trusted PayPal HTTPS URL`() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
-        var returnedUrl = "https://checkout.stripe.com/c/pay/cs_test_123"
+        var returnedUrl = "https://www.sandbox.paypal.com/checkoutnow?token=PP_TEST_123"
         val transport = RecordingTransport { method, url, headers, body ->
             assertEquals("POST", method)
             assertEquals("https://api.example.com/v1/billing/subscription/checkout", url)
@@ -229,7 +229,7 @@ class NeonAuthAndBillingTest {
             assertTrue(body!!.contains("\"tier\":\"PRO\""))
             FlightHttpResponse(
                 201,
-                """{"ok":true,"sessionId":"cs_test_123","checkoutUrl":"$returnedUrl","expiresAtIso":"2026-12-28T02:00:00Z"}"""
+                """{"ok":true,"sessionId":"PP_TEST_123","checkoutUrl":"$returnedUrl","expiresAtIso":"2026-12-28T02:00:00Z"}"""
             )
         }
         var currentToken: String? = null
@@ -247,31 +247,31 @@ class NeonAuthAndBillingTest {
         // Missing auth token blocked client-side before network call
         val unauthRes = client.createCheckoutSession(
             tier = NeonMembershipTier.PRO,
-            provider = "stripe",
+            provider = "paypal",
             idempotencyKey = "idem_pro_001"
         )
         assertTrue(unauthRes is SubscriptionCheckoutOutcome.Error)
         assertEquals(401, (unauthRes as SubscriptionCheckoutOutcome.Error).statusCode)
         assertEquals(0, transport.calls.size)
 
-        // Valid authenticated optional Stripe checkout succeeds
+        // Valid authenticated optional PayPal checkout succeeds
         currentToken = "nt1.user1.sig"
         val okRes = client.createCheckoutSession(
             tier = NeonMembershipTier.PRO,
-            provider = "stripe",
+            provider = "paypal",
             idempotencyKey = "idem_pro_001"
         )
         assertTrue(okRes is SubscriptionCheckoutOutcome.Success)
         val session = (okRes as SubscriptionCheckoutOutcome.Success).session
-        assertEquals("cs_test_123", session.sessionId)
-        assertEquals("https://checkout.stripe.com/c/pay/cs_test_123", session.checkoutUrl)
+        assertEquals("PP_TEST_123", session.sessionId)
+        assertEquals("https://www.sandbox.paypal.com/checkoutnow?token=PP_TEST_123", session.checkoutUrl)
         assertEquals(NeonMembershipTier.PRO, session.tier)
 
         // Untrusted / insecure checkout URL rejected
         returnedUrl = "https://evil.example.com/steal-card"
         val evilRes = client.createCheckoutSession(
             tier = NeonMembershipTier.PRO,
-            provider = "stripe",
+            provider = "paypal",
             idempotencyKey = "idem_pro_001"
         )
         assertTrue(evilRes is SubscriptionCheckoutOutcome.Error)

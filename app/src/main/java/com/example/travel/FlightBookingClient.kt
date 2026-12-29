@@ -108,10 +108,6 @@ object FlightBookingValidator {
      */
     val TRUSTED_CHECKOUT_DOMAINS: Set<String> = setOf(
         // PCI-compliant hosted payment processors
-        "checkout.stripe.com",
-        "pay.stripe.com",
-        "billing.stripe.com",
-        "invoice.stripe.com",
         "pay.duffel.com",
         "links.duffel.com",
         "checkout.adyen.com",

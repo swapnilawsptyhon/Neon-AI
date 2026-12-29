@@ -32,7 +32,7 @@ sealed interface BackendChatResult {
     /** Returned when no backend URL/token is set or the server reports GEMINI_API_KEY unconfigured (503). */
     data object NotConfigured : BackendChatResult
 
-    /** Returned on HTTP 429 — client MUST NOT fall back to Firebase AI Logic. */
+    /** Returned when the daily Free Plan quota is exhausted — client MUST NOT fall back to Firebase AI Logic. */
     data class QuotaExceeded(
         val message: String,
         val quota: RemoteQuotaSnapshot? = null
@@ -127,6 +127,7 @@ class NeonBackendAiClient(
                 val quota = root?.optJSONObject("quota")?.let(::parseQuotaSnapshotJson)
                     ?: root?.takeIf { it.has("usedToday") || it.has("used") }?.let(::parseQuotaSnapshotJson)
                 val serverError = root?.optString("error")?.takeIf { it.isNotBlank() }
+                val errorCode = root?.optString("code")?.trim().orEmpty()
 
                 when (response.statusCode) {
                     in 200..299 -> {
@@ -143,11 +144,23 @@ class NeonBackendAiClient(
                         }
                     }
 
-                    429 -> BackendChatResult.QuotaExceeded(
-                        message = serverError
-                            ?: "Daily Free Plan limit reached (20/20). Resets at 00:00 UTC.",
-                        quota = quota
-                    )
+                    429 -> {
+                        val isTransientRateLimit = errorCode == "UPSTREAM_RATE_LIMIT" ||
+                            errorCode == "RATE_LIMITED" ||
+                            ((quota?.remainingToday ?: 0) > 0 &&
+                                errorCode != "FREE_QUOTA_EXCEEDED" && errorCode != "QUOTA_EXCEEDED")
+                        if (isTransientRateLimit) {
+                            BackendChatResult.Failure(
+                                serverError ?: "AI rate limit reached. Please try again shortly."
+                            )
+                        } else {
+                            BackendChatResult.QuotaExceeded(
+                                message = serverError
+                                    ?: "Daily Free Plan limit reached (20/20). Resets at 00:00 UTC.",
+                                quota = quota
+                            )
+                        }
+                    }
 
                     401, 403 -> BackendChatResult.AuthRejected(
                         message = serverError

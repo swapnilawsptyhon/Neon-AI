@@ -6,9 +6,8 @@ package com.example.travel
  *
  * Security design:
  * - Raw payment card numbers (PAN) and CVCs are never stored in or sent through these models.
- * - Real payments run on a PCI-compliant hosted checkout session (e.g. Stripe Checkout or
- *   Duffel Payments Links) opened in a Chrome Custom Tab, supporting real Cards, Google Pay,
- *   PayPal, Link, and 3D Secure.
+ * - Real payments run on a PCI-compliant hosted checkout session (e.g. PayPal Checkout or
+ *   Duffel Payments Links) opened in a Chrome Custom Tab.
  */
 data class FlightSearchRequest(
     val originCode: String,

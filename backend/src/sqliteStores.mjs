@@ -38,17 +38,16 @@ export function migrateLegacyJsonIntoSqlite(sqliteHandle, persistDir, { now = ()
       sqliteHandle.withTransaction((db) => {
         const insOrder = db.prepare(`
           INSERT OR IGNORE INTO orders (
-            order_id, idempotency_key, stripe_session_id, duffel_order_id,
+            order_id, idempotency_key, duffel_order_id,
             owner_subject, status, issuance_attempt_id, issuing_started_at_iso,
             updated_at_iso, payload_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
         `);
         for (const order of parsed.orders || []) {
           if (!order?.orderId) continue;
           insOrder.run(
             order.orderId,
             order.idempotencyKey || null,
-            order.stripeSessionId || null,
             order.duffelOrderId || null,
             order.ownerSubject || '',
             order.status || '',
@@ -213,13 +212,12 @@ export function createSqliteOrderStore(
     const updated = { ...order, updatedAtIso: new Date(now()).toISOString() };
     db.prepare(`
       INSERT INTO orders (
-        order_id, idempotency_key, stripe_session_id, duffel_order_id,
+        order_id, idempotency_key, duffel_order_id,
         owner_subject, status, issuance_attempt_id, issuing_started_at_iso,
         updated_at_iso, payload_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(order_id) DO UPDATE SET
         idempotency_key = excluded.idempotency_key,
-        stripe_session_id = excluded.stripe_session_id,
         duffel_order_id = excluded.duffel_order_id,
         owner_subject = excluded.owner_subject,
         status = excluded.status,
@@ -230,7 +228,6 @@ export function createSqliteOrderStore(
     `).run(
       updated.orderId,
       updated.idempotencyKey || null,
-      updated.stripeSessionId || null,
       updated.duffelOrderId || null,
       updated.ownerSubject || '',
       updated.status || '',
@@ -250,11 +247,6 @@ export function createSqliteOrderStore(
   function getOrderByIdempotencyKey(key) {
     if (!key) return null;
     return parseRow(db.prepare('SELECT payload_json FROM orders WHERE idempotency_key = ?;').get(key));
-  }
-
-  function getOrderByStripeSessionId(sessionId) {
-    if (!sessionId) return null;
-    return parseRow(db.prepare('SELECT payload_json FROM orders WHERE stripe_session_id = ?;').get(sessionId));
   }
 
   function getOrderByDuffelOrderId(duffelOrderId) {
@@ -339,7 +331,6 @@ export function createSqliteOrderStore(
     saveOrder,
     getOrder,
     getOrderByIdempotencyKey,
-    getOrderByStripeSessionId,
     getOrderByDuffelOrderId,
     claimOrderForIssuance,
     releaseOrderIssuanceClaim,
@@ -771,11 +762,28 @@ export function createSqliteWalletStore(
   } = {}
 ) {
   const { db, withTransaction } = sqliteHandle;
-  const ephemeralSecret = crypto.randomBytes(32).toString('hex');
+  let persistedFallbackKey = null;
 
   function resolveSigningKey() {
     const configured = String(signingSecretProvider?.() || '').trim();
-    return configured.length >= 16 ? configured : ephemeralSecret;
+    if (configured.length >= 16) return configured;
+    if (persistedFallbackKey) return persistedFallbackKey;
+    const row = db
+      .prepare("SELECT value FROM wallet_meta WHERE key = 'wallet_signing_secret';")
+      .get();
+    if (row?.value && String(row.value).length >= 32) {
+      persistedFallbackKey = String(row.value);
+      return persistedFallbackKey;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    db.prepare(
+      "INSERT INTO wallet_meta (key, value) VALUES ('wallet_signing_secret', ?) ON CONFLICT(key) DO NOTHING;"
+    ).run(generated);
+    const committed = db
+      .prepare("SELECT value FROM wallet_meta WHERE key = 'wallet_signing_secret';")
+      .get();
+    persistedFallbackKey = String(committed?.value || generated);
+    return persistedFallbackKey;
   }
 
   function signReceipt({ txId, subjectKey, txType, amountCents, balanceAfterCents, createdAtIso }) {
@@ -785,6 +793,51 @@ export function createSqliteWalletStore(
       .update(payload)
       .digest('base64url');
     return `NP1.${txId}.${sig}`;
+  }
+
+  function verifyReceipt(transactionOrReceipt, { accountKey = '' } = {}) {
+    const receiptStr =
+      typeof transactionOrReceipt === 'string'
+        ? transactionOrReceipt.trim()
+        : String(transactionOrReceipt?.receipt || '').trim();
+    if (!receiptStr.startsWith('NP1.')) {
+      return { valid: false, reason: 'Invalid receipt format.' };
+    }
+    const parts = receiptStr.split('.');
+    if (parts.length !== 3 || !parts[1] || !parts[2]) {
+      return { valid: false, reason: 'Malformed receipt token.' };
+    }
+    const txId = parts[1];
+    const row = db
+      .prepare(
+        'SELECT tx_id, subject_key, tx_type, amount_cents, balance_after_cents, description, receipt_sig, created_at_iso FROM wallet_transactions WHERE tx_id = ?;'
+      )
+      .get(txId);
+    if (!row) {
+      return { valid: false, reason: 'Receipt transaction not found.' };
+    }
+    if (accountKey && row.subject_key !== resolveWalletSubjectKey(accountKey)) {
+      return { valid: false, reason: 'Receipt belongs to a different wallet account.' };
+    }
+    const expected = signReceipt({
+      txId: String(row.tx_id),
+      subjectKey: String(row.subject_key),
+      txType: String(row.tx_type),
+      amountCents: Number(row.amount_cents),
+      balanceAfterCents: Number(row.balance_after_cents),
+      createdAtIso: String(row.created_at_iso),
+    });
+    const a = Buffer.from(receiptStr, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    const valid = a.length === b.length && crypto.timingSafeEqual(a, b);
+    return valid
+      ? {
+          valid: true,
+          txId: String(row.tx_id),
+          accountKey: String(row.subject_key),
+          transaction: formatTx(row),
+        }
+      : { valid: false, reason: 'Receipt HMAC signature mismatch.' };
   }
 
   function hashVoucherCode(rawCode) {
@@ -968,6 +1021,17 @@ export function createSqliteWalletStore(
           )
           .get(subjectKey, cleanIdem);
         if (existing) {
+          if (
+            String(existing.tx_type) !== 'DEBIT' ||
+            Number(existing.amount_cents) !== parsedAmount ||
+            String(existing.description) !== cleanDesc
+          ) {
+            return {
+              ok: false,
+              code: 'IDEMPOTENCY_CONFLICT',
+              error: 'Idempotency key was already used with different charge details.',
+            };
+          }
           const currentBalance = ensureWalletAccountTx(subjectKey, nowMs);
           return {
             ok: true,
@@ -1353,6 +1417,7 @@ export function createSqliteWalletStore(
     createFundingRequest,
     listPendingFundingRequests,
     resolveFundingRequest,
+    verifyReceipt,
     storeFilePath: sqliteHandle.dbFilePath,
     storageEngine: 'sqlite',
   };

@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Production HTTPS backend proxy for Neon AI live flight booking (Duffel + PayPal Checkout default, optional Stripe), ACID SQLite storage, and 5-platform AI Council orchestration.",
+  "description": "Production HTTPS backend proxy for Neon AI live flight booking (Duffel + first-party Neon Pay / Google Play Billing, optional PayPal Checkout), ACID SQLite storage, and 5-platform AI Council orchestration.",
   "engines": {
     "node": ">=22.0.0"
   },

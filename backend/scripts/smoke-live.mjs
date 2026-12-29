@@ -223,7 +223,7 @@ export async function runLiveSmokeCheck({
     );
   });
 
-  // 6. Non-destructive flight search validation guard (never calls Duffel/Stripe)
+  // 6. Non-destructive flight search validation guard (never calls Duffel/PayPal)
   await safeCheck('flights_validation_guard', async () => {
     const badSearch = await fetchJsonWithTimeout(fetchImpl, `${origin}/v1/flights/offers/search`, {
       method: 'POST',

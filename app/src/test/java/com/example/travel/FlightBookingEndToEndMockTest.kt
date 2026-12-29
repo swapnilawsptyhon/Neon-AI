@@ -94,7 +94,7 @@ class FlightBookingEndToEndMockTest {
                             {
                               "orderId": "ord_live_e2e_1",
                               "offerId": "off_real_101",
-                              "checkoutUrl": "https://checkout.stripe.com/c/pay/cs_live_test_123",
+                              "checkoutUrl": "https://www.paypal.com/checkoutnow?token=PP_LIVE_123",
                               "amountCents": 148500,
                               "currency": "USD",
                               "expiresAtIso": "2027-02-01T12:30:00Z",
@@ -127,11 +127,11 @@ class FlightBookingEndToEndMockTest {
                                   "amountPaidCents": 0,
                                   "expectedAmountCents": 148500,
                                   "currency": "USD",
-                                  "paymentMethodSummary": "Stripe Hosted Checkout",
+                                  "paymentMethodSummary": "PayPal Hosted Checkout",
                                   "paymentVerified": false,
                                   "paymentStatus": "unpaid",
                                   "paymentTransactionId": "",
-                                  "statusMessage": "Complete payment in the secure Stripe Checkout window."
+                                  "statusMessage": "Complete payment in the secure PayPal Checkout window."
                                 }
                             """.trimIndent()
                         )
@@ -157,7 +157,7 @@ class FlightBookingEndToEndMockTest {
                                   "amountPaidCents": 148500,
                                   "expectedAmountCents": 148500,
                                   "currency": "USD",
-                                  "paymentMethodSummary": "Stripe Hosted Checkout",
+                                  "paymentMethodSummary": "PayPal Hosted Checkout",
                                   "paymentVerified": true,
                                   "paymentStatus": "paid",
                                   "paymentTransactionId": "pi_real_verified_123",
@@ -206,7 +206,7 @@ class FlightBookingEndToEndMockTest {
         )
         assertTrue(checkoutRes is LiveFlightResult.Success)
         val session = (checkoutRes as LiveFlightResult.Success).data
-        assertEquals("https://checkout.stripe.com/c/pay/cs_live_test_123", session.checkoutUrl)
+        assertEquals("https://www.paypal.com/checkoutnow?token=PP_LIVE_123", session.checkoutUrl)
 
         val pending = (client.getOrderStatus(session.orderId) as LiveFlightResult.Success).data
         assertEquals(LiveFlightOrderStatus.PENDING_PAYMENT, pending.status)

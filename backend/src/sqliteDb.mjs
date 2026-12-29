@@ -6,7 +6,6 @@ const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS orders (
   order_id TEXT PRIMARY KEY,
   idempotency_key TEXT UNIQUE,
-  stripe_session_id TEXT UNIQUE,
   duffel_order_id TEXT UNIQUE,
   owner_subject TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '',
@@ -97,6 +96,11 @@ CREATE TABLE IF NOT EXISTS wallet_funding_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_wallet_req_subject ON wallet_funding_requests(subject_key, created_at_iso DESC);
 CREATE INDEX IF NOT EXISTS idx_wallet_req_status ON wallet_funding_requests(status, created_at_iso DESC);
+
+CREATE TABLE IF NOT EXISTS wallet_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `;
 
 /**
@@ -132,6 +136,54 @@ export function openSqliteDb({ persistDir = '', filename = 'neon-ai.db' } = {}) 
   db.exec('PRAGMA busy_timeout = 5000;');
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA_SQL);
+
+  // Idempotent migration: rebuild pre-existing `orders` table if it still contains legacy `stripe_session_id`.
+  const orderCols = db.prepare('PRAGMA table_info(orders);').all();
+  if (orderCols.some((c) => c?.name === 'stripe_session_id')) {
+    const colNames = new Set(orderCols.map((c) => c?.name));
+    const selIdem = colNames.has('idempotency_key') ? 'idempotency_key' : 'NULL';
+    const selDuffel = colNames.has('duffel_order_id') ? 'duffel_order_id' : 'NULL';
+    const selOwner = colNames.has('owner_subject') ? 'owner_subject' : "''";
+    const selStatus = colNames.has('status') ? 'status' : "''";
+    const selIssuance = colNames.has('issuance_attempt_id') ? 'issuance_attempt_id' : "''";
+    const selIssuingStart = colNames.has('issuing_started_at_iso') ? 'issuing_started_at_iso' : "''";
+    const selUpdatedIso = colNames.has('updated_at_iso') ? 'updated_at_iso' : "''";
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      db.exec(`
+        CREATE TABLE orders_migrated (
+          order_id TEXT PRIMARY KEY,
+          idempotency_key TEXT UNIQUE,
+          duffel_order_id TEXT UNIQUE,
+          owner_subject TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT '',
+          issuance_attempt_id TEXT NOT NULL DEFAULT '',
+          issuing_started_at_iso TEXT NOT NULL DEFAULT '',
+          updated_at_iso TEXT NOT NULL DEFAULT '',
+          payload_json TEXT NOT NULL
+        );
+        INSERT INTO orders_migrated (
+          order_id, idempotency_key, duffel_order_id, owner_subject, status,
+          issuance_attempt_id, issuing_started_at_iso, updated_at_iso, payload_json
+        )
+        SELECT
+          order_id, ${selIdem}, ${selDuffel}, ${selOwner}, ${selStatus},
+          ${selIssuance}, ${selIssuingStart}, ${selUpdatedIso}, payload_json
+        FROM orders;
+        DROP TABLE orders;
+        ALTER TABLE orders_migrated RENAME TO orders;
+        CREATE INDEX IF NOT EXISTS idx_orders_owner ON orders(owner_subject);
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback errors if connection already reset
+      }
+      throw err;
+    }
+  }
 
   let txDepth = 0;
 

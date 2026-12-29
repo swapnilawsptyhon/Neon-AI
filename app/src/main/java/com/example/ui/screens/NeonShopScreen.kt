@@ -301,7 +301,7 @@ fun NeonShopScreen(
                                         !isLiveFlightBackendConfigured ->
                                             "Connect your HTTPS backend in Controls → Backend to charge your Neon Pay wallet."
                                         else ->
-                                            "Pay instantly from your Neon Pay wallet using vouchers, in-app top-up requests, or P2P transfers in the Wallet tab — no Play Console or Stripe keys required."
+                                            "Pay instantly from your Neon Pay wallet using vouchers, in-app top-up requests, or P2P transfers in the Wallet tab — no external payment processor keys required."
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MistSlate

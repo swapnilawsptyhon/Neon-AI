@@ -396,7 +396,7 @@ private fun BackendCapabilitiesCard(snapshot: BackendStatusSnapshot) {
             CapabilityRow(
                 "Third-Party Processors Disabled",
                 !snapshot.flights.thirdPartyPaymentsEnabled,
-                hint = if (!snapshot.flights.thirdPartyPaymentsEnabled) "No PayPal or Stripe" else "Explicitly enabled on server"
+                hint = if (!snapshot.flights.thirdPartyPaymentsEnabled) "First-party billing only" else "Explicitly enabled on server"
             )
             CapabilityRow("Public HTTPS Return URL", snapshot.flights.publicBaseUrlConfigured)
             CapabilityRow(

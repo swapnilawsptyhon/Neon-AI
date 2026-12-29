@@ -16,10 +16,6 @@ export const CABIN_CLASS_MAP = Object.freeze({
 });
 
 const TRUSTED_CHECKOUT_DOMAINS = Object.freeze([
-  'checkout.stripe.com',
-  'pay.stripe.com',
-  'billing.stripe.com',
-  'invoice.stripe.com',
   'pay.duffel.com',
   'links.duffel.com',
   'checkout.adyen.com',
@@ -261,8 +257,8 @@ export function validateCheckoutRequest(body, idempotencyKeyHeader, { todayIso =
   }
 
   const rawProvider = String(body.paymentProvider || body.provider || '').trim().toLowerCase();
-  if (rawProvider && rawProvider !== 'paypal' && rawProvider !== 'stripe') {
-    return { error: 'paymentProvider must be paypal or stripe.' };
+  if (rawProvider && rawProvider !== 'paypal') {
+    return { error: 'paymentProvider must be paypal.' };
   }
 
   return {

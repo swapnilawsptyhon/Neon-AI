@@ -55,21 +55,22 @@ class FlightBookingClientTest {
     }
 
     @Test
-    fun `trusted checkout url validator allows verified payment and airline domains and blocks lookalikes`() {
+    fun `trusted checkout url validator allows verified payment and airline domains and blocks stripe or lookalikes`() {
         assertEquals(
-            "https://checkout.stripe.com/c/pay/cs_live_123",
-            FlightBookingValidator.validateTrustedCheckoutUrl("https://checkout.stripe.com/c/pay/cs_live_123")
+            "https://www.sandbox.paypal.com/checkoutnow?token=PP_LIVE_123",
+            FlightBookingValidator.validateTrustedCheckoutUrl("https://www.sandbox.paypal.com/checkoutnow?token=PP_LIVE_123")
         )
         assertEquals(
             "https://www.united.com/en/us/book-flight",
             FlightBookingValidator.validateTrustedCheckoutUrl("https://www.united.com/en/us/book-flight")
         )
-        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://evil-stripe.com/pay"))
-        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://checkout.stripe.com.evil.com/pay"))
-        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://checkout.stripe.com:8443/pay"))
+        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://checkout.stripe.com/c/pay/cs_live_123"))
+        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://evil-paypal.com/pay"))
+        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://www.paypal.com.evil.com/pay"))
+        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://www.paypal.com:8443/pay"))
         assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://[::ffff:127.0.0.1]/pay"))
-        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("http://checkout.stripe.com/pay"))
-        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://user:pass@checkout.stripe.com/pay"))
+        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("http://www.paypal.com/pay"))
+        assertNull(FlightBookingValidator.validateTrustedCheckoutUrl("https://user:pass@www.paypal.com/pay"))
     }
 
     @Test
@@ -217,7 +218,7 @@ class FlightBookingClientTest {
                         {
                           "orderId": "ord_live_900",
                           "offerId": "off_ana_7",
-                          "checkoutUrl": "https://checkout.stripe.com/c/pay/cs_live_example",
+                          "checkoutUrl": "https://www.paypal.com/checkoutnow?token=PP_LIVE_EXAMPLE",
                           "amountCents": 74500,
                           "currency": "USD",
                           "status": "PENDING_PAYMENT"
@@ -275,7 +276,7 @@ class FlightBookingClientTest {
             onLaunchCheckoutUrl = { launchedUrl = it.checkoutUrl }
         )
         advanceUntilIdle()
-        assertEquals("https://checkout.stripe.com/c/pay/cs_live_example", launchedUrl)
+        assertEquals("https://www.paypal.com/checkoutnow?token=PP_LIVE_EXAMPLE", launchedUrl)
         assertTrue(vm.liveFlightCheckoutState.value is LiveFlightCheckoutUiState.ReadyToVerify)
 
         vm.refreshPendingFlightOrderIfNeeded()
@@ -345,7 +346,7 @@ class FlightBookingClientTest {
                 when {
                     method == "POST" && url.endsWith("/v1/flights/checkout") -> FlightHttpResponse(
                         200,
-                        """{"orderId":"ord_flow_1","offerId":"off_ua_1","checkoutUrl":"https://checkout.stripe.com/c/pay/cs_idemp","amountCents":64000,"currency":"USD","status":"PENDING_PAYMENT"}"""
+                        """{"orderId":"ord_flow_1","offerId":"off_ua_1","checkoutUrl":"https://www.paypal.com/checkoutnow?token=PP_IDEMP","amountCents":64000,"currency":"USD","status":"PENDING_PAYMENT"}"""
                     )
                     method == "GET" && url.endsWith("/v1/flights/orders/ord_flow_1") -> {
                         getOrderCalls++
@@ -389,7 +390,7 @@ class FlightBookingClientTest {
         vm.verifyPendingFlightOrder()
         advanceUntilIdle()
         val pendingPayState = vm.liveFlightCheckoutState.value as LiveFlightCheckoutUiState.Pending
-        assertEquals("https://checkout.stripe.com/c/pay/cs_idemp", pendingPayState.checkoutUrl)
+        assertEquals("https://www.paypal.com/checkoutnow?token=PP_IDEMP", pendingPayState.checkoutUrl)
 
         // 3) Paid issuing clears checkout URL to prevent double payment
         vm.verifyPendingFlightOrder()
@@ -420,7 +421,7 @@ class FlightBookingClientTest {
                 when {
                     method == "POST" && url.endsWith("/v1/flights/checkout") -> FlightHttpResponse(
                         200,
-                        """{"orderId":"ord_unver_1","offerId":"off_1","checkoutUrl":"https://checkout.stripe.com/c/pay/cs_unver","amountCents":55000,"currency":"USD","status":"PENDING_PAYMENT"}"""
+                        """{"orderId":"ord_unver_1","offerId":"off_1","checkoutUrl":"https://www.paypal.com/checkoutnow?token=PP_UNVER","amountCents":55000,"currency":"USD","status":"PENDING_PAYMENT"}"""
                     )
                     method == "GET" && url.endsWith("/v1/flights/orders/ord_unver_1") -> FlightHttpResponse(
                         200,

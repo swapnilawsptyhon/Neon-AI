@@ -101,6 +101,16 @@ class NeonBackendAiClientTest {
 
         assertTrue(client.generateReply("Hi", "", emptyList(), "chat", "r1") is BackendChatResult.QuotaExceeded)
 
+        nextStatus = 429
+        nextBody = """{"code":"UPSTREAM_RATE_LIMIT","error":"AI rate limit reached.","quota":{"tier":"FREE","dailyLimit":20,"used":4,"remaining":16,"dayKeyUtc":"2026-12-28","resetAtIso":"2026-12-29T00:00:00.000Z"}}"""
+        val upstreamRateLimit = client.generateReply("Hi", "", emptyList(), "chat", "r1b")
+        assertTrue(upstreamRateLimit is BackendChatResult.Failure)
+
+        nextStatus = 429
+        nextBody = """{"code":"RATE_LIMITED","error":"Too many requests.","quota":{"tier":"FREE","dailyLimit":20,"used":4,"remaining":16,"dayKeyUtc":"2026-12-28","resetAtIso":"2026-12-29T00:00:00.000Z"}}"""
+        val serverRateLimit = client.generateReply("Hi", "", emptyList(), "chat", "r1c")
+        assertTrue(serverRateLimit is BackendChatResult.Failure)
+
         nextStatus = 401
         nextBody = """{"error":"Token revoked"}"""
         assertTrue(client.generateReply("Hi", "", emptyList(), "chat", "r2") is BackendChatResult.AuthRejected)
