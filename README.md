@@ -1,88 +1,377 @@
-# ⚡ NEON-AI
+# 🌌 NEON-AI
 
-### One AI. Multiple Worlds. Infinite Possibilities.
+### One AI. Multiple worlds. Infinite possibilities.
 
-**An Android (Kotlin + Jetpack Compose + Material 3) multi-agent AI ecosystem paired with a zero-dependency Node.js 22+ HTTPS backend — uniting intelligent chat, multi-step agents, 5-AI Research Council orchestration, coding blueprints, live travel booking, live football telemetry, Muse workspace, and persistent memory.**
+**An ambitious, multi-module AI ecosystem built to bring intelligent assistance, specialized agents, research, coding, travel and creativity together in one Android experience.**
 
----
-
-## 🏗️ Architecture Overview
-
-| Component | Stack & Details |
-|---|---|
-| **Android App (`app/`)** | Kotlin, Jetpack Compose, Material Design 3, Navigation/Tab state, `ViewModel` + `StateFlow`, WorkManager (`NeonAiWorker`), `minSdk 24`, `targetSdk 36` |
-| **On-App Gemini AI** | **Firebase AI Logic** (`Firebase.ai` + App Check) driving **Gemini 4 Neon** (primary) and **Gemini 4 Hydrogen** (auto-failover / backup) with multimodal image support |
-| **Backend (`backend/`)** | Zero-dependency **Node.js 22+** HTTPS API (`backend/src/server.mjs`) with AES-256-GCM `/setup` vault, Duffel v2 + Stripe Checkout, 5-AI Council, Gemini intent router, `football-data.org` v4 proxy, and persistent quota store |
-| **Persistence & Privacy** | Device-local `NeonPreferencesStore` + `NeonBackgroundStore` (`android:allowBackup="false"`); server-side `0o600` atomic JSON stores in `backend/data/` |
+\<p align="center">   \<strong>Think bigger. Build smarter. Explore without limits.\</strong> \</p>
 
 ---
 
-## ✨ Implemented Ecosystem Modules
+## 🚀 About Neon-AI
 
-- **Studio Chat (`ChatStudioScreen`)** — Multi-turn Gemini chat with personas, multimodal image attachment, voice input, WorkManager background execution, and 3-stage pipeline telemetry (`Research -> Draft -> Verify`).
-- **Neon Agent (`AgentRunnerDelegate`)** — Enforces **`UNDERSTAND → PLAN → SELECT TOOL → EXECUTE → VERIFY → RESPOND`** with permission gates, input clarification (`NEEDS_INPUT`), timeout/retry recovery, `inFlightStepIds` dedupe, and single-request quota attribution (`runId`).
-- **5-AI Research Council (`AiCouncilClient`)** — Calls Grok, Claude, ChatGPT, Meta AI, and Gemini in parallel via `/v1/ai/council` (when backend secrets are configured) plus official platform handoffs.
-- **Prompt Lab (`PromptLabScreen`)** — Generates structured JSON software/system blueprints with retry/repair and one-tap handoff to Studio Chat.
-- **Live Travel & Checkout (`FlightBookingClient` / `FlightBookingScreen`)** — Live Duffel v2 offer search, fare-verified Stripe Checkout links, signed webhook ticketing (`Stripe-Signature`, `X-Duffel-Signature`), PNR/e-ticket inspection, and official airline check-in URLs.
-- **Neon Shop & Demo Wallet (`CardsWalletScreen`, `ShopCheckoutDialog`)** — Digital memberships & catalog exploration with BIN/IIN card format validation (explicit demo mode; real card payments run only through server-side Stripe Checkout).
-- **Football Kingdom (`FootballKingdomViewModel`, `FootballKingdomScreen`)** — Live scores, fixtures, results, standings, and match events across 15+ competitions via zero-key **WorldCup26 Football API (`worldcup26.ir`)** + **OpenFootball JSON** secondary & historical archive (`2025-26` / `2024-25`) + optional `football-data.org` v4, with short-TTL caching, source/freshness attribution, and AI Football Coach.
-- **Muse Workspace (`MuseViewModel`, `MuseHubScreen`)** — Goals, proactive ideas & heartbeat, creative spaces, storyboards, inbox triage, subscription audits, and user approvals.
-- **Neon Memory & Controls (`LocalPreferencesDelegate`, `EngineMonitorScreen`)** — User-controlled enabled/disabled memories, custom personas, planner tasks, and live backend HTTPS connection & readiness checks.
+Neon-AI is an AI-powered Android platform with a Node.js backend, designed to bring multiple intelligent capabilities together under one unified experience.
 
----
+Instead of treating AI as just a chatbot, Neon-AI aims to create an interconnected ecosystem where specialized AI modules can collaborate, assist users and handle different types of tasks.
 
-## 🎟️ NEON-AI FREE PLAN — 20 DAILY REQUESTS
+Powered by Google's Gemini ecosystem and its supporting technologies, Neon-AI is being developed around a simple vision:
 
-Neon AI enforces a unified daily allowance on the Free Plan (`20` AI requests/day):
+**One intelligent platform. Multiple specialized capabilities. One connected experience.**
 
-- **Shared Across All AI Modules:** Studio Chat, Neon Agent tasks, 5-AI Research Council, Prompt Lab / Coding, Neon Shop Concierge, Football Kingdom Coach, and Muse AI actions draw from the same daily pool.
-- **1 User Task = 1 Request:** Multi-step Neon Agent executions (classification, 5-AI council step, tool steps, and final synthesis) share a single `requestId` (`runId`) so one user task consumes only **1** request total.
-- **Automatic Refund on Failures:** Cancellations before execution or upstream/platform failures refund the reserved request once (`releaseRequest`, idempotent).
-- **Daily UTC Reset (`00:00 UTC`):** Daily counters reset automatically at midnight UTC while preserving all chat history, memories, personas, and planner tasks.
-- **Atomic & Server-Enforced:** Protected client-side with `Mutex` + persistent storage (`NeonPreferencesStore`, preserved across non-quota preference clears) and reconciled against the backend's `/v1/quota/*` endpoints (`HTTP 429` + `Retry-After`) whenever an HTTPS backend is connected.
-- **Paid Tiers (`PRO` / `ULTRA`):** Unlimited daily requests without quota gating.
+## ✨ Explore the Neon ecosystem
 
----
+| Module                     | Purpose                                                  |
+| -------------------------- | -------------------------------------------------------- |
+| 🧠 **Neon AI**             | General-purpose AI assistance and conversations.         |
+| 🤖 **Neon Agent**          | AI-powered task planning and execution.                  |
+| 👥 **Multi-Agent Council** | Specialized AI agents working together on complex tasks. |
+| 🧬 **Neon Memory**         | Context and preference management.                       |
+| 🔎 **Neon Research**       | Research-oriented assistance and information analysis.   |
+| 💻 **Neon Coding**         | Coding assistance, debugging and development support.    |
+| ✈️ **Neon Travel**         | Flight discovery and travel-related workflows.           |
+| ⚽ **Football Kingdom**     | Football information, statistics and analysis.           |
+| 🎨 **Muse**                | Creative and multimodal AI experiences.                  |
 
-## 🔐 Security Highlights
-
-- Zero hardcoded API keys, bearer tokens, or payment secrets in Kotlin sources or APK (`BuildConfig` only receives optional non-secret `FLIGHT_BACKEND_BASE_URL`).
-- `android:allowBackup="false"` and encrypted/mode-`0600` atomic storage in `backend/data/`.
-- Stripe & Duffel webhooks require HMAC signature verification; backend setup (`/setup`) locks passphrase creation after first claim; admin endpoints (`/v1/flights/orders/:orderId/retry-issue`, `/v1/entitlements/tier`) require `ADMIN_API_TOKEN`.
-- Live HTTPS smoke script (`backend/scripts/smoke-live.mjs`) enforces HTTPS and redacts tokens/secret prefixes.
+*Module availability and live integrations depend on the current implementation and configuration.*
 
 ---
 
-## 🚀 Building, Running & Testing
+## 🧠 The intelligence behind Neon
 
-### Android App (`./gradlew`)
+### Multi-Agent Intelligence
 
-```bash
-# Optional: point to your deployed HTTPS backend (non-secret URL only)
-# Pass -PFLIGHT_BACKEND_BASE_URL=https://<your-host>
+Neon-AI is designed to move beyond single-model responses.
 
-# Run all JVM & Robolectric unit tests
-./gradlew :app:testDebugUnitTest --console=plain
+Its multi-agent architecture aims to coordinate specialized agents that can:
 
-# Build debug APK
-./gradlew :app:assembleDebug
+- Break complex tasks into smaller steps.
+- Research different parts of a problem in parallel.
+- Share relevant findings.
+- Compare results and identify conflicting information.
+- Combine findings into a final response.
+- Request user approval before sensitive actions.
+
+The goal is to make complex AI workflows more organized, efficient and reliable.
+
+### 🧬 Context and Memory
+
+Neon Memory is intended to help the platform retain useful context and preferences.
+
+The long-term vision is to provide more relevant assistance without requiring users to repeat themselves unnecessarily.
+
+### 🔎 Research and Reasoning
+
+Neon Research aims to support deeper investigation, structured analysis and evidence-based answers.
+
+Important information should be distinguished from assumptions, and uncertainty should be communicated clearly.
+
+---
+
+## 🏗️ Technology and Architecture
+
+Neon-AI uses an Android application and a Node.js backend.
+
+| Layer                       | Technology                                         |
+| --------------------------- | -------------------------------------------------- |
+| Mobile application          | Android                                            |
+| Application language        | Kotlin                                             |
+| UI framework                | Jetpack Compose                                    |
+| Backend                     | Node.js                                            |
+| AI ecosystem                | Google Gemini                                      |
+| AI integration              | Firebase AI Logic / configured Gemini integrations |
+| Source control              | Git and GitHub                                     |
+| External travel integration | Duffel, subject to configuration                   |
+
+### High-level architecture
+
+```mermaid
+flowchart TD
+    U["👤 User"] --> A["📱 Neon Android App"]
+    A --> N["🧠 Neon AI Core"]
+    N --> B["⚙️ Node.js Backend"]
+    B --> AU["🔐 Authentication & Authorization"]
+    B --> Q["📊 Shared Quota Management"]
+    B --> G["✨ Gemini / AI Integrations"]
+    N --> AG["🤖 Agent Orchestration"]
+    AG --> R["🔎 Research"]
+    AG --> C["💻 Coding"]
+    AG --> T["✈️ Travel"]
+    AG --> F["⚽ Football Kingdom"]
+    AG --> M["🎨 Muse"]
+    N --> MEM["🧬 Memory"]
 ```
 
-### Node.js 22+ Backend (`/backend`)
+*This is a conceptual overview. Actual request paths, direct AI integrations and storage responsibilities should be checked against the current source code.*
+
+---
+
+## 🎁 Neon Free Plan
+
+Neon-AI's intended Free Plan provides:
+
+**20 user-initiated tasks per user per day.**
+
+The shared allowance is designed to work across supported Neon modules rather than providing a separate allowance for each module.
+
+Key principles:
+
+- One shared daily allowance.
+- Internal agent delegation should not count as additional user tasks.
+- Tool calls and internal reasoning should not be separately charged.
+- Usage should persist across sessions and devices.
+- Users should be able to see remaining tasks and the daily reset time.
+- Platform-side failures should not unfairly consume the allowance.
+
+**Important:** Actual enforcement and availability depend on the deployed backend and verified authentication configuration.
+
+---
+
+## ✈️ Neon Travel
+
+Neon Travel aims to simplify travel discovery and booking workflows.
+
+Its intended capabilities include:
+
+- Flight discovery.
+- Passenger and itinerary handling.
+- Price and availability presentation.
+- Booking workflow validation.
+- External travel-provider integration through Duffel.
+
+Live booking requires valid provider credentials, a configured backend and successful end-to-end verification.
+
+No real booking should occur without user confirmation.
+
+---
+
+## ⚽ Football Kingdom
+
+Football Kingdom is Neon-AI's dedicated football experience.
+
+Its development direction includes:
+
+- Football information and competitions.
+- Match information and results.
+- League tables and standings.
+- Football statistics.
+- Match analysis and AI-assisted insights.
+
+Data availability and freshness depend on the configured data sources.
+
+---
+
+## 🎨 Muse — Creative Intelligence
+
+Muse represents Neon-AI's creative and multimodal direction.
+
+Its long-term vision includes bringing different creative AI experiences together, such as:
+
+- Image creation.
+- Creative writing.
+- Visual exploration.
+- Multimodal interaction.
+- AI-assisted creative workflows.
+
+Capabilities depend on supported models and configured providers.
+
+---
+
+## 🔐 Security and Privacy
+
+Security is a core engineering priority.
+
+The project aims to maintain:
+
+- Secure authentication and authorization.
+- Server-side enforcement of protected operations.
+- Secure secret management.
+- Input validation.
+- API protection and rate limiting.
+- Safe error handling.
+- Controlled access to sensitive actions.
+- Reliable quota enforcement.
+
+Do not assume that a feature is production-secure simply because it exists in the source code. Authentication, storage, integrations and deployment configuration must be independently verified.
+
+For security concerns, contact the repository maintainer privately rather than publishing sensitive vulnerability details.
+
+---
+
+## 🛠️ Getting Started
+
+### Prerequisites
+
+Before development, prepare:
+
+- Android Studio.
+- A compatible JDK.
+- Git.
+- Node.js and npm.
+- Access to the required Google/Firebase project and Gemini configuration.
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/swapnilawsptyhon/Neon-AI.git
+
+cd Neon-AI
+```
+
+### 2. Open the Android application
+
+1. Open Android Studio.
+2. Select **Open**.
+3. Choose the cloned repository.
+4. Allow Gradle synchronization to complete.
+5. Review the project's build configuration.
+
+### 3. Set up the backend
+
+Navigate to the backend directory:
 
 ```bash
 cd backend
-
-# Run full backend unit & integration test suite (no external API keys required)
-npm test
-
-# Start server locally and configure secrets via /setup vault
-npm start
-# Open http://localhost:8080/setup  (or run: npm run setup)
 ```
 
-Live external API calls (server-side Gemini intent, Duffel ticketing, Stripe Checkout, 5-AI Council, and `football-data.org`) are gated on valid server-side API keys configured in `/backend` (via `/setup` encrypted vault, mounted secret files, or host environment variables). See [`backend/README.md`](backend/README.md) for deployment and endpoint details.
+Install dependencies:
+
+```bash
+npm install
+```
+
+Configure the required environment variables using the repository's current `.env.example` and deployment documentation.
+
+Never commit real credentials or API keys.
+
+### 4. Run backend tests
+
+```bash
+node --test
+```
+
+Use the repository's documented test command if it differs.
+
+### 5. Build the Android application
+
+Use Android Studio or the Gradle wrapper:
+
+```bash
+./gradlew assembleDebug
+```
+
+On Windows:
+
+```powershell
+.\gradlew.bat assembleDebug
+```
+
+*These commands are starting points. Verify the actual module paths, scripts and prerequisites in the current repository.*
 
 ---
 
-**GitHub Repository:** https://github.com/swapnilawsptyhon/Neon-AI
+## 🧪 Testing and Quality
+
+Neon-AI development should prioritize:
+
+- Backend unit and integration testing.
+- Android unit testing.
+- Debug and release build verification.
+- Authentication and authorization tests.
+- Free Plan quota tests.
+- Multi-agent orchestration tests.
+- API security tests.
+- External integration tests using mocks or official sandbox environments.
+
+Mocked tests must never be presented as proof of live provider functionality.
+
+---
+
+## 🗺️ Development Roadmap
+
+The following roadmap describes the project's development direction, not a claim that every item is already complete.
+
+| Area             | Direction                                     |
+| ---------------- | --------------------------------------------- |
+| 🧠 Core AI       | Improve reasoning and response quality        |
+| 🤖 Agents        | More reliable autonomous workflows            |
+| 👥 Agent Council | Stronger multi-agent collaboration            |
+| 🧬 Memory        | Better context retrieval and controls         |
+| 🔎 Research      | More reliable evidence-based research         |
+| 💻 Coding        | Stronger development assistance               |
+| ✈️ Travel        | Verified end-to-end travel workflows          |
+| ⚽ Football       | Better data coverage and freshness            |
+| 🎨 Muse          | Expanded creative and multimodal capabilities |
+| 🔐 Security      | Stronger identity and server-side enforcement |
+| ⚡ Performance    | Better stability and responsiveness           |
+
+---
+
+## 🤝 Contributing
+
+Contributions should help make Neon-AI more reliable, useful and maintainable.
+
+Before contributing:
+
+1. Review the existing project structure.
+2. Understand the relevant module.
+3. Avoid unnecessary architectural changes.
+4. Test your changes.
+5. Document new configuration requirements.
+6. Never include credentials or personal data in commits.
+
+Please follow the repository's contribution and licensing requirements.
+
+---
+
+## ❓ Frequently Asked Questions
+
+**What is Neon-AI?**
+
+Neon-AI is an Android-based AI ecosystem with a Node.js backend and multiple specialized AI experiences.
+
+**Is Neon-AI only a chatbot?**
+
+No. Its vision extends to agents, research, coding, travel, football, memory and creative workflows.
+
+**Which AI technology powers Neon-AI?**
+
+The project uses Google's Gemini ecosystem and its configured integrations.
+
+**How many free tasks are available?**
+
+The intended Free Plan is 20 user-initiated tasks per day across supported modules. Actual enforcement must be verified in the deployed system.
+
+**Does Neon Travel support real bookings?**
+
+Booking functionality depends on Duffel configuration, backend readiness and live integration verification.
+
+**Does Neon-AI use Stripe?**
+
+No. Stripe has been removed from the project.
+
+**Where can I report a bug?**
+
+Use the GitHub Issues section of this repository, avoiding public disclosure of secrets or security vulnerabilities.
+
+---
+
+## 🌌 The Vision
+
+We believe the future of AI is not limited to one model or one chatbot.
+
+It is about intelligent systems that can reason, collaborate, remember useful context, create and help people accomplish meaningful tasks.
+
+Neon-AI is being built toward that future.
+
+\<p align="center">
+&#x20; \<h2>🌌 NEON-AI\</h2>
+&#x20; \<strong>One AI. Multiple worlds. Infinite possibilities.\</strong>
+&#x20; \<br/>
+&#x20; \<sub>Built with ambition. Improved with intelligence. Driven by imagination.\</sub>
+\</p>
+
+---
+
+\<p align="center">
+&#x20; \<a href="[https://github.com/swapnilawsptyhon/Neon-AI](https://github.com/swapnilawsptyhon/Neon-AI)">Explore Neon-AI on GitHub\</a>
+\</p>
