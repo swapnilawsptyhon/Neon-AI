@@ -4853,13 +4853,15 @@ test('36. First-party Google Play Billing only: third-party processors blocked b
         now: () => clockMs,
       },
       async (baseUrl) => {
-        // 1) Providers list exposes ONLY first-party google_play
+        // 1) Providers list exposes ONLY first-party neon_pay and google_play
         const providersJson = await (await fetch(`${baseUrl}/v1/billing/providers`)).json();
-        assert.equal(providersJson.defaultProvider, 'google_play');
+        assert.equal(providersJson.defaultProvider, 'neon_pay');
         assert.equal(providersJson.thirdPartyPaymentsEnabled, false);
-        assert.equal(providersJson.providers.length, 1);
-        assert.equal(providersJson.providers[0].id, 'google_play');
-        assert.equal(providersJson.providers[0].firstParty, true);
+        assert.deepEqual(
+          providersJson.providers.map((p) => p.id),
+          ['neon_pay', 'google_play']
+        );
+        assert.equal(providersJson.providers.every((p) => p.firstParty === true), true);
 
         // 2) Third-party checkout routes fail closed with 403
         const blockedSub = await fetch(`${baseUrl}/v1/billing/subscription/checkout`, {
@@ -4952,6 +4954,538 @@ test('36. First-party Google Play Billing only: third-party processors blocked b
         });
         assert.equal(okRtdn.status, 200);
         assert.equal(quotaStore.getStatus('fb_gplay_alice').tier, 'FREE');
+      }
+    );
+  } finally {
+    db.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+test('37. Neon Pay first-party closed-loop wallet: hashed vouchers, Google Play credit-pack top-up, atomic SQLite charges, idempotency, and NP1 signed receipts', async () => {
+  const { createFirebaseAuthVerifier } = await import('../src/firebaseAuth.mjs');
+  const { computeObfuscatedAccountId } = await import('../src/googlePlay.mjs');
+  const { openSqliteDb } = await import('../src/sqliteDb.mjs');
+  const {
+    createSqliteOrderStore,
+    createSqliteQuotaStore,
+    createSqliteRevocationStore,
+    createSqliteWalletStore,
+  } = await import('../src/sqliteStores.mjs');
+
+  const clockMs = TEST_NOW_MS;
+  const nowSec = Math.floor(clockMs / 1000);
+  const { privateKey: fbPriv, publicKey: fbPub } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+  });
+  const fbPubPem = fbPub.export({ type: 'spki', format: 'pem' });
+  const makeFbToken = (uid, email) => {
+    const h = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'kid-np' })).toString('base64url');
+    const p = Buffer.from(
+      JSON.stringify({
+        iss: 'https://securetoken.google.com/neon-pay-proj',
+        aud: 'neon-pay-proj',
+        sub: uid,
+        email,
+        iat: nowSec - 10,
+        auth_time: nowSec - 10,
+        exp: nowSec + 3600,
+      })
+    ).toString('base64url');
+    const sig = crypto
+      .createSign('RSA-SHA256')
+      .update(`${h}.${p}`)
+      .end()
+      .sign(fbPriv)
+      .toString('base64url');
+    return `${h}.${p}.${sig}`;
+  };
+  const aliceFbToken = makeFbToken('np_alice', 'alice@neonpay.example');
+  const aliceObfuscated = computeObfuscatedAccountId('fb_np_alice');
+
+  const verifier = createFirebaseAuthVerifier({
+    projectId: 'neon-pay-proj',
+    certsProvider: async () => ({ 'kid-np': fbPubPem }),
+    now: () => clockMs,
+  });
+
+  const { privateKey: saPriv } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const serviceAccountJson = JSON.stringify({
+    client_email: 'play-billing@neon-pay-proj.iam.gserviceaccount.com',
+    private_key: saPriv.export({ type: 'pkcs8', format: 'pem' }),
+    token_uri: 'https://oauth2.googleapis.com/token',
+  });
+
+  const gpInappFetch = async (url) => {
+    const s = String(url);
+    if (s === 'https://oauth2.googleapis.com/token') {
+      return new Response(JSON.stringify({ access_token: 'gp_inapp_oauth_tok', expires_in: 3600 }), {
+        status: 200,
+      });
+    }
+    if (s.includes('/purchases/products/neon_credits_10/tokens/')) {
+      return new Response(
+        JSON.stringify({
+          purchaseState: 0,
+          consumptionState: 0,
+          orderId: 'GPA.9999-1111-2222',
+          obfuscatedExternalAccountId: aliceObfuscated,
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-pay-e2e-'));
+  const db = openSqliteDb({ persistDir });
+  try {
+    const signingSecret = 'neon_pay_hmac_signing_secret_32_characters_long';
+    const store = createSqliteOrderStore(db, { now: () => clockMs });
+    const quotaStore = createSqliteQuotaStore(db, { dailyLimit: 20, now: () => clockMs });
+    const revocationStore = createSqliteRevocationStore(db, { now: () => clockMs });
+    const walletStore = createSqliteWalletStore(db, {
+      signingSecretProvider: () => signingSecret,
+      now: () => clockMs,
+    });
+    const npConfig = loadConfig({
+      NODE_ENV: 'production',
+      ORDER_STORE_DIR: persistDir,
+      FIREBASE_PROJECT_ID: 'neon-pay-proj',
+      AUTH_TOKEN_SECRET: signingSecret,
+      ADMIN_API_TOKEN: 'neon_pay_admin_secret_999',
+      GOOGLE_PLAY_PACKAGE_NAME: 'com.aistudio.neonai.xkqrmz',
+      GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: serviceAccountJson,
+    });
+
+    await withServer(
+      {
+        config: npConfig,
+        store,
+        quotaStore,
+        revocationStore,
+        walletStore,
+        firebaseAuthVerifier: verifier,
+        fetchImpl: gpInappFetch,
+        now: () => clockMs,
+      },
+      async (baseUrl) => {
+        // 1) Status & providers report first-party Neon Pay ready
+        const statusJson = await (await fetch(`${baseUrl}/v1/status`)).json();
+        assert.equal(statusJson.flights.neonPayConfigured, true);
+        assert.equal(statusJson.flights.defaultPaymentProvider, 'neon_pay');
+        assert.equal(statusJson.readiness.neonPayReady, true);
+        assert.equal(statusJson.readiness.subscriptionBillingReady, true);
+
+        // 2) Charging PRO subscription with $0 balance fails closed with 402
+        const poorCharge = await fetch(`${baseUrl}/v1/wallet/charge`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${aliceFbToken}`,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': 'np_sub_short_1',
+          },
+          body: JSON.stringify({ kind: 'subscription', tier: 'PRO' }),
+        });
+        assert.equal(poorCharge.status, 402);
+        const poorJson = await poorCharge.json();
+        assert.equal(poorJson.code, 'INSUFFICIENT_FUNDS');
+        assert.equal(poorJson.balanceCents, 0);
+        assert.equal(poorJson.requiredCents, 1999);
+        assert.equal(quotaStore.getStatus('fb_np_alice').tier, 'FREE');
+
+        // 3) Admin mints a voucher -> stored strictly as SHA-256 hash in SQLite (no plaintext code persisted)
+        const adminVoucher = await fetch(`${baseUrl}/v1/admin/vouchers`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer neon_pay_admin_secret_999',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            code: 'NEON-LAUNCH-1500',
+            amountCents: 1500,
+            label: 'Launch Credit',
+          }),
+        });
+        assert.equal(adminVoucher.status, 201);
+        const storedVoucherRows = db.db.prepare('SELECT code_hash, amount_cents FROM wallet_vouchers').all();
+        assert.equal(storedVoucherRows.length, 1);
+        assert.equal(storedVoucherRows[0].amount_cents, 1500);
+        assert.notEqual(storedVoucherRows[0].code_hash, 'NEON-LAUNCH-1500');
+        assert.equal(storedVoucherRows[0].code_hash.length, 64);
+
+        // 4) Alice redeems voucher once -> balance becomes $15.00; replay returns 409
+        const redeem1 = await fetch(`${baseUrl}/v1/wallet/redeem`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${aliceFbToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: 'neon-launch-1500' }),
+        });
+        assert.equal(redeem1.status, 200);
+        assert.equal((await redeem1.json()).balanceCents, 1500);
+
+        const redeemReplay = await fetch(`${baseUrl}/v1/wallet/redeem`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${aliceFbToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: 'NEON-LAUNCH-1500' }),
+        });
+        assert.equal(redeemReplay.status, 409);
+        assert.equal((await redeemReplay.json()).code, 'VOUCHER_ALREADY_REDEEMED');
+
+        // 5) Alice verifies $10.00 Google Play INAPP credit pack -> balance becomes $25.00; replay blocked with 409
+        const topUpToken = 'gp_inapp_pack_token_alice_001';
+        const topUp1 = await fetch(`${baseUrl}/v1/wallet/topup/google-play`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${aliceFbToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            purchaseToken: topUpToken,
+            productId: 'neon_credits_10',
+            packageName: 'com.aistudio.neonai.xkqrmz',
+          }),
+        });
+        assert.equal(topUp1.status, 200);
+        const topUpJson = await topUp1.json();
+        assert.equal(topUpJson.amountCents, 1000);
+        assert.equal(topUpJson.balanceCents, 2500);
+        assert.ok(topUpJson.receipt.startsWith('NP1.'));
+
+        const topUpReplay = await fetch(`${baseUrl}/v1/wallet/topup/google-play`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${aliceFbToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            purchaseToken: topUpToken,
+            productId: 'neon_credits_10',
+            packageName: 'com.aistudio.neonai.xkqrmz',
+          }),
+        });
+        assert.equal(topUpReplay.status, 409);
+        assert.equal((await topUpReplay.json()).code, 'TOPUP_ALREADY_CREDITED');
+
+        // 6) Alice buys PRO ($19.99) via Neon Pay with Idempotency-Key -> balance $5.01, PRO active, signed NP1 receipt
+        const subCharge1 = await fetch(`${baseUrl}/v1/wallet/charge`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${aliceFbToken}`,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': 'np_pro_purchase_alice_01',
+          },
+          body: JSON.stringify({ kind: 'subscription', tier: 'PRO' }),
+        });
+        assert.equal(subCharge1.status, 200);
+        const subJson1 = await subCharge1.json();
+        assert.equal(subJson1.provider, 'neon_pay');
+        assert.equal(subJson1.tier, 'PRO');
+        assert.equal(subJson1.balanceCents, 501);
+        assert.equal(subJson1.replayed, false);
+        assert.ok(subJson1.receipt.startsWith('NP1.'));
+        assert.equal(quotaStore.getStatus('fb_np_alice').tier, 'PRO');
+
+        // Idempotent retry returns exact same receipt without double-charging
+        const subChargeRetry = await fetch(`${baseUrl}/v1/wallet/charge`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${aliceFbToken}`,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': 'np_pro_purchase_alice_01',
+          },
+          body: JSON.stringify({ kind: 'subscription', tier: 'PRO' }),
+        });
+        assert.equal(subChargeRetry.status, 200);
+        const retryJson = await subChargeRetry.json();
+        assert.equal(retryJson.replayed, true);
+        assert.equal(retryJson.balanceCents, 501);
+        assert.equal(retryJson.receipt, subJson1.receipt);
+
+        // 7) Verify GET /v1/wallet lists ledger entries & store order charge deducts $5.00 cleanly
+        const ordCharge = await fetch(`${baseUrl}/v1/wallet/charge`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${aliceFbToken}`,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': 'np_bag_alice_01',
+          },
+          body: JSON.stringify({ kind: 'order', amountCents: 500, description: 'Prompt Lab Pack' }),
+        });
+        assert.equal(ordCharge.status, 200);
+        assert.equal((await ordCharge.json()).balanceCents, 1);
+
+        const walletGet = await fetch(`${baseUrl}/v1/wallet`, {
+          headers: { Authorization: `Bearer ${aliceFbToken}` },
+        });
+        assert.equal(walletGet.status, 200);
+        const walletJson = await walletGet.json();
+        assert.equal(walletJson.balanceCents, 1);
+        assert.equal(walletJson.transactions.length, 4);
+      }
+    );
+  } finally {
+    db.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+test('38. Zero-credential Neon Pay mode: no external API keys, /setup top-up approvals, setup vouchers, and atomic P2P Wallet ID transfers', async () => {
+  const { createFirebaseAuthVerifier } = await import('../src/firebaseAuth.mjs');
+  const { createSecretStore } = await import('../src/secretStore.mjs');
+  const { openSqliteDb } = await import('../src/sqliteDb.mjs');
+  const {
+    createSqliteOrderStore,
+    createSqliteQuotaStore,
+    createSqliteRevocationStore,
+    createSqliteWalletStore,
+  } = await import('../src/sqliteStores.mjs');
+
+  const clockMs = TEST_NOW_MS;
+  const nowSec = Math.floor(clockMs / 1000);
+  const { privateKey: fbPriv, publicKey: fbPub } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+  });
+  const fbPubPem = fbPub.export({ type: 'spki', format: 'pem' });
+  const makeFbToken = (uid, email) => {
+    const h = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'kid-np-zero' })).toString('base64url');
+    const p = Buffer.from(
+      JSON.stringify({
+        iss: 'https://securetoken.google.com/neon-zero-cred',
+        aud: 'neon-zero-cred',
+        sub: uid,
+        email,
+        iat: nowSec - 10,
+        auth_time: nowSec - 10,
+        exp: nowSec + 3600,
+      })
+    ).toString('base64url');
+    const sig = crypto
+      .createSign('RSA-SHA256')
+      .update(`${h}.${p}`)
+      .end()
+      .sign(fbPriv)
+      .toString('base64url');
+    return `${h}.${p}.${sig}`;
+  };
+  const aliceToken = makeFbToken('zero_alice', 'alice@zero.example');
+  const bobToken = makeFbToken('zero_bob', 'bob@zero.example');
+
+  const verifier = createFirebaseAuthVerifier({
+    projectId: 'neon-zero-cred',
+    certsProvider: async () => ({ 'kid-np-zero': fbPubPem }),
+    now: () => clockMs,
+  });
+
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-zero-cred-'));
+  const vaultDir = path.join(persistDir, 'vault');
+  const db = openSqliteDb({ persistDir });
+  try {
+    const signingSecret = 'zero_cred_hmac_secret_at_least_32_chars_long';
+    const secretStore = createSecretStore({
+      vaultDir,
+      baseEnv: {
+        NODE_ENV: 'production',
+        ORDER_STORE_DIR: persistDir,
+        FIREBASE_PROJECT_ID: 'neon-zero-cred',
+        AUTH_TOKEN_SECRET: signingSecret,
+        VAULT_BOOTSTRAP_TOKEN: 'zero_cred_bootstrap_tok_123456',
+      },
+      now: () => clockMs,
+    });
+    const store = createSqliteOrderStore(db, { now: () => clockMs });
+    const quotaStore = createSqliteQuotaStore(db, { dailyLimit: 20, now: () => clockMs });
+    const revocationStore = createSqliteRevocationStore(db, { now: () => clockMs });
+    const walletStore = createSqliteWalletStore(db, {
+      signingSecretProvider: () => signingSecret,
+      now: () => clockMs,
+    });
+    // Note: NO Google Play, Stripe, PayPal, or Duffel credentials supplied
+    const zeroConfig = loadConfig({
+      NODE_ENV: 'production',
+      ORDER_STORE_DIR: persistDir,
+      FIREBASE_PROJECT_ID: 'neon-zero-cred',
+      AUTH_TOKEN_SECRET: signingSecret,
+      SETUP_VAULT_DIR: vaultDir,
+      VAULT_BOOTSTRAP_TOKEN: 'zero_cred_bootstrap_tok_123456',
+    });
+
+    await withServer(
+      {
+        config: zeroConfig,
+        secretStore,
+        store,
+        quotaStore,
+        revocationStore,
+        walletStore,
+        firebaseAuthVerifier: verifier,
+        now: () => clockMs,
+      },
+      async (baseUrl) => {
+        // 1) Status & /v1/billing/providers advertise ONLY neon_pay with zero credentials needed
+        const statusJson = await (await fetch(`${baseUrl}/v1/status`)).json();
+        assert.equal(statusJson.flights.neonPayConfigured, true);
+        assert.equal(statusJson.flights.neonPayRequiresCredentials, false);
+        assert.equal(statusJson.flights.googlePlayConfigured, false);
+        assert.equal(statusJson.readiness.credentialsRequired, false);
+
+        const providersJson = await (await fetch(`${baseUrl}/v1/billing/providers`)).json();
+        assert.equal(providersJson.defaultProvider, 'neon_pay');
+        assert.deepEqual(
+          providersJson.providers.map((p) => p.id),
+          ['neon_pay']
+        );
+        assert.equal(providersJson.providers[0].requiresCredentials, false);
+        assert.deepEqual(providersJson.providers[0].fundingModes, ['topup_request', 'voucher', 'p2p_transfer']);
+
+        // 2) Claim local vault passphrase -> receive setup session token (no external payment API keys)
+        const claimRes = await fetch(`${baseUrl}/api/setup/claim`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-setup-bootstrap-token': 'zero_cred_bootstrap_tok_123456',
+          },
+          body: JSON.stringify({ passphrase: 'ZeroCredentialOwnerVaultPass99!' }),
+        });
+        assert.equal(claimRes.status, 201);
+        const claimJson = await claimRes.json();
+        assert.ok(claimJson.token);
+        const setupHeaders = {
+          Authorization: `Bearer ${claimJson.token}`,
+          'Content-Type': 'application/json',
+        };
+
+        // 3) Alice & Bob fetch their Wallet IDs (acct_...)
+        const aliceWallet0 = await (
+          await fetch(`${baseUrl}/v1/wallet`, { headers: { Authorization: `Bearer ${aliceToken}` } })
+        ).json();
+        const bobWallet0 = await (
+          await fetch(`${baseUrl}/v1/wallet`, { headers: { Authorization: `Bearer ${bobToken}` } })
+        ).json();
+        assert.ok(aliceWallet0.accountKey.startsWith('acct_'));
+        assert.ok(bobWallet0.accountKey.startsWith('acct_'));
+        assert.notEqual(aliceWallet0.accountKey, bobWallet0.accountKey);
+
+        // 4) Alice creates top-up requests (6th pending request blocked with 429)
+        const createdReqIds = [];
+        for (let i = 0; i < 5; i++) {
+          const reqRes = await fetch(`${baseUrl}/v1/wallet/requests`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ amountCents: i === 0 ? 2500 : 1000, note: `Top-up #${i + 1}` }),
+          });
+          assert.equal(reqRes.status, 201);
+          const reqJson = await reqRes.json();
+          assert.ok(reqJson.request.referenceCode.startsWith('NPR-'));
+          createdReqIds.push(reqJson.request.requestId);
+        }
+        const cappedReq = await fetch(`${baseUrl}/v1/wallet/requests`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ amountCents: 1000 }),
+        });
+        assert.equal(cappedReq.status, 429);
+
+        // 5) Owner inspects pending requests via /api/setup/wallet, approves #1 ($25) and declines #2
+        const setupWallet = await (
+          await fetch(`${baseUrl}/api/setup/wallet`, { headers: { Authorization: setupHeaders.Authorization } })
+        ).json();
+        assert.equal(setupWallet.pendingRequests.length, 5);
+
+        const approveRes = await fetch(`${baseUrl}/api/setup/wallet/requests/resolve`, {
+          method: 'POST',
+          headers: setupHeaders,
+          body: JSON.stringify({ requestId: createdReqIds[0], approve: true }),
+        });
+        assert.equal(approveRes.status, 200);
+        const approveJson = await approveRes.json();
+        assert.equal(approveJson.status, 'APPROVED');
+        assert.equal(approveJson.balanceCents, 2500);
+
+        const replayApprove = await fetch(`${baseUrl}/api/setup/wallet/requests/resolve`, {
+          method: 'POST',
+          headers: setupHeaders,
+          body: JSON.stringify({ requestId: createdReqIds[0], approve: true }),
+        });
+        assert.equal(replayApprove.status, 409);
+
+        const declineRes = await fetch(`${baseUrl}/api/setup/wallet/requests/resolve`, {
+          method: 'POST',
+          headers: setupHeaders,
+          body: JSON.stringify({ requestId: createdReqIds[1], approve: false }),
+        });
+        assert.equal(declineRes.status, 200);
+        assert.equal((await declineRes.json()).status, 'DECLINED');
+
+        // 6) Owner mints a voucher from /setup without needing any admin env var
+        const setupVoucher = await fetch(`${baseUrl}/api/setup/vouchers`, {
+          method: 'POST',
+          headers: setupHeaders,
+          body: JSON.stringify({ code: 'ZERO-CRED-1000', amountCents: 1000, label: 'Console Gift' }),
+        });
+        assert.equal(setupVoucher.status, 201);
+
+        // 7) Alice sends $10.00 to Bob using Bob's acct_... Wallet ID (no double-hashing, atomic + idempotent)
+        const selfXfer = await fetch(`${baseUrl}/v1/wallet/transfer`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ recipientAccountId: aliceWallet0.accountKey, amountCents: 500 }),
+        });
+        assert.equal(selfXfer.status, 400);
+
+        const overXfer = await fetch(`${baseUrl}/v1/wallet/transfer`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ recipientAccountId: bobWallet0.accountKey, amountCents: 9900 }),
+        });
+        assert.equal(overXfer.status, 402);
+
+        const xfer1 = await fetch(`${baseUrl}/v1/wallet/transfer`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${aliceToken}`,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': 'p2p_alice_bob_01',
+          },
+          body: JSON.stringify({ recipientAccountId: bobWallet0.accountKey, amountCents: 1000, note: 'Coffee' }),
+        });
+        assert.equal(xfer1.status, 200);
+        const xferJson = await xfer1.json();
+        assert.equal(xferJson.balanceCents, 1500);
+        assert.equal(xferJson.recipientAccountKey, bobWallet0.accountKey);
+        assert.ok(xferJson.transaction.receipt.startsWith('NP1.'));
+
+        const xferReplay = await fetch(`${baseUrl}/v1/wallet/transfer`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${aliceToken}`,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': 'p2p_alice_bob_01',
+          },
+          body: JSON.stringify({ recipientAccountId: bobWallet0.accountKey, amountCents: 1000 }),
+        });
+        assert.equal(xferReplay.status, 200);
+        assert.equal((await xferReplay.json()).replayed, true);
+
+        const bobWalletAfter = await (
+          await fetch(`${baseUrl}/v1/wallet`, { headers: { Authorization: `Bearer ${bobToken}` } })
+        ).json();
+        assert.equal(bobWalletAfter.balanceCents, 1000);
+
+        // 8) Alice redeems setup-minted voucher ($15 + $10 = $25) and activates PRO ($19.99)
+        const redeemSetupVoucher = await fetch(`${baseUrl}/v1/wallet/redeem`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: 'ZERO-CRED-1000' }),
+        });
+        assert.equal(redeemSetupVoucher.status, 200);
+        assert.equal((await redeemSetupVoucher.json()).balanceCents, 2500);
+
+        const proSub = await fetch(`${baseUrl}/v1/wallet/charge`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${aliceToken}`,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': 'zero_cred_pro_01',
+          },
+          body: JSON.stringify({ kind: 'subscription', tier: 'PRO' }),
+        });
+        assert.equal(proSub.status, 200);
+        assert.equal((await proSub.json()).balanceCents, 501);
+        assert.equal(quotaStore.getStatus('fb_zero_alice').tier, 'PRO');
       }
     );
   } finally {

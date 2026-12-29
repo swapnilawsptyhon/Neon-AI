@@ -33,6 +33,13 @@ import com.example.auth.NeonAuthState
 import com.example.auth.NeonAuthUser
 import com.example.commerce.CardValidationResult
 import com.example.commerce.CardValidator
+import com.example.commerce.NeonPayChargeOutcome
+import com.example.commerce.NeonPayClient
+import com.example.commerce.NeonPayRedeemOutcome
+import com.example.commerce.NeonPayRequestTopUpOutcome
+import com.example.commerce.NeonPayTransferOutcome
+import com.example.commerce.NeonPayWalletOutcome
+import com.example.commerce.NeonPayWalletUiState
 import com.example.commerce.SubscriptionBillingClient
 import com.example.commerce.SubscriptionCheckoutOutcome
 import com.example.commerce.SubscriptionCheckoutSession
@@ -160,12 +167,24 @@ class NeonViewModel(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
         authTokenProvider = { backendConnectionManager.currentAuthToken() }
     )
+    val neonPayClient: NeonPayClient = NeonPayClient(
+        baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
+        authTokenProvider = { backendConnectionManager.currentAuthToken() }
+    )
+    private val _neonPayWalletState = MutableStateFlow<NeonPayWalletUiState>(NeonPayWalletUiState.SignedOut)
+    val neonPayWalletState: StateFlow<NeonPayWalletUiState> = _neonPayWalletState.asStateFlow()
+
     val authSessionCoordinator: NeonAuthSessionCoordinator = NeonAuthSessionCoordinator(
         backendConnectionManager = backendConnectionManager,
         sessionExchangeClient = sessionExchangeClient,
-        onBackendSessionUpdated = {
+        onBackendSessionUpdated = { acct ->
             val state = this@NeonViewModel.quotaDelegate.syncFromServer()
             syncQuotaMirrors(state)
+            if (acct.isNullOrBlank()) {
+                _neonPayWalletState.value = NeonPayWalletUiState.SignedOut
+            } else {
+                refreshNeonPayWallet()
+            }
         }
     )
 
@@ -686,6 +705,230 @@ class NeonViewModel(
                         onComplete(outcome.verified, msg)
                     }
                     is com.example.commerce.GooglePlayVerifyOutcome.Error -> {
+                        onComplete(false, outcome.message)
+                    }
+                }
+            } finally {
+                _subscriptionCheckoutBusy.value = false
+            }
+        }
+    }
+
+    fun refreshNeonPayWallet() {
+        val signedIn = authState.value as? NeonAuthState.SignedIn
+        if (signedIn == null || !signedIn.hasBackendSession || !neonPayClient.isConfigured) {
+            _neonPayWalletState.value = NeonPayWalletUiState.SignedOut
+            return
+        }
+        viewModelScope.launch {
+            if (_neonPayWalletState.value !is NeonPayWalletUiState.Ready) {
+                _neonPayWalletState.value = NeonPayWalletUiState.Loading
+            }
+            when (val outcome = neonPayClient.getWallet()) {
+                is NeonPayWalletOutcome.Success -> {
+                    _neonPayWalletState.value = NeonPayWalletUiState.Ready(outcome.snapshot)
+                }
+                is NeonPayWalletOutcome.Error -> {
+                    _neonPayWalletState.value = NeonPayWalletUiState.Error(outcome.message, outcome.statusCode)
+                }
+            }
+        }
+    }
+
+    fun redeemNeonPayVoucher(
+        code: String,
+        onComplete: (ok: Boolean, message: String) -> Unit
+    ) {
+        viewModelScope.launch {
+            _subscriptionCheckoutBusy.value = true
+            try {
+                when (val outcome = neonPayClient.redeemVoucher(code)) {
+                    is NeonPayRedeemOutcome.Success -> {
+                        refreshNeonPayWallet()
+                        val amountText = String.format(Locale.US, "$%.2f", outcome.amountCents / 100.0)
+                        val balText = String.format(Locale.US, "$%.2f", outcome.balanceCents / 100.0)
+                        onComplete(true, "Credited $amountText to Neon Pay (Balance: $balText)")
+                    }
+                    is NeonPayRedeemOutcome.Error -> {
+                        onComplete(false, outcome.message)
+                    }
+                }
+            } finally {
+                _subscriptionCheckoutBusy.value = false
+            }
+        }
+    }
+
+    fun verifyGooglePlayCreditPackTopUp(
+        purchaseToken: String,
+        productId: String,
+        packageName: String,
+        onComplete: (shouldConsume: Boolean, message: String) -> Unit
+    ) {
+        viewModelScope.launch {
+            _subscriptionCheckoutBusy.value = true
+            try {
+                when (val outcome = neonPayClient.verifyGooglePlayTopUp(purchaseToken, productId, packageName)) {
+                    is NeonPayRedeemOutcome.Success -> {
+                        refreshNeonPayWallet()
+                        val amountText = String.format(Locale.US, "$%.2f", outcome.amountCents / 100.0)
+                        val balText = String.format(Locale.US, "$%.2f", outcome.balanceCents / 100.0)
+                        onComplete(true, "Top-up verified: added $amountText to Neon Pay (Balance: $balText)")
+                    }
+                    is NeonPayRedeemOutcome.Error -> {
+                        onComplete(false, outcome.message)
+                    }
+                }
+            } finally {
+                _subscriptionCheckoutBusy.value = false
+            }
+        }
+    }
+
+    fun requestNeonPayTopUp(
+        amountCents: Int,
+        note: String = "",
+        onComplete: (ok: Boolean, message: String) -> Unit
+    ) {
+        if (_subscriptionCheckoutBusy.value) return
+        viewModelScope.launch {
+            _subscriptionCheckoutBusy.value = true
+            try {
+                when (val outcome = neonPayClient.requestTopUp(amountCents, note)) {
+                    is NeonPayRequestTopUpOutcome.Success -> {
+                        refreshNeonPayWallet()
+                        val amountText = String.format(Locale.US, "$%.2f", outcome.request.amountCents / 100.0)
+                        onComplete(
+                            true,
+                            "Requested $amountText top-up (${outcome.request.referenceCode}). Approve in backend /setup Console."
+                        )
+                    }
+                    is NeonPayRequestTopUpOutcome.Error -> {
+                        onComplete(false, outcome.message)
+                    }
+                }
+            } finally {
+                _subscriptionCheckoutBusy.value = false
+            }
+        }
+    }
+
+    fun transferNeonPayCredits(
+        recipientAccountId: String,
+        amountCents: Int,
+        note: String = "",
+        onComplete: (ok: Boolean, message: String) -> Unit
+    ) {
+        if (_subscriptionCheckoutBusy.value) return
+        viewModelScope.launch {
+            _subscriptionCheckoutBusy.value = true
+            try {
+                when (val outcome = neonPayClient.transferCredits(recipientAccountId, amountCents, note)) {
+                    is NeonPayTransferOutcome.Success -> {
+                        refreshNeonPayWallet()
+                        val amountText = String.format(Locale.US, "$%.2f", outcome.transaction.amountCents / 100.0)
+                        val balText = String.format(Locale.US, "$%.2f", outcome.balanceCents / 100.0)
+                        onComplete(
+                            true,
+                            "Sent $amountText to ${outcome.recipientAccountKey} (Balance: $balText)"
+                        )
+                    }
+                    is NeonPayTransferOutcome.InsufficientFunds -> {
+                        refreshNeonPayWallet()
+                        onComplete(false, outcome.message)
+                    }
+                    is NeonPayTransferOutcome.Error -> {
+                        onComplete(false, outcome.message)
+                    }
+                }
+            } finally {
+                _subscriptionCheckoutBusy.value = false
+            }
+        }
+    }
+
+    fun paySubscriptionWithNeonPay(
+        tier: NeonMembershipTier,
+        onComplete: (ok: Boolean, message: String) -> Unit
+    ) {
+        if (_subscriptionCheckoutBusy.value) return
+        viewModelScope.launch {
+            _subscriptionCheckoutBusy.value = true
+            try {
+                when (val outcome = neonPayClient.chargeSubscription(tier)) {
+                    is NeonPayChargeOutcome.Success -> {
+                        val granted = outcome.grantedTier ?: tier
+                        _membershipTier.value = granted
+                        quotaDelegate.syncFromServer()
+                        refreshNeonPayWallet()
+                        val receipt = NeonOrderReceipt(
+                            orderId = outcome.transaction.txId.uppercase(Locale.US),
+                            itemsSummary = "${outcome.transaction.description.ifBlank { "Neon AI ${granted.name} Plan" }} • ${outcome.receipt.take(24)}",
+                            totalCents = outcome.transaction.amountCents,
+                            cardNetwork = "Neon Pay",
+                            maskedLast4 = outcome.transaction.txId.takeLast(6).uppercase(Locale.US),
+                            binPrefix = "NP1",
+                            timestamp = currentTimestamp(),
+                            isLiveVerified = true
+                        )
+                        _orderReceipts.value = listOf(receipt) + _orderReceipts.value.take(19)
+                        val balText = String.format(Locale.US, "$%.2f", outcome.balanceCents / 100.0)
+                        onComplete(true, "${granted.name} plan activated with Neon Pay! Balance: $balText")
+                    }
+                    is NeonPayChargeOutcome.InsufficientFunds -> {
+                        refreshNeonPayWallet()
+                        onComplete(false, outcome.message)
+                    }
+                    is NeonPayChargeOutcome.Error -> {
+                        onComplete(false, outcome.message)
+                    }
+                }
+            } finally {
+                _subscriptionCheckoutBusy.value = false
+            }
+        }
+    }
+
+    fun completeBagCheckoutWithNeonPay(
+        onComplete: (ok: Boolean, message: String) -> Unit
+    ) {
+        val currentCart = _cartItems.value
+        if (currentCart.isEmpty() || _subscriptionCheckoutBusy.value) {
+            onComplete(false, "Your Neon Bag is empty.")
+            return
+        }
+        val totalCents = currentCart.sumOf { it.product.priceCents * it.quantity }
+        val itemsSummary = currentCart.joinToString(", ") { "${it.quantity}x ${it.product.name}" }
+        val idempotencyKey = "np_bag_${UUID.randomUUID().toString().take(12)}"
+        viewModelScope.launch {
+            _subscriptionCheckoutBusy.value = true
+            try {
+                when (val outcome = neonPayClient.chargeOrder(totalCents, itemsSummary, idempotencyKey)) {
+                    is NeonPayChargeOutcome.Success -> {
+                        val generatedTickets = buildDemoFlightTickets(currentCart, "Neon Pay Member")
+                        val receipt = NeonOrderReceipt(
+                            orderId = outcome.transaction.txId.uppercase(Locale.US),
+                            itemsSummary = "$itemsSummary • ${outcome.receipt.take(24)}",
+                            totalCents = outcome.transaction.amountCents,
+                            cardNetwork = "Neon Pay",
+                            maskedLast4 = outcome.transaction.txId.takeLast(6).uppercase(Locale.US),
+                            binPrefix = "NP1",
+                            timestamp = currentTimestamp(),
+                            flightTickets = generatedTickets,
+                            isLiveVerified = true
+                        )
+                        _orderReceipts.value = listOf(receipt) + _orderReceipts.value.take(19)
+                        _cartItems.value = emptyList()
+                        _isCheckoutOpen.value = false
+                        refreshNeonPayWallet()
+                        val balText = String.format(Locale.US, "$%.2f", outcome.balanceCents / 100.0)
+                        onComplete(true, "Paid via Neon Pay! Receipt ${outcome.transaction.txId} (Balance: $balText)")
+                    }
+                    is NeonPayChargeOutcome.InsufficientFunds -> {
+                        refreshNeonPayWallet()
+                        onComplete(false, outcome.message)
+                    }
+                    is NeonPayChargeOutcome.Error -> {
                         onComplete(false, outcome.message)
                     }
                 }
@@ -1942,7 +2185,7 @@ class NeonViewModel(
         val generatedTickets = buildDemoFlightTickets(currentCart, cardholderName)
 
         // Paid membership tiers (PRO / ULTRA) are NEVER granted by offline/demo checkout.
-        // Entitlements only change after server-side payment verification via Stripe webhooks
+        // Entitlements only change after server-side Neon Pay or Google Play Billing verification
         // and syncing with /v1/quota.
         val receipt = NeonOrderReceipt(
             orderId = "DEMO-${UUID.randomUUID().toString().take(6).uppercase()}",

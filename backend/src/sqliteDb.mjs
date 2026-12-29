@@ -52,6 +52,51 @@ CREATE TABLE IF NOT EXISTS revoked_jtis (
   expires_at_sec INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_revoked_jtis_exp ON revoked_jtis(expires_at_sec);
+
+CREATE TABLE IF NOT EXISTS wallet_accounts (
+  subject_key TEXT PRIMARY KEY,
+  balance_cents INTEGER NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'USD',
+  updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wallet_transactions (
+  tx_id TEXT PRIMARY KEY,
+  idempotency_key TEXT NOT NULL DEFAULT '',
+  subject_key TEXT NOT NULL,
+  tx_type TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  balance_after_cents INTEGER NOT NULL,
+  description TEXT NOT NULL,
+  receipt_sig TEXT NOT NULL,
+  created_at_iso TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wallet_tx_idem
+  ON wallet_transactions(subject_key, idempotency_key)
+  WHERE idempotency_key <> '';
+CREATE INDEX IF NOT EXISTS idx_wallet_tx_subject ON wallet_transactions(subject_key, created_at_iso DESC);
+
+CREATE TABLE IF NOT EXISTS wallet_vouchers (
+  code_hash TEXT PRIMARY KEY,
+  amount_cents INTEGER NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  created_at_iso TEXT NOT NULL,
+  redeemed_by TEXT NOT NULL DEFAULT '',
+  redeemed_at_iso TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS wallet_funding_requests (
+  request_id TEXT PRIMARY KEY,
+  subject_key TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  reference_code TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'PENDING',
+  created_at_iso TEXT NOT NULL,
+  resolved_at_iso TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_wallet_req_subject ON wallet_funding_requests(subject_key, created_at_iso DESC);
+CREATE INDEX IF NOT EXISTS idx_wallet_req_status ON wallet_funding_requests(status, created_at_iso DESC);
 `;
 
 /**
@@ -88,7 +133,30 @@ export function openSqliteDb({ persistDir = '', filename = 'neon-ai.db' } = {}) 
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA_SQL);
 
+  let txDepth = 0;
+
   function withTransaction(fn) {
+    if (txDepth > 0) {
+      const spName = `sp_${txDepth}`;
+      txDepth += 1;
+      db.exec(`SAVEPOINT ${spName};`);
+      try {
+        const result = fn(db);
+        db.exec(`RELEASE SAVEPOINT ${spName};`);
+        return result;
+      } catch (err) {
+        try {
+          db.exec(`ROLLBACK TO SAVEPOINT ${spName};`);
+          db.exec(`RELEASE SAVEPOINT ${spName};`);
+        } catch {
+          // Ignore rollback errors if connection already reset
+        }
+        throw err;
+      } finally {
+        txDepth -= 1;
+      }
+    }
+    txDepth += 1;
     db.exec('BEGIN IMMEDIATE;');
     try {
       const result = fn(db);
@@ -101,6 +169,8 @@ export function openSqliteDb({ persistDir = '', filename = 'neon-ai.db' } = {}) 
         // Ignore rollback errors if connection already reset
       }
       throw err;
+    } finally {
+      txDepth -= 1;
     }
   }
 

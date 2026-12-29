@@ -233,6 +233,7 @@ fun NeonAiApp(
     val hasBackendSessionToken by viewModel.hasBackendSessionToken.collectAsStateWithLifecycle()
     val authState by viewModel.authState.collectAsStateWithLifecycle()
     val subscriptionCheckoutBusy by viewModel.subscriptionCheckoutBusy.collectAsStateWithLifecycle()
+    val neonPayWalletState by viewModel.neonPayWalletState.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -263,30 +264,13 @@ fun NeonAiApp(
                     scope.launch { snackbarHostState.showSnackbar(message) }
                 }
             },
-            onUserMessage = { msg ->
-                scope.launch { snackbarHostState.showSnackbar(msg) }
-            }
-        )
-    }
-    val playBillingState by playBillingManager.uiState.collectAsStateWithLifecycle()
-
-    DisposableEffect(playBillingManager) {
-        playBillingManager.startConnection()
-        onDispose { playBillingManager.endConnection() }
-    }
-
-    val playBillingManager = remember(context, backendStatusState) {
-        val connectedFlights = (backendStatusState as? com.example.net.BackendStatusUiState.Connected)?.snapshot?.flights
-        com.example.commerce.GooglePlayBillingManager(
-            context = context,
-            proProductIdProvider = { connectedFlights?.googlePlayProductPro ?: com.example.commerce.GooglePlayBillingManager.DEFAULT_PRO_PRODUCT_ID },
-            ultraProductIdProvider = { connectedFlights?.googlePlayProductUltra ?: com.example.commerce.GooglePlayBillingManager.DEFAULT_ULTRA_PRODUCT_ID },
-            onPurchaseReadyForVerification = { purchase, onFinished ->
-                viewModel.verifyGooglePlayPurchase(
+            onCreditPackPurchaseReady = { purchase, productId, onFinished ->
+                viewModel.verifyGooglePlayCreditPackTopUp(
                     purchaseToken = purchase.purchaseToken,
+                    productId = productId,
                     packageName = context.packageName
-                ) { shouldAcknowledge, message ->
-                    onFinished(shouldAcknowledge)
+                ) { shouldConsume, message ->
+                    onFinished(shouldConsume)
                     scope.launch { snackbarHostState.showSnackbar(message) }
                 }
             },
@@ -620,6 +604,17 @@ fun NeonAiApp(
                                 hasBackendSession = authState is com.example.auth.NeonAuthState.SignedIn &&
                                     (authState as com.example.auth.NeonAuthState.SignedIn).hasBackendSession,
                                 isStartingSubscription = subscriptionCheckoutBusy,
+                                neonPayWalletState = neonPayWalletState,
+                                onPayWithNeonPaySubscription = { tier ->
+                                    viewModel.paySubscriptionWithNeonPay(tier) { _, message ->
+                                        scope.launch { snackbarHostState.showSnackbar(message) }
+                                    }
+                                },
+                                onCompleteNeonPayCheckout = {
+                                    viewModel.completeBagCheckoutWithNeonPay { _, message ->
+                                        scope.launch { snackbarHostState.showSnackbar(message) }
+                                    }
+                                },
                                 playBillingState = playBillingState,
                                 onLaunchGooglePlaySubscription = { tier ->
                                     val activity = context as? android.app.Activity
@@ -640,7 +635,7 @@ fun NeonAiApp(
                                 onRestoreGooglePlayPurchases = {
                                     playBillingManager.restoreActiveSubscriptions()
                                     scope.launch {
-                                        snackbarHostState.showSnackbar("Checking Google Play for active subscriptions...")
+                                        snackbarHostState.showSnackbar("Checking Google Play for purchases...")
                                     }
                                 },
                                 onOpenAccountSettings = {
@@ -662,6 +657,47 @@ fun NeonAiApp(
                                     scope.launch {
                                         snackbarHostState.showSnackbar(msg)
                                     }
+                                },
+                                neonPayWalletState = neonPayWalletState,
+                                hasBackendSession = authState is com.example.auth.NeonAuthState.SignedIn &&
+                                    (authState as com.example.auth.NeonAuthState.SignedIn).hasBackendSession,
+                                isBusy = subscriptionCheckoutBusy,
+                                playCreditPacks = (playBillingState as? com.example.commerce.PlayBillingUiState.Ready)?.creditPacks.orEmpty(),
+                                onRefreshNeonPayWallet = viewModel::refreshNeonPayWallet,
+                                onRedeemNeonPayVoucher = { code ->
+                                    viewModel.redeemNeonPayVoucher(code) { _, msg ->
+                                        scope.launch { snackbarHostState.showSnackbar(msg) }
+                                    }
+                                },
+                                onRequestNeonPayTopUp = { amountCents, note ->
+                                    viewModel.requestNeonPayTopUp(amountCents, note) { _, msg ->
+                                        scope.launch { snackbarHostState.showSnackbar(msg) }
+                                    }
+                                },
+                                onTransferNeonPayCredits = { recipient, amountCents, note ->
+                                    viewModel.transferNeonPayCredits(recipient, amountCents, note) { _, msg ->
+                                        scope.launch { snackbarHostState.showSnackbar(msg) }
+                                    }
+                                },
+                                onLaunchGooglePlayCreditPack = { productId ->
+                                    val activity = context as? android.app.Activity
+                                    val signedInUid = (authState as? com.example.auth.NeonAuthState.SignedIn)?.user?.uid.orEmpty()
+                                    val signedInAccount = if (signedInUid.isNotEmpty()) "fb_$signedInUid".take(128) else ""
+                                    if (activity == null || signedInAccount.isEmpty()) {
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("Sign in with Google first to top up via Google Play.")
+                                        }
+                                    } else {
+                                        playBillingManager.launchCreditPackPurchase(
+                                            activity = activity,
+                                            productId = productId,
+                                            accountId = signedInAccount
+                                        )
+                                    }
+                                },
+                                onOpenAccountSettings = {
+                                    controlsInitialSection = ControlsSection.BACKEND
+                                    isControlsHubOpen = true
                                 },
                                 modifier = Modifier.weight(1f)
                             )

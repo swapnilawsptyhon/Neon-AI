@@ -582,7 +582,7 @@ fun LiveFlightBookingCard(
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Text(
-                    text = "Enter the traveler’s details, then review and confirm payment on Stripe.",
+                    text = "Enter the traveler’s details, then review and continue to verified flight checkout.",
                     color = MistSlate,
                     style = MaterialTheme.typography.bodySmall
                 )

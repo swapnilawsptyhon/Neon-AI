@@ -46,7 +46,7 @@ class BackendConnectionManagerTest {
                           "version": "1.0.0",
                           "uptimeSeconds": 42,
                           "vaultState": "unlocked",
-                          "flights": { "duffelConfigured": true, "stripeConfigured": true, "publicBaseUrlConfigured": true },
+                          "flights": { "duffelConfigured": true, "neonPayConfigured": true, "defaultPaymentProvider": "neon_pay", "publicBaseUrlConfigured": true },
                           "aiCouncil": { "grok": true, "claude": false, "chatgpt": true, "meta_ai": false, "gemini": true },
                           "aiIntent": { "configured": true, "model": "gemini-2.5-flash" },
                           "footballData": { "configured": true, "provider": "football-data.org", "competitions": ["PL", "CL"] },
@@ -74,6 +74,8 @@ class BackendConnectionManagerTest {
         val snapshot = (state as BackendStatusUiState.Connected).snapshot
         assertEquals("https://neon.example.com/v1/status", lastUrl)
         assertEquals("Bearer tok_123", lastAuth)
+        assertTrue(snapshot.flights.neonPayConfigured)
+        assertEquals("neon_pay", snapshot.flights.defaultPaymentProvider)
         assertTrue(snapshot.readiness.flightBookingReady)
         assertTrue(snapshot.readiness.footballDataReady)
         assertEquals(3, snapshot.readiness.aiCouncilReadyCount)

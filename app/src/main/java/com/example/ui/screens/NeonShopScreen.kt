@@ -150,6 +150,9 @@ fun NeonShopScreen(
     onDismissLiveCheckoutState: () -> Unit = {},
     hasBackendSession: Boolean = false,
     isStartingSubscription: Boolean = false,
+    neonPayWalletState: com.example.commerce.NeonPayWalletUiState = com.example.commerce.NeonPayWalletUiState.SignedOut,
+    onPayWithNeonPaySubscription: (NeonMembershipTier) -> Unit = {},
+    onCompleteNeonPayCheckout: () -> Unit = {},
     playBillingState: com.example.commerce.PlayBillingUiState = com.example.commerce.PlayBillingUiState.Idle,
     onLaunchGooglePlaySubscription: (NeonMembershipTier) -> Unit = {},
     onRestoreGooglePlayPurchases: () -> Unit = {},
@@ -176,6 +179,10 @@ fun NeonShopScreen(
                 totalCents = totalCents,
                 savedCards = savedCards,
                 selectedCardId = selectedCardId,
+                hasBackendSession = hasBackendSession,
+                isProcessingPayment = isStartingSubscription,
+                neonPayWalletState = neonPayWalletState,
+                onPayWithNeonPay = onCompleteNeonPayCheckout,
                 onBack = { onOpenCheckout(false) },
                 onSelectCard = onSelectSavedCard,
                 onOpenCardsTab = onOpenCardsTab,
@@ -239,108 +246,196 @@ fun NeonShopScreen(
 
                     item(key = "subscription_checkout_card") {
                         val readyOffers = (playBillingState as? com.example.commerce.PlayBillingUiState.Ready)?.offers.orEmpty()
-                        val proPrice = readyOffers[NeonMembershipTier.PRO]?.formattedPrice.orEmpty()
-                        val ultraPrice = readyOffers[NeonMembershipTier.ULTRA]?.formattedPrice.orEmpty()
+                        val proPlayPrice = readyOffers[NeonMembershipTier.PRO]?.formattedPrice.orEmpty()
+                        val ultraPlayPrice = readyOffers[NeonMembershipTier.ULTRA]?.formattedPrice.orEmpty()
+                        val readyWallet = (neonPayWalletState as? com.example.commerce.NeonPayWalletUiState.Ready)?.snapshot
+                        val walletBalanceLabel = readyWallet?.let { formatNeonPrice(it.balanceCents) } ?: "$0.00"
+                        val neonPayProCents = readyWallet?.planPricesCents?.get(NeonMembershipTier.PRO) ?: 1999
+                        val neonPayUltraCents = readyWallet?.planPricesCents?.get(NeonMembershipTier.ULTRA) ?: 4999
+
                         Surface(
                             shape = RoundedCornerShape(18.dp),
                             color = CyberSurfaceElevated.copy(alpha = 0.94f),
-                            border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.5f)),
+                            border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.55f)),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("google_play_subscription_card")
+                                .testTag("neon_pay_subscription_card")
                         ) {
                             Column(
                                 modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Text(
-                                    text = "MEMBERSHIP • GOOGLE PLAY BILLING",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = NeonMint
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (readyOffers.isNotEmpty()) "MEMBERSHIP • NEON PAY & PLAY" else "MEMBERSHIP • NEON PAY",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = NeonMint
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = NeonCyan.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.45f)),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clickable(onClick = onOpenCardsTab)
+                                            .testTag("shop_neon_pay_balance_chip")
+                                    ) {
+                                        Text(
+                                            text = if (hasBackendSession) "Neon Pay $walletBalanceLabel" else "Zero Credentials",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = JetBrainsMonoFontFamily
+                                            ),
+                                            color = NeonCyan,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        )
+                                    }
+                                }
                                 Text(
                                     text = when {
                                         !hasBackendSession ->
-                                            "First-party Google Play Billing only — no third-party payment processors. Sign in with Google to link your verified subscription."
-                                        playBillingState is com.example.commerce.PlayBillingUiState.Connecting ->
-                                            "Connecting to Google Play Billing..."
-                                        playBillingState is com.example.commerce.PlayBillingUiState.Unavailable ->
-                                            playBillingState.reason
+                                            "First-party Neon Pay works with zero external credentials and zero third-party payment processors. Sign in with Google to access your Neon Pay wallet and plans."
                                         !isLiveFlightBackendConfigured ->
-                                            "Connect your HTTPS backend in Controls → Backend to verify Google Play purchases server-side."
+                                            "Connect your HTTPS backend in Controls → Backend to charge your Neon Pay wallet."
                                         else ->
-                                            "Pay directly with your Google Play account. Your plan unlocks automatically once the server verifies your purchase receipt."
+                                            "Pay instantly from your Neon Pay wallet using vouchers, in-app top-up requests, or P2P transfers in the Wallet tab — no Play Console or Stripe keys required."
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MistSlate
                                 )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    if (hasBackendSession) {
+                                if (hasBackendSession) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
                                         Button(
-                                            onClick = { onLaunchGooglePlaySubscription(NeonMembershipTier.PRO) },
-                                            enabled = !isStartingSubscription &&
-                                                membershipTier == NeonMembershipTier.FREE &&
-                                                readyOffers.containsKey(NeonMembershipTier.PRO),
+                                            onClick = { onPayWithNeonPaySubscription(NeonMembershipTier.PRO) },
+                                            enabled = !isStartingSubscription && membershipTier == NeonMembershipTier.FREE,
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = NeonMint,
+                                                contentColor = ObsidianVoid
+                                            ),
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .height(48.dp)
-                                                .testTag("google_play_subscribe_pro_button")
+                                                .testTag("neon_pay_subscribe_pro_button")
                                         ) {
                                             Text(
-                                                when {
-                                                    membershipTier == NeonMembershipTier.PRO -> "PRO Active"
-                                                    proPrice.isNotEmpty() -> "PRO • $proPrice"
-                                                    else -> "Upgrade PRO"
+                                                when (membershipTier) {
+                                                    NeonMembershipTier.PRO -> "PRO Active"
+                                                    NeonMembershipTier.ULTRA -> "Included"
+                                                    NeonMembershipTier.FREE -> "Neon Pay PRO • ${formatNeonPrice(neonPayProCents)}"
                                                 }
                                             )
                                         }
                                         OutlinedButton(
-                                            onClick = { onLaunchGooglePlaySubscription(NeonMembershipTier.ULTRA) },
-                                            enabled = !isStartingSubscription &&
-                                                membershipTier != NeonMembershipTier.ULTRA &&
-                                                readyOffers.containsKey(NeonMembershipTier.ULTRA),
+                                            onClick = { onPayWithNeonPaySubscription(NeonMembershipTier.ULTRA) },
+                                            enabled = !isStartingSubscription && membershipTier != NeonMembershipTier.ULTRA,
                                             border = BorderStroke(1.dp, NeonCyan),
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .height(48.dp)
-                                                .testTag("google_play_subscribe_ultra_button")
+                                                .testTag("neon_pay_subscribe_ultra_button")
                                         ) {
                                             Text(
-                                                when {
-                                                    membershipTier == NeonMembershipTier.ULTRA -> "ULTRA Active"
-                                                    ultraPrice.isNotEmpty() -> "ULTRA • $ultraPrice"
-                                                    else -> "Upgrade ULTRA"
+                                                if (membershipTier == NeonMembershipTier.ULTRA) {
+                                                    "ULTRA Active"
+                                                } else {
+                                                    "Neon Pay ULTRA • ${formatNeonPrice(neonPayUltraCents)}"
                                                 },
                                                 color = NeonCyan
                                             )
                                         }
+                                    }
+                                    if (readyOffers.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = { onLaunchGooglePlaySubscription(NeonMembershipTier.PRO) },
+                                                enabled = !isStartingSubscription &&
+                                                    membershipTier == NeonMembershipTier.FREE &&
+                                                    readyOffers.containsKey(NeonMembershipTier.PRO),
+                                                border = BorderStroke(1.dp, SubtleOutline),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .testTag("google_play_subscribe_pro_button")
+                                            ) {
+                                                Text(
+                                                    if (proPlayPrice.isNotEmpty()) "Play PRO • $proPlayPrice" else "Google Play PRO",
+                                                    color = StarlightWhite
+                                                )
+                                            }
+                                            OutlinedButton(
+                                                onClick = { onLaunchGooglePlaySubscription(NeonMembershipTier.ULTRA) },
+                                                enabled = !isStartingSubscription &&
+                                                    membershipTier != NeonMembershipTier.ULTRA &&
+                                                    readyOffers.containsKey(NeonMembershipTier.ULTRA),
+                                                border = BorderStroke(1.dp, SubtleOutline),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .testTag("google_play_subscribe_ultra_button")
+                                            ) {
+                                                Text(
+                                                    if (ultraPlayPrice.isNotEmpty()) "Play ULTRA • $ultraPlayPrice" else "Google Play ULTRA",
+                                                    color = StarlightWhite
+                                                )
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = onOpenCardsTab,
+                                                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.55f)),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .testTag("shop_open_neon_pay_wallet_button")
+                                            ) {
+                                                Text("Top Up / Voucher", color = NeonCyan)
+                                            }
+                                            OutlinedButton(
+                                                onClick = onRestoreGooglePlayPurchases,
+                                                enabled = !isStartingSubscription,
+                                                border = BorderStroke(1.dp, SubtleOutline),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .testTag("google_play_restore_button")
+                                            ) {
+                                                Text("Restore Play", color = StarlightWhite)
+                                            }
+                                        }
                                     } else {
                                         OutlinedButton(
-                                            onClick = onOpenAccountSettings,
-                                            border = BorderStroke(1.dp, NeonCyan),
+                                            onClick = onOpenCardsTab,
+                                            border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.55f)),
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .height(48.dp)
-                                                .testTag("shop_open_account_settings_button")
+                                                .testTag("shop_open_neon_pay_wallet_button")
                                         ) {
-                                            Text("Sign in with Google", color = NeonCyan)
+                                            Text("Open Neon Pay Wallet (Top Up / Vouchers)", color = NeonCyan)
                                         }
                                     }
-                                }
-                                if (hasBackendSession) {
+                                } else {
                                     OutlinedButton(
-                                        onClick = onRestoreGooglePlayPurchases,
-                                        enabled = !isStartingSubscription,
-                                        border = BorderStroke(1.dp, SubtleOutline),
+                                        onClick = onOpenAccountSettings,
+                                        border = BorderStroke(1.dp, NeonCyan),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(48.dp)
-                                            .testTag("google_play_restore_button")
+                                            .testTag("shop_open_account_settings_button")
                                     ) {
-                                        Text("Restore Google Play Purchases", color = StarlightWhite)
+                                        Text("Sign in with Google", color = NeonCyan)
                                     }
                                 }
                             }

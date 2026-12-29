@@ -128,7 +128,11 @@ class NeonBackendAiClientTest {
             override suspend fun release(accountId: String, requestId: String) =
                 QuotaRemoteOutcome.TransientError("Completed requests cannot be refunded.")
         }
-        val delegate = NeonQuotaDelegate(backendClient = fakeBackend)
+        val fixedUtcClockMs = 1_798_416_000_000L // 2026-12-28T00:00:00Z
+        val delegate = NeonQuotaDelegate(
+            backendClient = fakeBackend,
+            clockMsProvider = { fixedUtcClockMs }
+        )
         val auth = delegate.authorizeRequest("chat", "req_committed")
         assertTrue(auth.allowed)
         assertEquals(5, auth.state.usedToday)

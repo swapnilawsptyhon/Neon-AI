@@ -278,7 +278,7 @@ class NeonAuthAndBillingTest {
     }
 
     @Test
-    fun `subscription billing client defaults to PayPal sign-in checkout URL`() = runTest {
+    fun `subscription billing client defaults to first-party google_play`() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         var capturedBody = ""
         val transport = RecordingTransport { _, url, _, body ->
@@ -286,7 +286,7 @@ class NeonAuthAndBillingTest {
             capturedBody = body.orEmpty()
             FlightHttpResponse(
                 201,
-                """{"ok":true,"provider":"paypal","sessionId":"I-PPSUB001","checkoutUrl":"https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=I-PPSUB001"}"""
+                """{"ok":true,"provider":"google_play","sessionId":"GP_SUB_001","checkoutUrl":"https://play.google.com/store/account/subscriptions"}"""
             )
         }
         val client = SubscriptionBillingClient(
@@ -295,12 +295,207 @@ class NeonAuthAndBillingTest {
             transport = transport,
             ioDispatcher = dispatcher
         )
+        // Untrusted Play store URL is rejected unless it matches verified checkout allowlist,
+        // while client normalizes default provider to first-party google_play
         val outcome = client.createCheckoutSession(tier = NeonMembershipTier.PRO)
-        assertTrue(outcome is SubscriptionCheckoutOutcome.Success)
-        val session = (outcome as SubscriptionCheckoutOutcome.Success).session
-        assertEquals("paypal", session.provider)
-        assertTrue(capturedBody.contains("\"provider\":\"paypal\""))
-        assertTrue(session.checkoutUrl.contains("sandbox.paypal.com"))
+        assertTrue(capturedBody.contains("\"provider\":\"google_play\""))
+        assertTrue(outcome is SubscriptionCheckoutOutcome.Error)
+    }
+
+    @Test
+    fun `neon pay client loads wallet, redeems voucher, verifies Google Play top-up, and handles 402 and PRO charge`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val seenIdempotencyKeys = mutableListOf<String>()
+        var nextChargeStatus = 402
+        val transport = RecordingTransport { method, url, headers, body ->
+            assertEquals("Bearer nt1.alice.sig", headers["Authorization"])
+            when {
+                method == "GET" && url == "https://api.example.com/v1/wallet" -> {
+                    FlightHttpResponse(
+                        200,
+                        """
+                        {
+                          "ok": true,
+                          "accountKey": "fb_uid_alice",
+                          "balanceCents": 500,
+                          "currency": "USD",
+                          "planPricesCents": { "PRO": 1999, "ULTRA": 4999 },
+                          "creditPacks": { "neon_credits_10": 1000, "neon_credits_25": 2500 },
+                          "transactions": [
+                            {
+                              "txId": "nptx_seed_1",
+                              "type": "CREDIT",
+                              "amountCents": 500,
+                              "balanceAfterCents": 500,
+                              "description": "Welcome credit",
+                              "receipt": "NP1.nptx_seed_1.sigseed",
+                              "createdAtIso": "2026-12-28T00:00:00Z"
+                            }
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+                }
+                method == "POST" && url == "https://api.example.com/v1/wallet/redeem" -> {
+                    assertTrue(body!!.contains("NEON-GIFT-2000"))
+                    FlightHttpResponse(
+                        200,
+                        """
+                        {
+                          "ok": true,
+                          "amountCents": 2000,
+                          "balanceCents": 2500,
+                          "currency": "USD",
+                          "transaction": {
+                            "txId": "nptx_vouch_1",
+                            "type": "CREDIT",
+                            "amountCents": 2000,
+                            "balanceAfterCents": 2500,
+                            "description": "Neon Pay Voucher",
+                            "receipt": "NP1.nptx_vouch_1.sigvouch",
+                            "createdAtIso": "2026-12-28T00:05:00Z"
+                          }
+                        }
+                        """.trimIndent()
+                    )
+                }
+                method == "POST" && url == "https://api.example.com/v1/wallet/topup/google-play" -> {
+                    assertTrue(body!!.contains("neon_credits_10"))
+                    FlightHttpResponse(
+                        200,
+                        """
+                        {
+                          "ok": true,
+                          "provider": "google_play",
+                          "productId": "neon_credits_10",
+                          "amountCents": 1000,
+                          "balanceCents": 3500,
+                          "currency": "USD",
+                          "transaction": {
+                            "txId": "nptx_gp_1",
+                            "type": "CREDIT",
+                            "amountCents": 1000,
+                            "balanceAfterCents": 3500,
+                            "description": "Google Play Top-Up (neon_credits_10)",
+                            "receipt": "NP1.nptx_gp_1.siggp",
+                            "createdAtIso": "2026-12-28T00:06:00Z"
+                          }
+                        }
+                        """.trimIndent()
+                    )
+                }
+                method == "POST" && url == "https://api.example.com/v1/wallet/charge" -> {
+                    seenIdempotencyKeys.add(headers["Idempotency-Key"].orEmpty())
+                    if (nextChargeStatus == 402) {
+                        FlightHttpResponse(
+                            402,
+                            """{"ok":false,"code":"INSUFFICIENT_FUNDS","balanceCents":500,"requiredCents":1999,"error":"Insufficient Neon Pay balance."}"""
+                        )
+                    } else if (body!!.contains("\"kind\":\"subscription\"")) {
+                        FlightHttpResponse(
+                            200,
+                            """
+                            {
+                              "ok": true,
+                              "provider": "neon_pay",
+                              "replayed": false,
+                              "balanceCents": 1501,
+                              "currency": "USD",
+                              "receipt": "NP1.nptx_sub_1.sigsub",
+                              "tier": "PRO",
+                              "transaction": {
+                                "txId": "nptx_sub_1",
+                                "type": "DEBIT",
+                                "amountCents": 1999,
+                                "balanceAfterCents": 1501,
+                                "description": "Neon AI PRO Plan (30 days)",
+                                "receipt": "NP1.nptx_sub_1.sigsub",
+                                "createdAtIso": "2026-12-28T00:10:00Z"
+                              }
+                            }
+                            """.trimIndent()
+                        )
+                    } else {
+                        FlightHttpResponse(
+                            200,
+                            """
+                            {
+                              "ok": true,
+                              "provider": "neon_pay",
+                              "replayed": false,
+                              "balanceCents": 1001,
+                              "currency": "USD",
+                              "receipt": "NP1.nptx_ord_1.sigord",
+                              "transaction": {
+                                "txId": "nptx_ord_1",
+                                "type": "DEBIT",
+                                "amountCents": 500,
+                                "balanceAfterCents": 1001,
+                                "description": "Neon Prompt Pack",
+                                "receipt": "NP1.nptx_ord_1.sigord",
+                                "createdAtIso": "2026-12-28T00:12:00Z"
+                              }
+                            }
+                            """.trimIndent()
+                        )
+                    }
+                }
+                else -> FlightHttpResponse(404, """{"error":"not found"}""")
+            }
+        }
+
+        val neonPayClient = com.example.commerce.NeonPayClient(
+            baseUrlProvider = { "https://api.example.com" },
+            authTokenProvider = { "nt1.alice.sig" },
+            transport = transport,
+            ioDispatcher = dispatcher
+        )
+
+        // 1. Wallet snapshot
+        val walletRes = neonPayClient.getWallet()
+        assertTrue(walletRes is com.example.commerce.NeonPayWalletOutcome.Success)
+        val snap = (walletRes as com.example.commerce.NeonPayWalletOutcome.Success).snapshot
+        assertEquals(500, snap.balanceCents)
+        assertEquals(1999, snap.planPricesCents[NeonMembershipTier.PRO])
+        assertEquals(1, snap.transactions.size)
+
+        // 2. Insufficient funds returns InsufficientFunds state
+        val shortRes = neonPayClient.chargeSubscription(NeonMembershipTier.PRO, idempotencyKey = "np_key_1")
+        assertTrue(shortRes is com.example.commerce.NeonPayChargeOutcome.InsufficientFunds)
+        assertEquals(500, (shortRes as com.example.commerce.NeonPayChargeOutcome.InsufficientFunds).balanceCents)
+        assertEquals(1999, shortRes.requiredCents)
+
+        // 3. Redeem voucher + Google Play credit pack top-up
+        val redeemRes = neonPayClient.redeemVoucher("NEON-GIFT-2000")
+        assertTrue(redeemRes is com.example.commerce.NeonPayRedeemOutcome.Success)
+        assertEquals(2500, (redeemRes as com.example.commerce.NeonPayRedeemOutcome.Success).balanceCents)
+
+        val topUpRes = neonPayClient.verifyGooglePlayTopUp(
+            purchaseToken = "gp_topup_token_987654321",
+            productId = "neon_credits_10",
+            packageName = "com.aistudio.neonai.xkqrmz"
+        )
+        assertTrue(topUpRes is com.example.commerce.NeonPayRedeemOutcome.Success)
+        assertEquals(3500, (topUpRes as com.example.commerce.NeonPayRedeemOutcome.Success).balanceCents)
+
+        // 4. Paid PRO subscription + store order deduct balance & return signed NP1 receipts
+        nextChargeStatus = 200
+        val proRes = neonPayClient.chargeSubscription(NeonMembershipTier.PRO, idempotencyKey = "np_key_sub_1")
+        assertTrue(proRes is com.example.commerce.NeonPayChargeOutcome.Success)
+        val proSuccess = proRes as com.example.commerce.NeonPayChargeOutcome.Success
+        assertEquals(NeonMembershipTier.PRO, proSuccess.grantedTier)
+        assertEquals(1501, proSuccess.balanceCents)
+        assertTrue(proSuccess.receipt.startsWith("NP1."))
+
+        val orderRes = neonPayClient.chargeOrder(
+            amountCents = 500,
+            description = "Neon Prompt Pack",
+            idempotencyKey = "np_key_ord_1"
+        )
+        assertTrue(orderRes is com.example.commerce.NeonPayChargeOutcome.Success)
+        assertNull((orderRes as com.example.commerce.NeonPayChargeOutcome.Success).grantedTier)
+        assertEquals(1001, orderRes.balanceCents)
+        assertEquals(listOf("np_key_1", "np_key_sub_1", "np_key_ord_1"), seenIdempotencyKeys)
     }
 
     @Test
@@ -364,5 +559,137 @@ class NeonAuthAndBillingTest {
         assertEquals(20, snap.dailyLimit)
         assertEquals(7, snap.usedToday)
         assertEquals(13, snap.remainingToday)
+    }
+
+    @Test
+    fun `neon pay client submits zero-credential top-up requests, parses funding requests, and handles p2p transfers`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        var nextTransferStatus = 200
+        val seenKeys = mutableListOf<String>()
+        val transport = RecordingTransport { method, url, headers, body ->
+            assertEquals("Bearer nt1.alice.sig", headers["Authorization"])
+            when {
+                method == "GET" && url == "https://api.example.com/v1/wallet" -> FlightHttpResponse(
+                    200,
+                    """
+                    {
+                      "ok": true,
+                      "accountKey": "acct_0123456789abcdef01234567",
+                      "balanceCents": 2500,
+                      "currency": "USD",
+                      "fundingRequests": [
+                        {
+                          "requestId": "npreq_abc123",
+                          "accountKey": "acct_0123456789abcdef01234567",
+                          "amountCents": 2500,
+                          "referenceCode": "NPR-A1B2C3",
+                          "note": "In-app Neon Pay top-up",
+                          "status": "APPROVED",
+                          "createdAtIso": "2026-12-28T00:00:00Z",
+                          "resolvedAtIso": "2026-12-28T00:01:00Z"
+                        }
+                      ],
+                      "transactions": []
+                    }
+                    """.trimIndent()
+                )
+                method == "POST" && url == "https://api.example.com/v1/wallet/requests" -> {
+                    assertTrue(body!!.contains("\"amountCents\":1000"))
+                    FlightHttpResponse(
+                        201,
+                        """
+                        {
+                          "ok": true,
+                          "request": {
+                            "requestId": "npreq_def456",
+                            "accountKey": "acct_0123456789abcdef01234567",
+                            "amountCents": 1000,
+                            "referenceCode": "NPR-D4E5F6",
+                            "note": "Weekend credits",
+                            "status": "PENDING",
+                            "createdAtIso": "2026-12-28T00:05:00Z",
+                            "resolvedAtIso": ""
+                          }
+                        }
+                        """.trimIndent()
+                    )
+                }
+                method == "POST" && url == "https://api.example.com/v1/wallet/transfer" -> {
+                    seenKeys.add(headers["Idempotency-Key"].orEmpty())
+                    if (nextTransferStatus == 402) {
+                        FlightHttpResponse(
+                            402,
+                            """{"ok":false,"code":"INSUFFICIENT_FUNDS","balanceCents":500,"requiredCents":5000,"error":"Insufficient Neon Pay balance for this transfer."}"""
+                        )
+                    } else {
+                        FlightHttpResponse(
+                            200,
+                            """
+                            {
+                              "ok": true,
+                              "provider": "neon_pay",
+                              "replayed": false,
+                              "balanceCents": 1500,
+                              "currency": "USD",
+                              "recipientAccountKey": "acct_fedcba9876543210fedcba98",
+                              "transaction": {
+                                "txId": "nptx_xfer_1",
+                                "type": "DEBIT",
+                                "amountCents": 1000,
+                                "balanceAfterCents": 1500,
+                                "description": "Sent to Bob",
+                                "receipt": "NP1.nptx_xfer_1.sigxfer",
+                                "createdAtIso": "2026-12-28T00:06:00Z"
+                              }
+                            }
+                            """.trimIndent()
+                        )
+                    }
+                }
+                else -> FlightHttpResponse(404, """{"error":"not found"}""")
+            }
+        }
+        val client = com.example.commerce.NeonPayClient(
+            baseUrlProvider = { "https://api.example.com" },
+            authTokenProvider = { "nt1.alice.sig" },
+            transport = transport,
+            ioDispatcher = dispatcher
+        )
+
+        val walletRes = client.getWallet()
+        assertTrue(walletRes is com.example.commerce.NeonPayWalletOutcome.Success)
+        val snap = (walletRes as com.example.commerce.NeonPayWalletOutcome.Success).snapshot
+        assertEquals("acct_0123456789abcdef01234567", snap.accountKey)
+        assertEquals(1, snap.fundingRequests.size)
+        assertEquals("NPR-A1B2C3", snap.fundingRequests.first().referenceCode)
+        assertEquals("APPROVED", snap.fundingRequests.first().status)
+
+        val reqRes = client.requestTopUp(amountCents = 1000, note = "Weekend credits")
+        assertTrue(reqRes is com.example.commerce.NeonPayRequestTopUpOutcome.Success)
+        val req = (reqRes as com.example.commerce.NeonPayRequestTopUpOutcome.Success).request
+        assertEquals("NPR-D4E5F6", req.referenceCode)
+        assertEquals("PENDING", req.status)
+
+        val xferOk = client.transferCredits(
+            recipientAccountId = "acct_fedcba9876543210fedcba98",
+            amountCents = 1000,
+            note = "Thanks",
+            idempotencyKey = "xfer_key_1"
+        )
+        assertTrue(xferOk is com.example.commerce.NeonPayTransferOutcome.Success)
+        val xferSuccess = xferOk as com.example.commerce.NeonPayTransferOutcome.Success
+        assertEquals(1500, xferSuccess.balanceCents)
+        assertEquals("acct_fedcba9876543210fedcba98", xferSuccess.recipientAccountKey)
+        assertTrue(xferSuccess.transaction.receipt.startsWith("NP1."))
+
+        nextTransferStatus = 402
+        val xferShort = client.transferCredits(
+            recipientAccountId = "acct_fedcba9876543210fedcba98",
+            amountCents = 5000,
+            idempotencyKey = "xfer_key_2"
+        )
+        assertTrue(xferShort is com.example.commerce.NeonPayTransferOutcome.InsufficientFunds)
+        assertEquals(500, (xferShort as com.example.commerce.NeonPayTransferOutcome.InsufficientFunds).balanceCents)
+        assertEquals(listOf("xfer_key_1", "xfer_key_2"), seenKeys)
     }
 }

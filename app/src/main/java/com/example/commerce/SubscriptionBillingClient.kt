@@ -16,7 +16,7 @@ data class SubscriptionCheckoutSession(
     val sessionId: String,
     val checkoutUrl: String,
     val tier: NeonMembershipTier,
-    val provider: String = "paypal",
+    val provider: String = "google_play",
     val expiresAtIso: String = ""
 )
 
@@ -26,9 +26,8 @@ sealed interface SubscriptionCheckoutOutcome {
 }
 
 /**
- * Calls `POST /v1/billing/subscription/checkout` on the connected HTTPS backend so paid
- * membership upgrades (`PRO` / `ULTRA`) run strictly through PayPal Checkout (default — sign in & pay)
- * or optional Stripe Hosted Checkout using server-configured Plan/Price IDs and verified per-user auth.
+ * Calls `POST /v1/billing/google-play/verify` for first-party Google Play Billing purchases
+ * and optional hosted subscription verification using verified per-user auth.
  */
 class SubscriptionBillingClient(
     private val baseUrlProvider: () -> String?,
@@ -44,13 +43,13 @@ class SubscriptionBillingClient(
 
     suspend fun createCheckoutSession(
         tier: NeonMembershipTier,
-        provider: String = "paypal",
+        provider: String = "google_play",
         idempotencyKey: String = "sub_${tier.name.lowercase()}_${UUID.randomUUID().toString().take(12)}"
     ): SubscriptionCheckoutOutcome {
         if (tier != NeonMembershipTier.PRO && tier != NeonMembershipTier.ULTRA) {
             return SubscriptionCheckoutOutcome.Error("Only PRO and ULTRA subscriptions can be purchased.")
         }
-        val cleanProvider = if (provider.trim().equals("stripe", ignoreCase = true)) "stripe" else "paypal"
+        val cleanProvider = provider.trim().lowercase().ifEmpty { "google_play" }
         val base = activeBaseUrl
             ?: return SubscriptionCheckoutOutcome.Error("Connect your HTTPS backend before starting a subscription.")
         val token = authTokenProvider()?.trim().orEmpty()

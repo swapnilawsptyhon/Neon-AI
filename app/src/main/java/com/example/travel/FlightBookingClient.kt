@@ -406,7 +406,7 @@ object FlightBookingValidator {
 /**
  * Backend proxy client for live airline offers and PCI-compliant hosted checkout.
  *
- * Expected HTTPS backend contract (keep Duffel/Amadeus/Stripe secret keys on your server only):
+ * Expected HTTPS backend contract (keep Duffel/Amadeus secret keys on your server only):
  * - POST /v1/flights/offers/search
  *   Body: { originCode, destCode, departureDate, cabinClass, adults, preferredCarrierCode? }
  *   Response: { offers: [ { offerId, carrierCode, carrierName, flightNumber, originCode, destCode,
@@ -416,8 +416,8 @@ object FlightBookingValidator {
  * - POST /v1/flights/checkout
  *   Header: Idempotency-Key: <uuid>
  *   Body: { offerId, traveler: { firstName, lastName, dateOfBirth, email, phone } }
- *   (Server looks up authoritative price from offerId and creates a Stripe Checkout /
- *   Duffel Payments hosted URL supporting real Cards, Google Pay, Link, PayPal, and 3DS.)
+ *   (Server looks up authoritative price from offerId and creates a verified hosted checkout URL
+ *   when enabled, or directs travelers to Direct Airline Checkout.)
  *   Response: { orderId, offerId, checkoutUrl, amountCents, currency, expiresAtIso, status }
  *
  * - GET /v1/flights/orders/{orderId}
@@ -496,7 +496,7 @@ class FlightBookingClient(
         traveler: TravelerDetails,
         idempotencyKey: String = UUID.randomUUID().toString(),
         reviewedFare: LiveFlightOffer? = null,
-        paymentProvider: String = "paypal"
+        paymentProvider: String = "neon_pay"
     ): LiveFlightResult<HostedCheckoutSession> {
         val activeBase = baseUrl ?: return LiveFlightResult.NotConfigured(NOT_CONFIGURED_MESSAGE)
         val cleanOfferId = offerId.trim()
@@ -506,7 +506,7 @@ class FlightBookingClient(
         FlightBookingValidator.validateTraveler(traveler)?.let { error ->
             return LiveFlightResult.Failure(error)
         }
-        val cleanProvider = if (paymentProvider.trim().equals("stripe", ignoreCase = true)) "stripe" else "paypal"
+        val cleanProvider = paymentProvider.trim().lowercase().ifEmpty { "neon_pay" }
 
         // The reviewed fare is a guard against changes. The backend sets the actual amount from Duffel.
         val payload = JSONObject().apply {
@@ -699,6 +699,6 @@ class FlightBookingClient(
 
     companion object {
         const val NOT_CONFIGURED_MESSAGE =
-            "Live in-app flight booking requires an HTTPS backend proxy (FLIGHT_BACKEND_BASE_URL) connected to Duffel/Amadeus and Stripe Checkout or Duffel Payments. Use Direct Airline Checkout below to book real tickets now."
+            "Live in-app flight booking requires an HTTPS backend proxy (FLIGHT_BACKEND_BASE_URL) connected to Duffel or Amadeus. Use Direct Airline Checkout below to book real tickets now."
     }
 }

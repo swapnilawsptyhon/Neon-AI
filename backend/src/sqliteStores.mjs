@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -756,3 +757,604 @@ export function createSqliteRevocationStore(
     storageEngine: 'sqlite',
   };
 }
+
+export const NEON_PAY_PLAN_PRICES_CENTS = Object.freeze({
+  PRO: 1999,
+  ULTRA: 4999,
+});
+
+export function createSqliteWalletStore(
+  sqliteHandle,
+  {
+    signingSecretProvider = () => '',
+    now = () => Date.now(),
+  } = {}
+) {
+  const { db, withTransaction } = sqliteHandle;
+  const ephemeralSecret = crypto.randomBytes(32).toString('hex');
+
+  function resolveSigningKey() {
+    const configured = String(signingSecretProvider?.() || '').trim();
+    return configured.length >= 16 ? configured : ephemeralSecret;
+  }
+
+  function signReceipt({ txId, subjectKey, txType, amountCents, balanceAfterCents, createdAtIso }) {
+    const payload = `${txId}|${subjectKey}|${txType}|${amountCents}|${balanceAfterCents}|${createdAtIso}`;
+    const sig = crypto
+      .createHmac('sha256', resolveSigningKey())
+      .update(payload)
+      .digest('base64url');
+    return `NP1.${txId}.${sig}`;
+  }
+
+  function hashVoucherCode(rawCode) {
+    const normalized = String(rawCode || '')
+      .trim()
+      .toUpperCase()
+      .replace(/\s+/g, '');
+    return crypto.createHash('sha256').update(`neon_voucher:${normalized}`).digest('hex');
+  }
+
+  function formatTx(row) {
+    if (!row) return null;
+    return {
+      txId: String(row.tx_id),
+      type: String(row.tx_type),
+      amountCents: Number(row.amount_cents),
+      balanceAfterCents: Number(row.balance_after_cents),
+      description: String(row.description),
+      receipt: String(row.receipt_sig),
+      createdAtIso: String(row.created_at_iso),
+    };
+  }
+
+  const WALLET_KEY_REGEX = /^acct_[a-f0-9]{24}$/;
+  function resolveWalletSubjectKey(rawInput) {
+    const clean = String(rawInput || '').trim();
+    if (WALLET_KEY_REGEX.test(clean)) return clean;
+    return normalizeQuotaSubject(clean);
+  }
+
+  function formatFundingRequest(row) {
+    if (!row) return null;
+    return {
+      requestId: String(row.request_id),
+      accountKey: String(row.subject_key),
+      amountCents: Number(row.amount_cents),
+      referenceCode: String(row.reference_code),
+      note: String(row.note || ''),
+      status: String(row.status || 'PENDING'),
+      createdAtIso: String(row.created_at_iso),
+      resolvedAtIso: String(row.resolved_at_iso || ''),
+    };
+  }
+
+  function getWallet(rawSubject, { limit = 25 } = {}) {
+    const subjectKey = resolveWalletSubjectKey(rawSubject);
+    const acct = db
+      .prepare('SELECT balance_cents, currency FROM wallet_accounts WHERE subject_key = ?;')
+      .get(subjectKey);
+    const rows = db
+      .prepare(
+        'SELECT tx_id, tx_type, amount_cents, balance_after_cents, description, receipt_sig, created_at_iso FROM wallet_transactions WHERE subject_key = ? ORDER BY rowid DESC LIMIT ?;'
+      )
+      .all(subjectKey, Math.max(1, Math.min(100, Number(limit) || 25)));
+    const reqRows = db
+      .prepare(
+        'SELECT request_id, subject_key, amount_cents, reference_code, note, status, created_at_iso, resolved_at_iso FROM wallet_funding_requests WHERE subject_key = ? ORDER BY rowid DESC LIMIT 15;'
+      )
+      .all(subjectKey);
+    return {
+      accountKey: subjectKey,
+      balanceCents: acct ? Number(acct.balance_cents) : 0,
+      currency: acct?.currency || 'USD',
+      transactions: rows.map(formatTx),
+      fundingRequests: reqRows.map(formatFundingRequest),
+    };
+  }
+
+  function ensureWalletAccountTx(subjectKey, nowMs) {
+    db.prepare(`
+      INSERT INTO wallet_accounts (subject_key, balance_cents, currency, updated_at_ms)
+      VALUES (?, 0, 'USD', ?)
+      ON CONFLICT(subject_key) DO NOTHING;
+    `).run(subjectKey, nowMs);
+    return Number(
+      db.prepare('SELECT balance_cents FROM wallet_accounts WHERE subject_key = ?;').get(subjectKey)
+        .balance_cents
+    );
+  }
+
+  function creditWallet({
+    rawSubject,
+    amountCents,
+    description = 'Neon Pay Credit',
+    idempotencyKey = '',
+  }) {
+    const parsedAmount = Math.trunc(Number(amountCents));
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 1_000_000) {
+      throw new Error('amountCents must be a positive integer between 1 and 1000000.');
+    }
+    const subjectKey = resolveWalletSubjectKey(rawSubject);
+    const cleanIdem = String(idempotencyKey || '').trim().slice(0, 128);
+    const cleanDesc = String(description || 'Neon Pay Credit').trim().slice(0, 160);
+    const nowMs = now();
+    const createdAtIso = new Date(nowMs).toISOString();
+
+    return withTransaction(() => {
+      if (cleanIdem) {
+        const existing = db
+          .prepare(
+            'SELECT tx_id, tx_type, amount_cents, balance_after_cents, description, receipt_sig, created_at_iso FROM wallet_transactions WHERE subject_key = ? AND idempotency_key = ?;'
+          )
+          .get(subjectKey, cleanIdem);
+        if (existing) {
+          const currentBalance = ensureWalletAccountTx(subjectKey, nowMs);
+          return {
+            ok: true,
+            replayed: true,
+            balanceCents: currentBalance,
+            currency: 'USD',
+            transaction: formatTx(existing),
+          };
+        }
+      }
+
+      const priorBalance = ensureWalletAccountTx(subjectKey, nowMs);
+      const nextBalance = priorBalance + parsedAmount;
+      const txId = `np_cr_${crypto.randomBytes(8).toString('hex')}`;
+      const receipt = signReceipt({
+        txId,
+        subjectKey,
+        txType: 'CREDIT',
+        amountCents: parsedAmount,
+        balanceAfterCents: nextBalance,
+        createdAtIso,
+      });
+
+      db.prepare(
+        'UPDATE wallet_accounts SET balance_cents = ?, updated_at_ms = ? WHERE subject_key = ?;'
+      ).run(nextBalance, nowMs, subjectKey);
+
+      db.prepare(`
+        INSERT INTO wallet_transactions (
+          tx_id, idempotency_key, subject_key, tx_type, amount_cents,
+          balance_after_cents, description, receipt_sig, created_at_iso
+        ) VALUES (?, ?, ?, 'CREDIT', ?, ?, ?, ?, ?);
+      `).run(txId, cleanIdem, subjectKey, parsedAmount, nextBalance, cleanDesc, receipt, createdAtIso);
+
+      return {
+        ok: true,
+        replayed: false,
+        balanceCents: nextBalance,
+        currency: 'USD',
+        transaction: {
+          txId,
+          type: 'CREDIT',
+          amountCents: parsedAmount,
+          balanceAfterCents: nextBalance,
+          description: cleanDesc,
+          receipt,
+          createdAtIso,
+        },
+      };
+    });
+  }
+
+  function chargeWallet({
+    rawSubject,
+    amountCents,
+    description = 'Neon Pay Purchase',
+    idempotencyKey = '',
+    grantTier = null,
+    quotaStore = null,
+  }) {
+    const parsedAmount = Math.trunc(Number(amountCents));
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 1_000_000) {
+      throw new Error('amountCents must be a positive integer between 1 and 1000000.');
+    }
+    const subjectKey = normalizeQuotaSubject(rawSubject);
+    const cleanIdem = String(idempotencyKey || '').trim().slice(0, 128);
+    const cleanDesc = String(description || 'Neon Pay Purchase').trim().slice(0, 160);
+    const nowMs = now();
+    const createdAtIso = new Date(nowMs).toISOString();
+    const cleanTier = grantTier === 'PRO' || grantTier === 'ULTRA' ? grantTier : null;
+
+    return withTransaction(() => {
+      if (cleanIdem) {
+        const existing = db
+          .prepare(
+            'SELECT tx_id, tx_type, amount_cents, balance_after_cents, description, receipt_sig, created_at_iso FROM wallet_transactions WHERE subject_key = ? AND idempotency_key = ?;'
+          )
+          .get(subjectKey, cleanIdem);
+        if (existing) {
+          const currentBalance = ensureWalletAccountTx(subjectKey, nowMs);
+          return {
+            ok: true,
+            replayed: true,
+            balanceCents: currentBalance,
+            currency: 'USD',
+            transaction: formatTx(existing),
+            grantedTier: cleanTier,
+          };
+        }
+      }
+
+      const priorBalance = ensureWalletAccountTx(subjectKey, nowMs);
+      if (priorBalance < parsedAmount) {
+        return {
+          ok: false,
+          code: 'INSUFFICIENT_FUNDS',
+          balanceCents: priorBalance,
+          requiredCents: parsedAmount,
+          currency: 'USD',
+        };
+      }
+
+      const nextBalance = priorBalance - parsedAmount;
+      const txId = `np_db_${crypto.randomBytes(8).toString('hex')}`;
+      const receipt = signReceipt({
+        txId,
+        subjectKey,
+        txType: 'DEBIT',
+        amountCents: parsedAmount,
+        balanceAfterCents: nextBalance,
+        createdAtIso,
+      });
+
+      db.prepare(
+        'UPDATE wallet_accounts SET balance_cents = ?, updated_at_ms = ? WHERE subject_key = ?;'
+      ).run(nextBalance, nowMs, subjectKey);
+
+      db.prepare(`
+        INSERT INTO wallet_transactions (
+          tx_id, idempotency_key, subject_key, tx_type, amount_cents,
+          balance_after_cents, description, receipt_sig, created_at_iso
+        ) VALUES (?, ?, ?, 'DEBIT', ?, ?, ?, ?, ?);
+      `).run(txId, cleanIdem, subjectKey, parsedAmount, nextBalance, cleanDesc, receipt, createdAtIso);
+
+      let quotaStatus = null;
+      if (cleanTier && quotaStore) {
+        const periodEndIso = new Date(nowMs + 30 * 86_400_000).toISOString();
+        const updated = quotaStore.setEntitlement({
+          accountKey: subjectKey,
+          tier: cleanTier,
+          subscriptionId: txId,
+          subscriptionStatus: 'active',
+          currentPeriodEndIso: periodEndIso,
+        });
+        quotaStatus = updated?.status || null;
+      }
+
+      return {
+        ok: true,
+        replayed: false,
+        balanceCents: nextBalance,
+        currency: 'USD',
+        transaction: {
+          txId,
+          type: 'DEBIT',
+          amountCents: parsedAmount,
+          balanceAfterCents: nextBalance,
+          description: cleanDesc,
+          receipt,
+          createdAtIso,
+        },
+        grantedTier: cleanTier,
+        quotaStatus,
+      };
+    });
+  }
+
+  function createVoucher({ code = '', amountCents, label = 'Neon Pay Voucher' } = {}) {
+    const parsedAmount = Math.trunc(Number(amountCents));
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 1_000_000) {
+      throw new Error('Voucher amountCents must be between 1 and 1000000.');
+    }
+    const cleanCode = String(
+      code || `NEON-${crypto.randomBytes(3).toString('hex').toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`
+    )
+      .trim()
+      .toUpperCase();
+    if (cleanCode.length < 8 || cleanCode.length > 64) {
+      throw new Error('Voucher code must be 8 to 64 characters.');
+    }
+    const codeHash = hashVoucherCode(cleanCode);
+    const createdAtIso = new Date(now()).toISOString();
+    const cleanLabel = String(label || 'Neon Pay Voucher').trim().slice(0, 120);
+    withTransaction(() => {
+      db.prepare(`
+        INSERT INTO wallet_vouchers (code_hash, amount_cents, label, created_at_iso)
+        VALUES (?, ?, ?, ?);
+      `).run(codeHash, parsedAmount, cleanLabel, createdAtIso);
+    });
+    return { code: cleanCode, amountCents: parsedAmount, label: cleanLabel, createdAtIso };
+  }
+
+  function redeemVoucher({ rawSubject, code }) {
+    const cleanCode = String(code || '').trim();
+    if (cleanCode.length < 8 || cleanCode.length > 64) {
+      return { ok: false, code: 'INVALID_VOUCHER', error: 'Enter a valid Neon Pay voucher code.' };
+    }
+    const codeHash = hashVoucherCode(cleanCode);
+    const subjectKey = normalizeQuotaSubject(rawSubject);
+    const nowMs = now();
+    const redeemedAtIso = new Date(nowMs).toISOString();
+
+    return withTransaction(() => {
+      const voucher = db
+        .prepare('SELECT code_hash, amount_cents, label, redeemed_by FROM wallet_vouchers WHERE code_hash = ?;')
+        .get(codeHash);
+      if (!voucher) {
+        return { ok: false, code: 'VOUCHER_NOT_FOUND', error: 'Voucher code was not found.' };
+      }
+      if (voucher.redeemed_by) {
+        return {
+          ok: false,
+          code: 'VOUCHER_ALREADY_REDEEMED',
+          error: 'This voucher code has already been redeemed.',
+        };
+      }
+      db.prepare(
+        'UPDATE wallet_vouchers SET redeemed_by = ?, redeemed_at_iso = ? WHERE code_hash = ?;'
+      ).run(subjectKey, redeemedAtIso, codeHash);
+
+      const credited = creditWallet({
+        rawSubject,
+        amountCents: Number(voucher.amount_cents),
+        description: `Voucher: ${voucher.label || 'Neon Pay Credit'}`,
+        idempotencyKey: `voucher_${codeHash}`,
+      });
+      return {
+        ok: true,
+        amountCents: Number(voucher.amount_cents),
+        balanceCents: credited.balanceCents,
+        currency: 'USD',
+        transaction: credited.transaction,
+      };
+    });
+  }
+
+  function transferWallet({
+    rawFromSubject,
+    rawToSubject,
+    amountCents,
+    note = '',
+    idempotencyKey = '',
+  }) {
+    const parsedAmount = Math.trunc(Number(amountCents));
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 500_000) {
+      return { ok: false, code: 'INVALID_AMOUNT', error: 'amountCents must be between 1 and 500000.' };
+    }
+    const cleanTo = String(rawToSubject || '').trim();
+    if (cleanTo.length < 4) {
+      return { ok: false, code: 'INVALID_RECIPIENT', error: 'Enter a valid recipient Wallet ID or account.' };
+    }
+    const fromKey = resolveWalletSubjectKey(rawFromSubject);
+    const toKey = resolveWalletSubjectKey(cleanTo);
+    if (fromKey === toKey) {
+      return { ok: false, code: 'SELF_TRANSFER_NOT_ALLOWED', error: 'Cannot transfer Neon Pay credits to your own wallet.' };
+    }
+    const cleanIdem = String(idempotencyKey || '').trim().slice(0, 128);
+    const cleanNote = String(note || '').trim().slice(0, 120);
+    const nowMs = now();
+    const createdAtIso = new Date(nowMs).toISOString();
+
+    return withTransaction(() => {
+      if (cleanIdem) {
+        const existing = db
+          .prepare(
+            'SELECT tx_id, tx_type, amount_cents, balance_after_cents, description, receipt_sig, created_at_iso FROM wallet_transactions WHERE subject_key = ? AND idempotency_key = ?;'
+          )
+          .get(fromKey, cleanIdem);
+        if (existing) {
+          const senderBal = ensureWalletAccountTx(fromKey, nowMs);
+          return {
+            ok: true,
+            replayed: true,
+            balanceCents: senderBal,
+            currency: 'USD',
+            recipientAccountKey: toKey,
+            transaction: formatTx(existing),
+          };
+        }
+      }
+
+      const senderPrior = ensureWalletAccountTx(fromKey, nowMs);
+      if (senderPrior < parsedAmount) {
+        return {
+          ok: false,
+          code: 'INSUFFICIENT_FUNDS',
+          balanceCents: senderPrior,
+          requiredCents: parsedAmount,
+          currency: 'USD',
+          error: 'Insufficient Neon Pay balance for this transfer.',
+        };
+      }
+
+      const recipientPrior = ensureWalletAccountTx(toKey, nowMs);
+      const senderNext = senderPrior - parsedAmount;
+      const recipientNext = recipientPrior + parsedAmount;
+
+      const debitTxId = `np_trd_${crypto.randomBytes(8).toString('hex')}`;
+      const creditTxId = `np_trc_${crypto.randomBytes(8).toString('hex')}`;
+      const debitDesc = cleanNote ? `Sent to ${toKey}: ${cleanNote}` : `Sent to ${toKey}`;
+      const creditDesc = cleanNote ? `Received from ${fromKey}: ${cleanNote}` : `Received from ${fromKey}`;
+
+      const debitReceipt = signReceipt({
+        txId: debitTxId,
+        subjectKey: fromKey,
+        txType: 'DEBIT',
+        amountCents: parsedAmount,
+        balanceAfterCents: senderNext,
+        createdAtIso,
+      });
+      const creditReceipt = signReceipt({
+        txId: creditTxId,
+        subjectKey: toKey,
+        txType: 'CREDIT',
+        amountCents: parsedAmount,
+        balanceAfterCents: recipientNext,
+        createdAtIso,
+      });
+
+      db.prepare('UPDATE wallet_accounts SET balance_cents = ?, updated_at_ms = ? WHERE subject_key = ?;')
+        .run(senderNext, nowMs, fromKey);
+      db.prepare('UPDATE wallet_accounts SET balance_cents = ?, updated_at_ms = ? WHERE subject_key = ?;')
+        .run(recipientNext, nowMs, toKey);
+
+      db.prepare(`
+        INSERT INTO wallet_transactions (
+          tx_id, idempotency_key, subject_key, tx_type, amount_cents,
+          balance_after_cents, description, receipt_sig, created_at_iso
+        ) VALUES (?, ?, ?, 'DEBIT', ?, ?, ?, ?, ?);
+      `).run(debitTxId, cleanIdem, fromKey, parsedAmount, senderNext, debitDesc.slice(0, 160), debitReceipt, createdAtIso);
+
+      db.prepare(`
+        INSERT INTO wallet_transactions (
+          tx_id, idempotency_key, subject_key, tx_type, amount_cents,
+          balance_after_cents, description, receipt_sig, created_at_iso
+        ) VALUES (?, ?, ?, 'CREDIT', ?, ?, ?, ?, ?);
+      `).run(
+        creditTxId,
+        cleanIdem ? `xfer_in_${cleanIdem}` : '',
+        toKey,
+        parsedAmount,
+        recipientNext,
+        creditDesc.slice(0, 160),
+        creditReceipt,
+        createdAtIso
+      );
+
+      return {
+        ok: true,
+        replayed: false,
+        balanceCents: senderNext,
+        currency: 'USD',
+        recipientAccountKey: toKey,
+        transaction: {
+          txId: debitTxId,
+          type: 'DEBIT',
+          amountCents: parsedAmount,
+          balanceAfterCents: senderNext,
+          description: debitDesc.slice(0, 160),
+          receipt: debitReceipt,
+          createdAtIso,
+        },
+      };
+    });
+  }
+
+  function createFundingRequest({ rawSubject, amountCents, note = '' }) {
+    const parsedAmount = Math.trunc(Number(amountCents));
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 100 || parsedAmount > 500_000) {
+      return { ok: false, code: 'INVALID_AMOUNT', error: 'Top-up request must be between $1.00 and $5,000.00.' };
+    }
+    const subjectKey = resolveWalletSubjectKey(rawSubject);
+    const cleanNote = String(note || '').trim().slice(0, 140);
+    const createdAtIso = new Date(now()).toISOString();
+
+    return withTransaction(() => {
+      const openCount = db
+        .prepare("SELECT COUNT(*) AS c FROM wallet_funding_requests WHERE subject_key = ? AND status = 'PENDING';")
+        .get(subjectKey).c;
+      if (openCount >= 5) {
+        return {
+          ok: false,
+          code: 'TOO_MANY_PENDING_REQUESTS',
+          error: 'You already have 5 pending top-up requests waiting for approval.',
+        };
+      }
+      const requestId = `npreq_${crypto.randomBytes(8).toString('hex')}`;
+      const referenceCode = `NPR-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      db.prepare(`
+        INSERT INTO wallet_funding_requests (
+          request_id, subject_key, amount_cents, reference_code, note, status, created_at_iso, resolved_at_iso
+        ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, '');
+      `).run(requestId, subjectKey, parsedAmount, referenceCode, cleanNote, createdAtIso);
+      return {
+        ok: true,
+        request: {
+          requestId,
+          accountKey: subjectKey,
+          amountCents: parsedAmount,
+          referenceCode,
+          note: cleanNote,
+          status: 'PENDING',
+          createdAtIso,
+          resolvedAtIso: '',
+        },
+      };
+    });
+  }
+
+  function listPendingFundingRequests({ limit = 50 } = {}) {
+    const rows = db
+      .prepare(
+        "SELECT request_id, subject_key, amount_cents, reference_code, note, status, created_at_iso, resolved_at_iso FROM wallet_funding_requests WHERE status = 'PENDING' ORDER BY rowid ASC LIMIT ?;"
+      )
+      .all(Math.max(1, Math.min(200, Number(limit) || 50)));
+    return rows.map(formatFundingRequest);
+  }
+
+  function resolveFundingRequest({ requestId, approve = true }) {
+    const cleanId = String(requestId || '').trim();
+    if (!cleanId) {
+      return { ok: false, code: 'INVALID_REQUEST_ID', error: 'requestId is required.' };
+    }
+    const resolvedAtIso = new Date(now()).toISOString();
+    return withTransaction(() => {
+      const existing = db
+        .prepare(
+          'SELECT request_id, subject_key, amount_cents, reference_code, note, status, created_at_iso, resolved_at_iso FROM wallet_funding_requests WHERE request_id = ?;'
+        )
+        .get(cleanId);
+      if (!existing) {
+        return { ok: false, code: 'REQUEST_NOT_FOUND', error: 'Top-up request not found.' };
+      }
+      if (existing.status !== 'PENDING') {
+        return {
+          ok: false,
+          code: 'REQUEST_ALREADY_RESOLVED',
+          error: `Top-up request was already ${existing.status.toLowerCase()}.`,
+          request: formatFundingRequest(existing),
+        };
+      }
+      const nextStatus = approve ? 'APPROVED' : 'DECLINED';
+      db.prepare(
+        'UPDATE wallet_funding_requests SET status = ?, resolved_at_iso = ? WHERE request_id = ?;'
+      ).run(nextStatus, resolvedAtIso, cleanId);
+
+      let credited = null;
+      if (approve) {
+        credited = creditWallet({
+          rawSubject: existing.subject_key,
+          amountCents: Number(existing.amount_cents),
+          description: `Approved Top-Up (${existing.reference_code})`,
+          idempotencyKey: `req_${cleanId}`,
+        });
+      }
+      return {
+        ok: true,
+        status: nextStatus,
+        request: formatFundingRequest({ ...existing, status: nextStatus, resolved_at_iso: resolvedAtIso }),
+        ...(credited ? { balanceCents: credited.balanceCents, transaction: credited.transaction } : {}),
+      };
+    });
+  }
+
+  return {
+    getWallet,
+    creditWallet,
+    chargeWallet,
+    transferWallet,
+    createVoucher,
+    redeemVoucher,
+    createFundingRequest,
+    listPendingFundingRequests,
+    resolveFundingRequest,
+    storeFilePath: sqliteHandle.dbFilePath,
+    storageEngine: 'sqlite',
+  };
+}
+

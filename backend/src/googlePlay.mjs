@@ -9,6 +9,12 @@ const ACTIVE_SUBSCRIPTION_STATES = new Set([
   'SUBSCRIPTION_STATE_IN_GRACE_PERIOD',
 ]);
 
+export const GOOGLE_PLAY_CREDIT_PACKS = Object.freeze({
+  neon_credits_10: 1000,
+  neon_credits_25: 2500,
+  neon_credits_50: 5000,
+});
+
 /**
  * Computes a deterministic, non-reversible identifier for storing purchase token
  * ownership and RTDN lookups without storing or logging raw Google Play tokens.
@@ -270,13 +276,87 @@ export function createGooglePlayClient({
     }
   }
 
+  async function verifyProductPurchase({ purchaseToken, productId, packageNameOverride = '' }) {
+    if (!packageName || !serviceAccount) {
+      const err = new Error('Google Play Billing verification is not configured on the server.');
+      err.code = 'GOOGLE_PLAY_NOT_CONFIGURED';
+      err.status = 503;
+      throw err;
+    }
+    const cleanToken = String(purchaseToken || '').trim();
+    const cleanProductId = String(productId || '').trim();
+    if (!cleanToken || cleanToken.length < 10 || cleanToken.length > 4096) {
+      const err = new Error('Invalid Google Play purchase token.');
+      err.code = 'INVALID_PURCHASE_TOKEN';
+      err.status = 400;
+      throw err;
+    }
+    const creditCents = GOOGLE_PLAY_CREDIT_PACKS[cleanProductId] || 0;
+    if (!creditCents) {
+      const err = new Error('Unrecognized Google Play credit pack product ID.');
+      err.code = 'UNKNOWN_PRODUCT_ID';
+      err.status = 400;
+      throw err;
+    }
+    const targetPackage = String(packageNameOverride || packageName).trim();
+    if (targetPackage !== packageName) {
+      const err = new Error('Package name does not match configured Android application ID.');
+      err.code = 'PACKAGE_MISMATCH';
+      err.status = 400;
+      throw err;
+    }
+
+    const accessToken = await getAccessToken();
+    const url =
+      `${apiBaseUrl}/androidpublisher/v3/applications/` +
+      `${encodeURIComponent(packageName)}/purchases/products/` +
+      `${encodeURIComponent(cleanProductId)}/tokens/` +
+      `${encodeURIComponent(cleanToken)}`;
+
+    const response = await fetchWithTimeout(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+      },
+    });
+    const text = await response.text();
+    let data = null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+    if (response.status === 404 || response.status === 410) {
+      return { found: false, purchased: false, creditCents: 0, orderId: '', obfuscatedExternalAccountId: '' };
+    }
+    if (!response.ok || !data || typeof data !== 'object') {
+      const err = new Error(`Google Play product lookup failed (HTTP ${response.status}).`);
+      err.code = 'GOOGLE_PLAY_LOOKUP_FAILED';
+      err.status = response.status === 400 ? 400 : 502;
+      throw err;
+    }
+
+    const purchaseState = Number(data.purchaseState);
+    return {
+      found: true,
+      purchased: purchaseState === 0,
+      creditCents,
+      productId: cleanProductId,
+      orderId: String(data.orderId || '').trim(),
+      obfuscatedExternalAccountId: String(data.obfuscatedExternalAccountId || '').trim(),
+    };
+  }
+
   return Object.freeze({
     isConfigured,
+    isVerifierReady: Boolean(packageName && serviceAccount),
     packageName,
     rtdnConfigured: Boolean(rtdnSecret),
     productPro,
     productUltra,
     verifySubscriptionPurchase,
+    verifyProductPurchase,
     decodeRtdnNotification,
   });
 }

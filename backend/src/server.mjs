@@ -24,6 +24,7 @@ import { createFootballDataClient, FOOTBALL_COMPETITIONS } from './footballData.
 import {
   computeObfuscatedAccountId,
   createGooglePlayClient,
+  GOOGLE_PLAY_CREDIT_PACKS,
   hashPurchaseToken,
 } from './googlePlay.mjs';
 import { createPayPalClient } from './paypal.mjs';
@@ -36,7 +37,9 @@ import {
   createSqliteOrderStore,
   createSqliteQuotaStore,
   createSqliteRevocationStore,
+  createSqliteWalletStore,
   migrateLegacyJsonIntoSqlite,
+  NEON_PAY_PLAN_PRICES_CENTS,
 } from './sqliteStores.mjs';
 import { createOrderStore } from './store.mjs';
 import { createStripeClient, summarizeStripePaymentMethod } from './stripe.mjs';
@@ -393,6 +396,7 @@ export function createRequestHandler({
   secretStore = null,
   store,
   quotaStore,
+  walletStore = null,
   revocationStore = null,
   firebaseAuthVerifier = null,
   fetchImpl = globalThis.fetch,
@@ -420,6 +424,18 @@ export function createRequestHandler({
       persistDir: initialConfig.orderStoreDir,
       now,
     });
+  const activeWalletStore =
+    walletStore ||
+    createSqliteWalletStore(
+      openSqliteDb({
+        persistDir: initialConfig.orderStoreDir,
+        filename: initialConfig.orderStoreDir && initialConfig.storageEngine === 'sqlite' ? 'neon-ai.db' : 'neon-wallet.db',
+      }),
+      {
+        signingSecretProvider: () => getActiveConfig().authTokenSecret || '',
+        now,
+      }
+    );
 
   const allowRate = createRateLimiter({ limitPerMinute: initialConfig.rateLimitPerMinute, now });
   const allowAuthRate = createRateLimiter({ limitPerMinute: 10, now });
@@ -431,6 +447,7 @@ export function createRequestHandler({
   const searchCache = createShortTtlSearchCache({ ttlMs: 30_000, maxEntries: 100, now });
   const inFlightIssuance = new Set();
   const inFlightCheckoutKeys = new Set();
+  const inFlightTopUpKeys = new Set();
   const revokedJtis = activeRevocationStore;
 
   let cachedFirebaseProjectId = '';
@@ -806,10 +823,13 @@ export function createRequestHandler({
   }
 
   function resolvePaymentProvider(requestedRaw, activeConfig, services) {
-    if (!activeConfig.allowThirdPartyPayments) {
-      return 'google_play';
-    }
     const requested = String(requestedRaw || '').trim().toLowerCase();
+    if (!activeConfig.allowThirdPartyPayments) {
+      if (requested === 'google_play') return 'google_play';
+      if (requested === 'neon_pay') return 'neon_pay';
+      return activeConfig.defaultPaymentProvider === 'google_play' ? 'google_play' : 'neon_pay';
+    }
+    if (requested === 'neon_pay') return 'neon_pay';
     if (requested === 'google_play') return 'google_play';
     if (requested === 'stripe') return 'stripe';
     if (requested === 'paypal') return 'paypal';
@@ -819,10 +839,10 @@ export function createRequestHandler({
     if (activeConfig.defaultPaymentProvider === 'paypal' && services.paypal.isConfigured) {
       return 'paypal';
     }
-    if (services.googlePlay.isConfigured) return 'google_play';
-    if (services.paypal.isConfigured) return 'paypal';
-    if (services.stripe.isConfigured) return 'stripe';
-    return activeConfig.defaultPaymentProvider || 'google_play';
+    if (activeConfig.defaultPaymentProvider === 'google_play' && services.googlePlay.isConfigured) {
+      return 'google_play';
+    }
+    return activeConfig.defaultPaymentProvider || 'neon_pay';
   }
 
   async function handleGooglePlayRtdnWebhook(req, res, activeConfig, services) {
@@ -1553,6 +1573,72 @@ export function createRequestHandler({
         return sendJson(res, 200, { ok: true, vaultState: secretStore.getVaultState() });
       }
 
+      if (req.method === 'GET' && pathname === '/api/setup/wallet') {
+        if (!allowAuthRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many setup requests. Please wait a minute.' });
+        }
+        if (!requireSetupSession(req, res, activeConfig)) return;
+        return sendJson(res, 200, {
+          ok: true,
+          pendingRequests: activeWalletStore.listPendingFundingRequests(),
+          planPricesCents: NEON_PAY_PLAN_PRICES_CENTS,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/setup/vouchers') {
+        if (!allowAuthRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many setup requests. Please wait a minute.' });
+        }
+        if (!requireSetupSession(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const voucher = activeWalletStore.createVoucher({
+          code: body?.code || '',
+          amountCents: body?.amountCents,
+          label: body?.label || 'Neon Pay Gift Voucher',
+        });
+        return sendJson(res, 201, { ok: true, voucher });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/setup/wallet/requests/resolve') {
+        if (!allowAuthRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many setup requests. Please wait a minute.' });
+        }
+        if (!requireSetupSession(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const result = activeWalletStore.resolveFundingRequest({
+          requestId: body?.requestId,
+          approve: body?.approve !== false,
+        });
+        if (!result.ok) {
+          const status = result.code === 'REQUEST_NOT_FOUND' ? 404 : result.code === 'REQUEST_ALREADY_RESOLVED' ? 409 : 400;
+          return sendJson(res, status, result);
+        }
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/setup/wallet/credit') {
+        if (!allowAuthRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many setup requests. Please wait a minute.' });
+        }
+        if (!requireSetupSession(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const targetSubject = String(body?.accountId || '').trim();
+        if (!targetSubject) {
+          return sendJson(res, 400, { error: 'accountId is required.' });
+        }
+        const credited = activeWalletStore.creditWallet({
+          rawSubject: targetSubject,
+          amountCents: body?.amountCents,
+          description: body?.description || 'Owner Credit',
+          idempotencyKey: body?.idempotencyKey || '',
+        });
+        return sendJson(res, 200, credited);
+      }
+
       // Health & configuration status (booleans only, never leaks secrets)
       if (req.method === 'GET' && (pathname === '/' || pathname === '/health' || pathname === '/v1/status')) {
         const aiCouncilStatus = services.aiCouncil.getStatus();
@@ -1587,7 +1673,10 @@ export function createRequestHandler({
             duffelConfigured: services.duffel.isConfigured,
             defaultPaymentProvider: resolvePaymentProvider('', activeConfig, services),
             thirdPartyPaymentsEnabled: activeConfig.allowThirdPartyPayments,
+            neonPayConfigured: true,
+            neonPayRequiresCredentials: false,
             googlePlayConfigured: services.googlePlay.isConfigured,
+            googlePlayVerifierReady: services.googlePlay.isVerifierReady,
             googlePlayRtdnConfigured: services.googlePlay.rtdnConfigured,
             googlePlayPackageName: activeConfig.googlePlay.packageName,
             googlePlayProductPro: activeConfig.googlePlay.productPro,
@@ -1631,13 +1720,9 @@ export function createRequestHandler({
                 (services.paypal.isConfigured || services.stripe.isConfigured) &&
                 publicUrlOk
               : false,
-            subscriptionBillingReady: activeConfig.allowThirdPartyPayments
-              ? Boolean(
-                  services.googlePlay.isConfigured ||
-                    services.paypal.isConfigured ||
-                    services.stripe.isConfigured
-                )
-              : services.googlePlay.isConfigured,
+            subscriptionBillingReady: true,
+            neonPayReady: true,
+            credentialsRequired: false,
             aiCouncilReadyCount,
             aiIntentReady: services.agentIntent.isConfigured,
             footballDataReady: services.football.isConfigured,
@@ -1850,23 +1935,39 @@ export function createRequestHandler({
         });
       }
 
-      // Payment provider discovery (first-party Google Play Billing only by default)
+      // Payment provider discovery (zero-credential Neon Pay first-party; Play/third-party only when configured)
       if (req.method === 'GET' && pathname === '/v1/billing/providers') {
         const defaultProvider = resolvePaymentProvider('', activeConfig, services);
         const providers = [
           {
+            id: 'neon_pay',
+            label: 'Neon Pay',
+            configured: true,
+            subscriptionReady: true,
+            requiresCredentials: false,
+            firstParty: true,
+            fundingModes: ['topup_request', 'voucher', 'p2p_transfer'],
+            pricesCents: NEON_PAY_PLAN_PRICES_CENTS,
+            optional: false,
+          },
+        ];
+        if (services.googlePlay.isConfigured) {
+          providers.push({
             id: 'google_play',
             label: 'Google Play Billing',
             configured: services.googlePlay.isConfigured,
             subscriptionReady: services.googlePlay.isConfigured,
+            verifierReady: services.googlePlay.isVerifierReady,
+            requiresCredentials: true,
             firstParty: true,
             products: {
               PRO: activeConfig.googlePlay.productPro,
               ULTRA: activeConfig.googlePlay.productUltra,
             },
-            optional: false,
-          },
-        ];
+            creditPacks: GOOGLE_PLAY_CREDIT_PACKS,
+            optional: true,
+          });
+        }
         if (activeConfig.allowThirdPartyPayments) {
           providers.push(
             {
@@ -1899,6 +2000,344 @@ export function createRequestHandler({
           thirdPartyPaymentsEnabled: activeConfig.allowThirdPartyPayments,
           providers,
         });
+      }
+
+      // First-party Neon Pay closed-loop wallet & signed receipt ledger
+      if (req.method === 'GET' && pathname === '/v1/wallet') {
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        if (!isPerUserAuth(req)) {
+          return sendJson(res, 403, { error: 'Verified per-user sign-in is required to view your Neon Pay wallet.' });
+        }
+        const subject = req.authContext.accountId;
+        if (!allowAccountRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many wallet requests for this account.' });
+        }
+        const wallet = activeWalletStore.getWallet(subject);
+        return sendJson(res, 200, {
+          ok: true,
+          ...wallet,
+          planPricesCents: NEON_PAY_PLAN_PRICES_CENTS,
+          creditPacks: GOOGLE_PLAY_CREDIT_PACKS,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/wallet/redeem') {
+        if (!allowCheckoutRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many voucher redemption attempts.' });
+        }
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        if (!isPerUserAuth(req)) {
+          return sendJson(res, 403, { error: 'Verified per-user sign-in is required to redeem a voucher.' });
+        }
+        const subject = req.authContext.accountId;
+        if (!allowAccountCheckoutRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many voucher requests for this account.' });
+        }
+        const body = parseJsonBody(await readBoundedBody(req));
+        const outcome = activeWalletStore.redeemVoucher({
+          rawSubject: subject,
+          code: body?.code,
+        });
+        if (!outcome.ok) {
+          const status =
+            outcome.code === 'VOUCHER_NOT_FOUND'
+              ? 404
+              : outcome.code === 'VOUCHER_ALREADY_REDEEMED'
+                ? 409
+                : 400;
+          return sendJson(res, status, { ok: false, error: outcome.error, code: outcome.code });
+        }
+        return sendJson(res, 200, outcome);
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/wallet/topup/google-play') {
+        if (!allowCheckoutRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many top-up verification requests.' });
+        }
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        if (!isPerUserAuth(req)) {
+          return sendJson(res, 403, { error: 'Verified per-user sign-in is required to verify a top-up.' });
+        }
+        const subject = req.authContext.accountId;
+        if (!allowAccountCheckoutRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many top-up verification requests for this account.' });
+        }
+        if (!services.googlePlay.isVerifierReady) {
+          return sendJson(res, 503, {
+            error: 'Google Play Billing server verification is not configured yet.',
+            code: 'GOOGLE_PLAY_NOT_CONFIGURED',
+          });
+        }
+        const body = parseJsonBody(await readBoundedBody(req));
+        const purchaseToken = String(body?.purchaseToken || '').trim();
+        const productId = String(body?.productId || '').trim();
+        const packageName = String(body?.packageName || activeConfig.googlePlay.packageName).trim();
+        if (!purchaseToken || purchaseToken.length < 10) {
+          return sendJson(res, 400, { error: 'purchaseToken is required.' });
+        }
+        if (!GOOGLE_PLAY_CREDIT_PACKS[productId]) {
+          return sendJson(res, 400, { error: 'Unrecognized Google Play credit pack product ID.', code: 'UNKNOWN_PRODUCT_ID' });
+        }
+        const eventKey = `gp_inapp_${hashPurchaseToken(purchaseToken)}`;
+        if (activeStore.hasProcessedEvent(eventKey)) {
+          return sendJson(res, 409, {
+            error: 'This Google Play top-up has already been credited.',
+            code: 'TOPUP_ALREADY_CREDITED',
+          });
+        }
+        if (inFlightTopUpKeys.has(eventKey)) {
+          return sendJson(res, 409, {
+            error: 'This top-up is already being verified.',
+            code: 'TOPUP_IN_PROGRESS',
+          });
+        }
+        inFlightTopUpKeys.add(eventKey);
+        try {
+          const verified = await services.googlePlay.verifyProductPurchase({
+            purchaseToken,
+            productId,
+            packageNameOverride: packageName,
+          });
+          if (!verified.found) {
+            return sendJson(res, 404, {
+              error: 'Credit pack purchase was not found in Google Play.',
+              code: 'PURCHASE_NOT_FOUND',
+            });
+          }
+          if (!verified.purchased) {
+            return sendJson(res, 402, {
+              error: 'Google Play purchase is still pending or canceled.',
+              code: 'PURCHASE_NOT_COMPLETED',
+            });
+          }
+          const expectedObfuscated = computeObfuscatedAccountId(subject);
+          if (
+            verified.obfuscatedExternalAccountId &&
+            !constantTimeEqualString(
+              verified.obfuscatedExternalAccountId.toLowerCase(),
+              expectedObfuscated.toLowerCase()
+            )
+          ) {
+            return sendJson(res, 403, {
+              error: 'Google Play purchase account identifier does not match signed-in user.',
+              code: 'PURCHASE_ACCOUNT_MISMATCH',
+            });
+          }
+          if (activeStore.hasProcessedEvent(eventKey)) {
+            return sendJson(res, 409, {
+              error: 'This Google Play top-up has already been credited.',
+              code: 'TOPUP_ALREADY_CREDITED',
+            });
+          }
+          const credited = activeWalletStore.creditWallet({
+            rawSubject: subject,
+            amountCents: verified.creditCents,
+            description: `Google Play Top-Up (${productId})`,
+            idempotencyKey: eventKey,
+          });
+          activeStore.markEventProcessed(eventKey);
+          return sendJson(res, 200, {
+            ok: true,
+            provider: 'google_play',
+            productId,
+            amountCents: verified.creditCents,
+            balanceCents: credited.balanceCents,
+            currency: credited.currency,
+            receipt: credited.transaction.receipt,
+            transaction: credited.transaction,
+          });
+        } finally {
+          inFlightTopUpKeys.delete(eventKey);
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/wallet/charge') {
+        if (!allowCheckoutRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many Neon Pay charge requests.' });
+        }
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        if (!isPerUserAuth(req)) {
+          return sendJson(res, 403, { error: 'Verified per-user sign-in is required to pay with Neon Pay.' });
+        }
+        const subject = req.authContext.accountId;
+        if (!allowAccountCheckoutRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many Neon Pay requests for this account.' });
+        }
+        const body = parseJsonBody(await readBoundedBody(req));
+        const kind = String(body?.kind || '').trim().toLowerCase();
+        const idempotencyKey = String(req.headers['idempotency-key'] || body?.idempotencyKey || '')
+          .trim()
+          .slice(0, 128);
+
+        let amountCents = 0;
+        let description = '';
+        let grantTier = null;
+
+        if (kind === 'subscription') {
+          const tier = String(body?.tier || '').trim().toUpperCase();
+          if (tier !== 'PRO' && tier !== 'ULTRA') {
+            return sendJson(res, 400, { error: 'tier must be PRO or ULTRA.' });
+          }
+          amountCents = NEON_PAY_PLAN_PRICES_CENTS[tier];
+          description = `Neon AI ${tier} Plan (30 days)`;
+          grantTier = tier;
+        } else if (kind === 'order') {
+          amountCents = Math.trunc(Number(body?.amountCents));
+          if (!Number.isFinite(amountCents) || amountCents <= 0 || amountCents > 500_000) {
+            return sendJson(res, 400, { error: 'amountCents must be an integer between 1 and 500000.' });
+          }
+          description = String(body?.description || 'Neon Store Order').trim().slice(0, 160);
+          if (!description) {
+            return sendJson(res, 400, { error: 'description is required.' });
+          }
+        } else {
+          return sendJson(res, 400, { error: 'kind must be subscription or order.' });
+        }
+
+        const outcome = activeWalletStore.chargeWallet({
+          rawSubject: subject,
+          amountCents,
+          description,
+          idempotencyKey,
+          grantTier,
+          quotaStore: grantTier ? activeQuotaStore : null,
+        });
+        if (!outcome.ok && outcome.code === 'INSUFFICIENT_FUNDS') {
+          return sendJson(res, 402, {
+            ok: false,
+            error: 'Insufficient Neon Pay balance. Redeem a Neon Pay voucher or add funds via Google Play.',
+            code: 'INSUFFICIENT_FUNDS',
+            balanceCents: outcome.balanceCents,
+            requiredCents: outcome.requiredCents,
+            currency: outcome.currency,
+          });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          provider: 'neon_pay',
+          replayed: outcome.replayed,
+          balanceCents: outcome.balanceCents,
+          currency: outcome.currency,
+          receipt: outcome.transaction.receipt,
+          transaction: outcome.transaction,
+          ...(outcome.grantedTier ? { tier: outcome.grantedTier } : {}),
+          ...(outcome.quotaStatus ? { quota: outcome.quotaStatus } : {}),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/wallet/requests') {
+        if (!allowCheckoutRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many top-up requests.' });
+        }
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        if (!isPerUserAuth(req)) {
+          return sendJson(res, 403, { error: 'Verified per-user sign-in is required to request Neon Pay top-up.' });
+        }
+        const subject = req.authContext.accountId;
+        if (!allowAccountCheckoutRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many top-up requests for this account.' });
+        }
+        const body = parseJsonBody(await readBoundedBody(req));
+        const outcome = activeWalletStore.createFundingRequest({
+          rawSubject: subject,
+          amountCents: body?.amountCents,
+          note: body?.note || '',
+        });
+        if (!outcome.ok) {
+          const status = outcome.code === 'TOO_MANY_PENDING_REQUESTS' ? 429 : 400;
+          return sendJson(res, status, outcome);
+        }
+        return sendJson(res, 201, outcome);
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/wallet/transfer') {
+        if (!allowCheckoutRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many Neon Pay transfer requests.' });
+        }
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        if (!isPerUserAuth(req)) {
+          return sendJson(res, 403, { error: 'Verified per-user sign-in is required to transfer Neon Pay credits.' });
+        }
+        const subject = req.authContext.accountId;
+        if (!allowAccountCheckoutRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many Neon Pay transfer requests for this account.' });
+        }
+        const body = parseJsonBody(await readBoundedBody(req));
+        const idempotencyKey = String(req.headers['idempotency-key'] || body?.idempotencyKey || '')
+          .trim()
+          .slice(0, 128);
+        const outcome = activeWalletStore.transferWallet({
+          rawFromSubject: subject,
+          rawToSubject: body?.recipientAccountId || body?.toAccountId || '',
+          amountCents: body?.amountCents,
+          note: body?.note || '',
+          idempotencyKey,
+        });
+        if (!outcome.ok) {
+          const status = outcome.code === 'INSUFFICIENT_FUNDS' ? 402 : 400;
+          return sendJson(res, status, outcome);
+        }
+        return sendJson(res, 200, { ok: true, provider: 'neon_pay', ...outcome });
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/admin/vouchers') {
+        if (!requireAdminAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const voucher = activeWalletStore.createVoucher({
+          code: body?.code || '',
+          amountCents: body?.amountCents,
+          label: body?.label || 'Neon Pay Voucher',
+        });
+        return sendJson(res, 201, { ok: true, voucher });
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/admin/wallet/requests') {
+        if (!requireAdminAuth(req, res, activeConfig)) return;
+        return sendJson(res, 200, {
+          ok: true,
+          pendingRequests: activeWalletStore.listPendingFundingRequests(),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/admin/wallet/requests/resolve') {
+        if (!requireAdminAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const outcome = activeWalletStore.resolveFundingRequest({
+          requestId: body?.requestId,
+          approve: body?.approve !== false,
+        });
+        if (!outcome.ok) {
+          const status = outcome.code === 'REQUEST_NOT_FOUND' ? 404 : outcome.code === 'REQUEST_ALREADY_RESOLVED' ? 409 : 400;
+          return sendJson(res, status, outcome);
+        }
+        return sendJson(res, 200, outcome);
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/admin/wallet/credit') {
+        if (!requireAdminAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const targetSubject = String(body?.accountId || '').trim();
+        if (!targetSubject) {
+          return sendJson(res, 400, { error: 'accountId is required.' });
+        }
+        const credited = activeWalletStore.creditWallet({
+          rawSubject: targetSubject,
+          amountCents: body?.amountCents,
+          description: body?.description || 'Owner Admin Credit',
+          idempotencyKey: body?.idempotencyKey || '',
+        });
+        return sendJson(res, 200, credited);
       }
 
       // First-party Google Play Billing purchase verification (authoritative server-side check)
@@ -2775,6 +3214,7 @@ export function buildDefaultRuntime({
   let store;
   let quotaStore;
   let revocationStore;
+  let walletStore;
 
   if (useSqlite) {
     sqliteDb = openSqliteDb({ persistDir: dataDir });
@@ -2788,6 +3228,10 @@ export function buildDefaultRuntime({
       now,
     });
     revocationStore = createSqliteRevocationStore(sqliteDb, { now });
+    walletStore = createSqliteWalletStore(sqliteDb, {
+      signingSecretProvider: () => secretStore.getEffectiveConfig().authTokenSecret || '',
+      now,
+    });
   } else {
     store = createOrderStore({
       persistDir: dataDir,
@@ -2803,12 +3247,18 @@ export function buildDefaultRuntime({
       persistDir: dataDir,
       now,
     });
+    sqliteDb = openSqliteDb({ persistDir: dataDir, filename: 'neon-wallet.db' });
+    walletStore = createSqliteWalletStore(sqliteDb, {
+      signingSecretProvider: () => secretStore.getEffectiveConfig().authTokenSecret || '',
+      now,
+    });
   }
 
   const requestHandler = createRequestHandler({
     secretStore,
     store,
     quotaStore,
+    walletStore,
     revocationStore,
     fetchImpl,
     now,
@@ -2820,6 +3270,7 @@ export function buildDefaultRuntime({
     sqliteDb,
     store,
     quotaStore,
+    walletStore,
     revocationStore,
     requestHandler,
   };
@@ -2850,13 +3301,13 @@ export default async function vercelHandler(req, res) {
 const currentFile = fileURLToPath(import.meta.url);
 if (process.argv[1] && path.resolve(process.argv[1]) === currentFile) {
   const runtime = getDefaultRuntime();
-  const { bootConfig, secretStore, sqliteDb, store, quotaStore, revocationStore } = runtime;
+  const { bootConfig, secretStore, sqliteDb, store, quotaStore, walletStore, revocationStore } = runtime;
   assertProductionConfig(bootConfig, {
     vaultEnabled: true,
     vaultState: secretStore.getVaultState(),
     throwOnError: true,
   });
-  const server = createApp({ secretStore, store, quotaStore, revocationStore });
+  const server = createApp({ secretStore, store, quotaStore, walletStore, revocationStore });
   server.listen(bootConfig.port, bootConfig.host, () => {
     console.log(
       JSON.stringify({

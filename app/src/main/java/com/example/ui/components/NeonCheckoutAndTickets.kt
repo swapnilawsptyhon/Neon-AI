@@ -86,6 +86,10 @@ fun NeonCheckoutPane(
     totalCents: Int,
     savedCards: List<SavedCard>,
     selectedCardId: String?,
+    hasBackendSession: Boolean = false,
+    isProcessingPayment: Boolean = false,
+    neonPayWalletState: com.example.commerce.NeonPayWalletUiState = com.example.commerce.NeonPayWalletUiState.SignedOut,
+    onPayWithNeonPay: () -> Unit = {},
     onBack: () -> Unit,
     onSelectCard: (String) -> Unit,
     onOpenCardsTab: () -> Unit,
@@ -95,6 +99,7 @@ fun NeonCheckoutPane(
     modifier: Modifier = Modifier
 ) {
     val activeCard = savedCards.firstOrNull { it.id == selectedCardId } ?: savedCards.firstOrNull()
+    val walletSnapshot = (neonPayWalletState as? com.example.commerce.NeonPayWalletUiState.Ready)?.snapshot
 
     LazyColumn(
         modifier = modifier,
@@ -120,14 +125,14 @@ fun NeonCheckoutPane(
                 }
                 Column {
                     Text(
-                        text = "Neon Demo Checkout",
+                        text = "Neon Pay & Checkout",
                         style = MaterialTheme.typography.headlineSmall,
                         color = StarlightWhite
                     )
                     Text(
-                        text = "Demo mode • Select a card added in Cards to complete checkout",
+                        text = "Pay with your first-party Neon Pay balance or preview with a saved card",
                         style = MaterialTheme.typography.bodySmall,
-                        color = NeonAmber
+                        color = MistSlate
                     )
                 }
             }
@@ -214,7 +219,66 @@ fun NeonCheckoutPane(
             }
         }
 
-        // Wallet Card Selector (cards added in the separate Cards section)
+        // First-party Neon Pay Wallet payment option
+        item {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = CyberSurfaceElevated.copy(alpha = 0.96f),
+                border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.65f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "NEON PAY • FIRST-PARTY",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = NeonMint
+                        )
+                        Text(
+                            text = walletSnapshot?.let { "Balance ${formatNeonPrice(it.balanceCents)}" }
+                                ?: if (hasBackendSession) "Syncing..." else "Sign in required",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily
+                            ),
+                            color = NeonCyan
+                        )
+                    }
+                    Button(
+                        onClick = onPayWithNeonPay,
+                        enabled = hasBackendSession && !isProcessingPayment,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NeonMint,
+                            contentColor = ObsidianVoid,
+                            disabledContainerColor = CyberSurfaceHigh,
+                            disabledContentColor = MistSlate
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("neon_pay_checkout_button")
+                    ) {
+                        Text(
+                            text = if (hasBackendSession) {
+                                "Pay with Neon Pay • ${formatNeonPrice(totalCents)}"
+                            } else {
+                                "Sign in with Google to Use Neon Pay"
+                            },
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+
+        // Wallet Card Selector (optional demo cards)
         item {
             Surface(
                 shape = RoundedCornerShape(20.dp),

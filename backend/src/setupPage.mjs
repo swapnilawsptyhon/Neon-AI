@@ -132,8 +132,8 @@ export function renderSetupPage() {
   <div class="wrap">
     <div class="hero">
       <div>
-        <h1>Neon AI Secret Setup</h1>
-        <p class="sub">Configure Duffel, Stripe, webhook, and optional AI Council keys using an encrypted local vault — no environment variables needed.</p>
+        <h1>Neon AI Setup &amp; Neon Pay Console</h1>
+        <p class="sub">Manage first-party Neon Pay vouchers, approve user top-up requests with zero external credentials, and configure optional AI or flight keys in your encrypted vault.</p>
       </div>
       <div id="stateBadge" class="badge">Loading…</div>
     </div>
@@ -284,7 +284,15 @@ export function renderSetupPage() {
     app.replaceChildren(card);
   }
 
-  function renderEditorView(status) {
+  async function renderEditorView(status) {
+    let pendingRequests = [];
+    try {
+      const walletRes = await api('/api/setup/wallet', { method: 'GET' });
+      pendingRequests = Array.isArray(walletRes.pendingRequests) ? walletRes.pendingRequests : [];
+    } catch {
+      pendingRequests = [];
+    }
+
     const groups = new Map();
     for (const item of status.items) {
       if (!groups.has(item.group)) groups.set(item.group, []);
@@ -293,6 +301,109 @@ export function renderSetupPage() {
 
     const inputMap = new Map();
     const cards = [];
+
+    const voucherOutput = el('div', { style: 'margin-top:10px;display:none' });
+    const mintPreset = (cents) => el('button', {
+      type: 'button',
+      className: 'secondary',
+      text: 'Mint $' + (cents / 100).toFixed(0) + ' Voucher',
+      onClick: async () => {
+        clearMessage();
+        try {
+          const data = await api('/api/setup/vouchers', {
+            method: 'POST',
+            body: JSON.stringify({ amountCents: cents, label: 'Neon Pay Console Voucher' }),
+          });
+          voucherOutput.textContent = 'One-time code created: ' + data.voucher.code + ' ($' + (data.voucher.amountCents / 100).toFixed(2) + ')';
+          voucherOutput.style.display = 'block';
+          voucherOutput.className = 'msg show ok';
+        } catch (err) {
+          showMessage(err.message, true);
+        }
+      },
+    });
+
+    const directAcctInput = el('input', { type: 'text', placeholder: 'Wallet ID (acct_...) or account ID' });
+    const directAmtInput = el('input', { type: 'number', min: '1', max: '5000', placeholder: 'Amount USD (e.g. 20)' });
+    const directCreditBtn = el('button', {
+      type: 'button',
+      text: 'Credit Wallet',
+      onClick: async () => {
+        clearMessage();
+        const acct = directAcctInput.value.trim();
+        const usd = Number(directAmtInput.value);
+        if (!acct || !Number.isFinite(usd) || usd <= 0) {
+          showMessage('Enter a Wallet ID and a positive USD amount.', true);
+          return;
+        }
+        try {
+          const res = await api('/api/setup/wallet/credit', {
+            method: 'POST',
+            body: JSON.stringify({ accountId: acct, amountCents: Math.round(usd * 100), description: 'Owner Console Credit' }),
+          });
+          directAmtInput.value = '';
+          showMessage('Credited! New balance: $' + ((res.balanceCents || 0) / 100).toFixed(2));
+        } catch (err) {
+          showMessage(err.message, true);
+        }
+      },
+    });
+
+    const reqRows = pendingRequests.length === 0
+      ? [el('p', { text: 'No pending Neon Pay top-up requests right now.' })]
+      : pendingRequests.map((r) => el('div', { className: 'field-head', style: 'padding:8px 0;border-bottom:1px solid var(--border)' }, [
+          el('div', {}, [
+            el('div', { text: r.referenceCode + ' • $' + (r.amountCents / 100).toFixed(2) }),
+            el('div', { className: 'sub', text: r.accountKey + (r.note ? ' • ' + r.note : '') }),
+          ]),
+          el('div', { className: 'row' }, [
+            el('button', {
+              type: 'button',
+              text: 'Approve',
+              onClick: async () => {
+                clearMessage();
+                try {
+                  await api('/api/setup/wallet/requests/resolve', {
+                    method: 'POST',
+                    body: JSON.stringify({ requestId: r.requestId, approve: true }),
+                  });
+                  showMessage('Approved ' + r.referenceCode + ' ($' + (r.amountCents / 100).toFixed(2) + ')');
+                  await refresh();
+                } catch (err) {
+                  showMessage(err.message, true);
+                }
+              },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'danger',
+              text: 'Decline',
+              onClick: async () => {
+                clearMessage();
+                try {
+                  await api('/api/setup/wallet/requests/resolve', {
+                    method: 'POST',
+                    body: JSON.stringify({ requestId: r.requestId, approve: false }),
+                  });
+                  showMessage('Declined ' + r.referenceCode);
+                  await refresh();
+                } catch (err) {
+                  showMessage(err.message, true);
+                }
+              },
+            }),
+          ]),
+        ]));
+
+    cards.push(el('div', { className: 'card' }, [
+      el('h2', { text: 'Neon Pay Wallet Console (No External Credentials Needed)' }),
+      el('p', { text: 'Mint single-use gift vouchers, approve user top-up requests, or credit any signed-in Wallet ID directly.' }),
+      el('div', { className: 'row', style: 'margin-bottom:12px' }, [mintPreset(1000), mintPreset(2000), mintPreset(2500), mintPreset(5000)]),
+      voucherOutput,
+      el('div', { className: 'field-row', style: 'margin:12px 0' }, [directAcctInput, directAmtInput, directCreditBtn]),
+      el('h2', { style: 'margin-top:14px', text: 'Pending Top-Up Requests (' + pendingRequests.length + ')' }),
+      ...reqRows,
+    ]));
 
     for (const [groupName, items] of groups.entries()) {
       const children = [el('h2', { text: groupName })];
@@ -402,7 +513,7 @@ export function renderSetupPage() {
 
     const actionsCard = el('div', { className: 'card' }, [
       el('div', { className: 'row' }, [saveBtn, lockBtn, signOutBtn]),
-      el('p', { style: 'margin-top:12px;margin-bottom:0', text: 'Tip: For unattended container restarts without unlocking manually, drop plain files named duffel_access_token, stripe_secret_key, stripe_webhook_secret, and public_base_url into secrets/ or /run/secrets/.' }),
+      el('p', { style: 'margin-top:12px;margin-bottom:0', text: 'Neon Pay works out of the box with zero external payment credentials. For unattended restarts of AI or flight keys, mount plain files in secrets/ or /run/secrets/.' }),
     ]);
 
     app.replaceChildren(actionsCard, ...cards);

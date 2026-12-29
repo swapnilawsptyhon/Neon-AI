@@ -137,9 +137,10 @@ function parsePositiveInt(raw, fallback, min, max) {
 
 function normalizeDefaultProvider(raw) {
   const clean = String(raw || '').trim().toLowerCase();
+  if (clean === 'google_play') return 'google_play';
   if (clean === 'paypal') return 'paypal';
   if (clean === 'stripe') return 'stripe';
-  return 'google_play';
+  return 'neon_pay';
 }
 
 function normalizeUpstreamBase(raw, fallback) {

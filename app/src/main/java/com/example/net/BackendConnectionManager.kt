@@ -14,8 +14,9 @@ import org.json.JSONObject
 
 data class BackendFlightsStatus(
     val duffelConfigured: Boolean = false,
-    val defaultPaymentProvider: String = "google_play",
+    val defaultPaymentProvider: String = "neon_pay",
     val thirdPartyPaymentsEnabled: Boolean = false,
+    val neonPayConfigured: Boolean = true,
     val googlePlayConfigured: Boolean = false,
     val googlePlayRtdnConfigured: Boolean = false,
     val googlePlayProductPro: String = "neon_pro_monthly",
@@ -251,8 +252,9 @@ class BackendConnectionManager(
 
             val flights = BackendFlightsStatus(
                 duffelConfigured = flightsObj.optBoolean("duffelConfigured", false),
-                defaultPaymentProvider = flightsObj.optString("defaultPaymentProvider", "google_play").ifBlank { "google_play" },
+                defaultPaymentProvider = flightsObj.optString("defaultPaymentProvider", "neon_pay").ifBlank { "neon_pay" },
                 thirdPartyPaymentsEnabled = flightsObj.optBoolean("thirdPartyPaymentsEnabled", false),
+                neonPayConfigured = flightsObj.optBoolean("neonPayConfigured", true),
                 googlePlayConfigured = flightsObj.optBoolean("googlePlayConfigured", false),
                 googlePlayRtdnConfigured = flightsObj.optBoolean("googlePlayRtdnConfigured", false),
                 googlePlayProductPro = flightsObj.optString("googlePlayProductPro", "neon_pro_monthly").ifBlank { "neon_pro_monthly" },

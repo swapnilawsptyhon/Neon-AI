@@ -22,18 +22,22 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.AddCard
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CreditCard
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -79,6 +83,16 @@ fun CardsWalletScreen(
     onSelectCard: (String) -> Unit,
     onRemoveCard: (String) -> Unit,
     onCardAddedFeedback: (String) -> Unit,
+    neonPayWalletState: com.example.commerce.NeonPayWalletUiState = com.example.commerce.NeonPayWalletUiState.SignedOut,
+    hasBackendSession: Boolean = false,
+    isBusy: Boolean = false,
+    playCreditPacks: Map<String, com.example.commerce.PlayCreditPackOffer> = emptyMap(),
+    onRefreshNeonPayWallet: () -> Unit = {},
+    onRedeemNeonPayVoucher: (String) -> Unit = {},
+    onRequestNeonPayTopUp: (Int, String) -> Unit = { _, _ -> },
+    onTransferNeonPayCredits: (String, Int, String) -> Unit = { _, _, _ -> },
+    onLaunchGooglePlayCreditPack: (String) -> Unit = {},
+    onOpenAccountSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var cardholderName by remember { mutableStateOf("") }
@@ -86,6 +100,9 @@ fun CardsWalletScreen(
     var expiry by remember { mutableStateOf("") }
     var cvc by remember { mutableStateOf("") }
     var submitError by remember { mutableStateOf<String?>(null) }
+    var voucherCode by remember { mutableStateOf("") }
+    var transferRecipient by remember { mutableStateOf("") }
+    var transferAmountDollars by remember { mutableStateOf("") }
 
     val validation = remember(cardholderName, cardNumber, expiry, cvc) {
         CardValidator.validate(
@@ -134,7 +151,399 @@ fun CardsWalletScreen(
                 }
             }
 
-            // Add Card Form (debug-only demo validator; release builds use Stripe Hosted Checkout)
+            // First-Party Neon Pay Closed-Loop Wallet & Signed Receipt Ledger
+            item(key = "neon_pay_wallet_card") {
+                val walletSnapshot = (neonPayWalletState as? com.example.commerce.NeonPayWalletUiState.Ready)?.snapshot
+                val balanceFormatted = walletSnapshot?.let {
+                    com.example.ui.components.formatCurrencyAmount(it.balanceCents, it.currency)
+                } ?: "$0.00"
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = CyberSurfaceElevated.copy(alpha = 0.96f),
+                    border = BorderStroke(
+                        1.dp,
+                        Brush.horizontalGradient(listOf(NeonMint.copy(alpha = 0.7f), NeonCyan.copy(alpha = 0.65f)))
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("neon_pay_wallet_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.AccountBalanceWallet,
+                                    contentDescription = null,
+                                    tint = NeonMint,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = "NEON PAY • FIRST-PARTY WALLET",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = NeonMint
+                                )
+                            }
+                            if (hasBackendSession) {
+                                IconButton(
+                                    onClick = onRefreshNeonPayWallet,
+                                    enabled = !isBusy,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("neon_pay_refresh_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Refresh,
+                                        contentDescription = "Refresh Neon Pay balance",
+                                        tint = NeonCyan
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!hasBackendSession) {
+                            Text(
+                                text = "Sign in with Google and connect your HTTPS backend to view your Neon Pay balance, redeem vouchers, and pay with server-signed receipts.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MistSlate
+                            )
+                            OutlinedButton(
+                                onClick = onOpenAccountSettings,
+                                border = BorderStroke(1.dp, NeonCyan),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("neon_pay_sign_in_button")
+                            ) {
+                                Text("Sign in & Connect Backend", color = NeonCyan)
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Bottom
+                            ) {
+                                Column {
+                                    Text(
+                                        text = "AVAILABLE BALANCE",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MistSlate
+                                    )
+                                    Text(
+                                        text = balanceFormatted,
+                                        style = MaterialTheme.typography.headlineMedium.copy(
+                                            fontFamily = JetBrainsMonoFontFamily
+                                        ),
+                                        color = StarlightWhite,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = NeonMint.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.55f))
+                                ) {
+                                    Text(
+                                        text = "ZERO CREDENTIALS • 1ST PARTY",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = NeonMint,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            if (!walletSnapshot?.accountKey.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = CyberSurface.copy(alpha = 0.85f),
+                                    border = BorderStroke(1.dp, SubtleOutline),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("neon_pay_wallet_id_card")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "WALLET ID",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MistSlate
+                                        )
+                                        Text(
+                                            text = walletSnapshot!!.accountKey,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = JetBrainsMonoFontFamily
+                                            ),
+                                            color = NeonCyan
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (neonPayWalletState is com.example.commerce.NeonPayWalletUiState.Error) {
+                                Text(
+                                    text = neonPayWalletState.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = NeonCoral
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = voucherCode,
+                                    onValueChange = { voucherCode = it.uppercase() },
+                                    label = { Text("Neon Pay Voucher Code") },
+                                    singleLine = true,
+                                    colors = walletFieldColors(),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("neon_pay_voucher_input")
+                                )
+                                Button(
+                                    onClick = {
+                                        val code = voucherCode.trim()
+                                        if (code.isNotEmpty()) {
+                                            onRedeemNeonPayVoucher(code)
+                                            voucherCode = ""
+                                        }
+                                    },
+                                    enabled = !isBusy && voucherCode.trim().length >= 8,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = NeonMint,
+                                        contentColor = ObsidianVoid
+                                    ),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .height(52.dp)
+                                        .testTag("neon_pay_redeem_button")
+                                ) {
+                                    Text("Redeem", fontWeight = FontWeight.Bold)
+                                }
+                            }
+
+                            Text(
+                                text = "REQUEST TOP-UP (NO CREDENTIALS NEEDED)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonMint
+                            )
+                            Text(
+                                text = "Submit an instant top-up request and approve it with 1 tap inside your backend /setup Web Console — zero external API keys required.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MistSlate
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf(
+                                    1000 to "+$10",
+                                    2500 to "+$25",
+                                    5000 to "+$50"
+                                ).forEach { (cents, label) ->
+                                    OutlinedButton(
+                                        onClick = { onRequestNeonPayTopUp(cents, "In-app Neon Pay top-up") },
+                                        enabled = !isBusy,
+                                        border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.65f)),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("neon_pay_request_$cents")
+                                    ) {
+                                        Text(text = label, color = NeonMint, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+
+                            val fundingRequests = walletSnapshot?.fundingRequests.orEmpty()
+                            if (fundingRequests.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    fundingRequests.take(3).forEach { reqItem ->
+                                        val statusColor = when (reqItem.status) {
+                                            "APPROVED" -> NeonMint
+                                            "DECLINED" -> NeonCoral
+                                            else -> NeonAmber
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("neon_pay_funding_req_${reqItem.referenceCode}"),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "${reqItem.referenceCode} • ${com.example.ui.components.formatNeonPrice(reqItem.amountCents)}",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = JetBrainsMonoFontFamily
+                                                ),
+                                                color = StarlightWhite
+                                            )
+                                            Surface(
+                                                shape = RoundedCornerShape(50),
+                                                color = statusColor.copy(alpha = 0.14f),
+                                                border = BorderStroke(1.dp, statusColor.copy(alpha = 0.5f))
+                                            ) {
+                                                Text(
+                                                    text = reqItem.status,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = statusColor,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = SubtleOutline)
+                            Text(
+                                text = "SEND CREDITS (P2P TRANSFER)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonCyan
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = transferRecipient,
+                                    onValueChange = { transferRecipient = it },
+                                    label = { Text("Recipient Wallet ID") },
+                                    placeholder = { Text("acct_...") },
+                                    singleLine = true,
+                                    colors = walletFieldColors(),
+                                    modifier = Modifier
+                                        .weight(1.4f)
+                                        .testTag("neon_pay_transfer_recipient_input")
+                                )
+                                OutlinedTextField(
+                                    value = transferAmountDollars,
+                                    onValueChange = { raw ->
+                                        transferAmountDollars = raw.filter { it.isDigit() || it == '.' }.take(8)
+                                    },
+                                    label = { Text("USD") },
+                                    placeholder = { Text("5.00") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    colors = walletFieldColors(),
+                                    modifier = Modifier
+                                        .weight(0.75f)
+                                        .testTag("neon_pay_transfer_amount_input")
+                                )
+                            }
+                            val parsedTransferCents = remember(transferAmountDollars) {
+                                val parsed = transferAmountDollars.toDoubleOrNull()
+                                if (parsed != null && parsed > 0.0) kotlin.math.round(parsed * 100.0).toInt() else 0
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val cleanRec = transferRecipient.trim()
+                                    if (cleanRec.isNotEmpty() && parsedTransferCents in 1..500_000) {
+                                        onTransferNeonPayCredits(cleanRec, parsedTransferCents, "P2P Neon Pay transfer")
+                                        transferRecipient = ""
+                                        transferAmountDollars = ""
+                                    }
+                                },
+                                enabled = !isBusy && transferRecipient.trim().length >= 4 && parsedTransferCents in 1..500_000,
+                                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.65f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("neon_pay_transfer_send_button")
+                            ) {
+                                Text("Send Neon Pay Credits", color = NeonCyan, fontWeight = FontWeight.SemiBold)
+                            }
+
+                            if (playCreditPacks.isNotEmpty()) {
+                                Text(
+                                    text = "ADD FUNDS VIA GOOGLE PLAY",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = NeonCyan
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    playCreditPacks.values.forEach { pack ->
+                                        OutlinedButton(
+                                            onClick = { onLaunchGooglePlayCreditPack(pack.productId) },
+                                            enabled = !isBusy,
+                                            border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.6f)),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("neon_pay_topup_${pack.productId}")
+                                        ) {
+                                            Text(
+                                                text = pack.formattedPrice.ifBlank { pack.productId },
+                                                color = NeonCyan
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            val txs = walletSnapshot?.transactions.orEmpty()
+                            if (txs.isNotEmpty()) {
+                                HorizontalDivider(color = SubtleOutline)
+                                Text(
+                                    text = "SIGNED LEDGER RECEIPTS (${txs.size})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MistSlate
+                                )
+                                txs.take(5).forEach { tx ->
+                                    val isCredit = tx.type == "CREDIT"
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = tx.description,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = StarlightWhite
+                                            )
+                                            Text(
+                                                text = "${tx.txId} • ${tx.receipt.take(18)}…",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = JetBrainsMonoFontFamily
+                                                ),
+                                                color = MistSlate
+                                            )
+                                        }
+                                        Text(
+                                            text = (if (isCredit) "+" else "-") +
+                                                com.example.ui.components.formatNeonPrice(tx.amountCents),
+                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                fontFamily = JetBrainsMonoFontFamily
+                                            ),
+                                            color = if (isCredit) NeonMint else NeonAmber
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Add Card Form (debug-only offline validator; production uses Neon Pay & Google Play)
             item {
                 if (!BuildConfig.DEBUG) {
                     Surface(
@@ -166,7 +575,7 @@ fun CardsWalletScreen(
                                 )
                             }
                             Text(
-                                text = "For your security, production builds do not collect raw card numbers or CVCs and use no third-party payment processors. Memberships use first-party Google Play Billing, and real flights check out directly on the airline's official HTTPS site.",
+                                text = "For your security, production builds do not collect raw card numbers or CVCs and use no third-party payment processors. Purchases use first-party Neon Pay (vouchers, top-up requests, and P2P transfers), and real flights check out directly on the airline's official HTTPS site.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = StarlightWhite
                             )
@@ -334,7 +743,7 @@ fun CardsWalletScreen(
                             )
                         }
                         Text(
-                            text = "Demo format validator only — does not charge cards or unlock paid memberships. Live bookings and subscriptions use PayPal Checkout (sign in & pay) or optional Stripe Hosted Checkout.",
+                            text = "Debug format validator only — does not charge cards or unlock paid memberships. Live upgrades use Neon Pay or Google Play Billing.",
                             style = MaterialTheme.typography.labelSmall,
                             color = NeonAmber
                         )

@@ -8,7 +8,7 @@ Neon-AI runs **without Oracle Cloud** by splitting responsibilities:
 | Google Sign-In | Directly on Android via **Firebase Auth + Credential Manager** | **No** |
 | Direct real flight search & ticket purchase | **Google Flights** & official airline HTTPS checkout | **No** |
 | Live football fixtures (public feeds) | Public zero-key APIs | **No** |
-| In-app Duffel flight search, **Google Play Billing** (first-party subscriptions — no PayPal/Stripe by default), server-side 20/day quota, 5-AI Council | Zero-dependency Node.js 22+ container (`backend/Dockerfile`) with ACID SQLite (`node:sqlite` WAL) on **Render, Fly.io, or Railway** | Yes (managed HTTPS + persistent disk) |
+| In-app Duffel flight search, **Neon Pay** + **Google Play Billing** (first-party billing only — no PayPal/Stripe by default), server-side 20/day quota, 5-AI Council | Zero-dependency Node.js 22+ container (`backend/Dockerfile`) with ACID SQLite (`node:sqlite` WAL) on **Render, Fly.io, or Railway** | Yes (managed HTTPS + persistent disk) |
 
 ---
 
@@ -24,9 +24,9 @@ Use the included [`render.yaml`](./render.yaml) Blueprint:
 4. Fill in your service keys in Render **Environment** (never commit them):
    - `PUBLIC_BASE_URL` = `https://<your-service>.onrender.com`
    - `FIREBASE_PROJECT_ID` = `gen-lang-client-0688905765` (or your own Firebase project ID)
-   - `DEFAULT_PAYMENT_PROVIDER` = `paypal` (default)
-   - `PAYPAL_ENV` (`sandbox` or `live`), `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID`, `PAYPAL_PLAN_PRO`, `PAYPAL_PLAN_ULTRA`
-   - Optional Stripe: `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_ULTRA`
+   - `DEFAULT_PAYMENT_PROVIDER` = `neon_pay` (default; `google_play` also enabled)
+   - `ALLOW_THIRD_PARTY_PAYMENTS` = `false` (default — keeps Neon Pay + Google Play only)
+   - `GOOGLE_PLAY_PACKAGE_NAME`, `GOOGLE_PLAY_PRODUCT_PRO`, `GOOGLE_PLAY_PRODUCT_ULTRA`, `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`, `GOOGLE_PLAY_RTDN_SECRET`
    - `DUFFEL_ACCESS_TOKEN`, `DUFFEL_WEBHOOK_SECRET`
    - Optional: `GEMINI_API_KEY` (for `/v1/ai/intent`, `/v1/ai/chat` & `/v1/ai/council`), `FOOTBALL_DATA_API_KEY`
 5. Keep `numInstances: 1` (`INSTANCE_COUNT=1`, `MULTI_INSTANCE=false`) because SQLite WAL storage is single-instance only.
@@ -46,13 +46,9 @@ fly secrets set \
   AUTH_TOKEN_SECRET="$(openssl rand -base64 32)" \
   ADMIN_API_TOKEN="$(openssl rand -base64 24)" \
   VAULT_BOOTSTRAP_TOKEN="$(openssl rand -base64 24)" \
-  DEFAULT_PAYMENT_PROVIDER="paypal" \
-  PAYPAL_ENV="sandbox" \
-  PAYPAL_CLIENT_ID="..." \
-  PAYPAL_CLIENT_SECRET="..." \
-  PAYPAL_WEBHOOK_ID="..." \
-  PAYPAL_PLAN_PRO="..." \
-  PAYPAL_PLAN_ULTRA="..." \
+  DEFAULT_PAYMENT_PROVIDER="neon_pay" \
+  ALLOW_THIRD_PARTY_PAYMENTS="false" \
+  GOOGLE_PLAY_PACKAGE_NAME="com.aistudio.neonai.xkqrmz" \
   DUFFEL_ACCESS_TOKEN="..."
 fly deploy
 ```
@@ -79,20 +75,17 @@ Use the included [`railway.json`](./railway.json):
 | `ORDER_STORE_DIR` | Yes | Persistent writable path (`/app/data`). |
 | `STORAGE_ENGINE` | Optional | Defaults to `sqlite` (zero-dep ACID WAL in `neon-ai.db`). Set `json` only for legacy rollback. |
 | `INSTANCE_COUNT` / `MULTI_INSTANCE` | Guard | Must remain `1` / `false` in production; server fails closed if scaled > 1 without a shared DB. |
-| `PUBLIC_BASE_URL` | Yes | Public `https://` origin for PayPal/Stripe Checkout return & cancel URLs. |
+| `PUBLIC_BASE_URL` | Yes | Public `https://` origin for your backend. |
 | `FIREBASE_PROJECT_ID` | Recommended | Enables RS256 verification of Android Firebase Auth ID tokens. |
-| `AUTH_TOKEN_SECRET` | Yes (for `nt1.*`) | Random secret, minimum 32 characters. |
+| `AUTH_TOKEN_SECRET` | Yes (for `nt1.*`) | Random secret, minimum 32 characters (also signs `NP1.*` Neon Pay receipts). |
 | `AUTH_TOKEN_SECRET_PREVIOUS` | Optional | Previous secret accepted during zero-downtime rotation. |
-| `ADMIN_API_TOKEN` | Recommended | Protects admin routes (`/retry-issue`, `/v1/entitlements/tier`, `/v1/quota/release`). |
+| `ADMIN_API_TOKEN` | Recommended | Protects admin routes (`/v1/admin/vouchers`, `/v1/admin/wallet/credit`, `/v1/entitlements/tier`, `/v1/quota/release`). |
 | `VAULT_BOOTSTRAP_TOKEN` | If using `/setup` | Random secret (min 16 chars) for one-time `POST /api/setup/claim`. |
 | `TRUST_PROXY` | Yes on PaaS | Set `true` behind Render, Fly.io, or Railway ingress proxies. |
-| `DEFAULT_PAYMENT_PROVIDER` | Optional | Defaults to `paypal` (sign in & pay). Set `stripe` to make Stripe default. |
-| `PAYPAL_ENV` | For PayPal | `sandbox` or `live`. |
-| `PAYPAL_CLIENT_ID` / `PAYPAL_CLIENT_SECRET` | For PayPal | Must both be set together (server fails closed in production if only one is provided). |
-| `PAYPAL_WEBHOOK_ID` | Required when `PAYPAL_ENV=live` | Enables cryptographic signature verification via PayPal's verify-webhook-signature API. |
-| `PAYPAL_PLAN_PRO` / `PAYPAL_PLAN_ULTRA` | For PayPal subs | Server-side PayPal Billing Plan IDs. |
-| `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` | Optional | Optional Stripe API key & webhook signing secret (`whsec_...`). |
-| `STRIPE_PRICE_PRO` / `STRIPE_PRICE_ULTRA` | Optional | Optional server-side Stripe recurring Price IDs. |
+| `ALLOW_THIRD_PARTY_PAYMENTS` | Optional | Defaults to `false` (Neon Pay + Google Play Billing only). |
+| `DEFAULT_PAYMENT_PROVIDER` | Optional | Defaults to `neon_pay` (or `google_play`). |
+| `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` | For Google Play | Google Cloud service account JSON with Android Publisher API permission for `/v1/billing/google-play/verify` and `/v1/wallet/topup/google-play`. |
+| `GOOGLE_PLAY_RTDN_SECRET` | For Play RTDN | Verifies Pub/Sub RTDN calls to `POST /v1/webhooks/google-play`. |
 | `DUFFEL_ACCESS_TOKEN` / `DUFFEL_WEBHOOK_SECRET` | For flights | Live/test Duffel credentials. |
 | `GEMINI_API_KEY` | Optional | Server-side `/v1/ai/chat`, `/v1/ai/intent` & `/v1/ai/council`. |
 
@@ -100,7 +93,7 @@ Use the included [`railway.json`](./railway.json):
 
 ## Single-Node ACID SQLite & Backups (No Postgres Needed)
 
-Neon-AI uses Node 22's built-in `node:sqlite` (`WAL` mode, `BEGIN IMMEDIATE` transactions, `busy_timeout=5000`) for orders, webhook deduplication, 20/day Free Plan quota accounting, subscriptions, and revoked tokens.
+Neon-AI uses Node 22's built-in `node:sqlite` (`WAL` mode, `BEGIN IMMEDIATE` transactions, `busy_timeout=5000`) for orders, webhook deduplication, 20/day Free Plan quota accounting, **Neon Pay wallet balances/vouchers/signed receipts**, subscriptions, and revoked tokens.
 - Run **1 instance** attached to a persistent disk (`/app/data`).
 - Prefer **Render, Fly.io, or Railway** over ephemeral-only serverless storage (like Vercel `/tmp` or stateless Cloud Run).
 - Startup fails closed if `MULTI_INSTANCE=true` or `INSTANCE_COUNT>1`.
@@ -115,37 +108,10 @@ npm run backup -- restore /app/data/backup.db /app/data-restored
 
 ---
 
-## PayPal Webhook Setup (Default Provider)
+## Neon Pay & Google Play Setup (First-Party Billing)
 
-In the [PayPal Developer Dashboard](https://developer.paypal.com), configure webhook URL:
-`https://<your-host>/v1/webhooks/paypal`
-
-Subscribe to events:
-- `BILLING.SUBSCRIPTION.ACTIVATED`
-- `BILLING.SUBSCRIPTION.RE-ACTIVATED`
-- `BILLING.SUBSCRIPTION.CANCELLED`
-- `BILLING.SUBSCRIPTION.SUSPENDED`
-- `BILLING.SUBSCRIPTION.EXPIRED`
-- `PAYMENT.SALE.DENIED`
-- `PAYMENT.CAPTURE.COMPLETED`
-
-Copy the generated **Webhook ID** into `PAYPAL_WEBHOOK_ID` (required when `PAYPAL_ENV=live`).
-
----
-
-## Optional Stripe Webhook Setup
-
-If you enable Stripe as an optional payment method, configure `https://<your-host>/v1/webhooks/stripe` with events:
-- `checkout.session.completed`
-- `checkout.session.async_payment_succeeded`
-- `checkout.session.async_payment_failed`
-- `checkout.session.expired`
-- `customer.subscription.created`
-- `customer.subscription.updated`
-- `customer.subscription.deleted`
-- `invoice.payment_failed`
-
-If a signed flight webhook arrives before its order finishes persisting, the backend returns **HTTP 503** so Stripe automatically retries.
+1. **Neon Pay Vouchers & Admin Credits:** Use `POST /v1/admin/vouchers` (with `ADMIN_API_TOKEN`) to mint single-use voucher codes users redeem via `POST /v1/wallet/redeem`, or `POST /v1/admin/wallet/credit` for direct ledger credits.
+2. **Google Play Subscriptions & Top-Up Packs:** In Google Play Console, configure subscription IDs (`neon_pro_monthly`, `neon_ultra_monthly`) and consumable in-app credit packs (`neon_credits_10`, `neon_credits_25`, `neon_credits_50`), then set `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` and `GOOGLE_PLAY_RTDN_SECRET` on the backend.
 
 ---
 
@@ -162,8 +128,9 @@ Confirm in `/v1/status`:
 - `flights.storageEngine === "sqlite"`
 - `flights.storageMode === "sqlite-wal-single-node"`
 - `flights.multiInstanceSafe === false`
-- `flights.defaultPaymentProvider === "paypal"`
-- `flights.paypalConfigured === true` (and `flights.paypalWebhookConfigured === true` for live)
+- `flights.defaultPaymentProvider === "neon_pay"`
+- `flights.neonPayConfigured === true`
+- `flights.thirdPartyPaymentsEnabled === false`
 - `freePlan.quotaStoreEnabled === true`
 - `auth.firebaseAuthConfigured === true` (or `perUserSessionsReady === true`)
 - `auth.adminAuthConfigured === true`

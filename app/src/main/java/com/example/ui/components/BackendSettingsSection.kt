@@ -382,9 +382,17 @@ private fun BackendCapabilitiesCard(snapshot: BackendStatusSnapshot) {
                 color = palette.textPrimary,
                 fontWeight = FontWeight.Bold
             )
+            CapabilityRow(
+                "Neon Pay (Zero Credentials)",
+                snapshot.flights.neonPayConfigured,
+                hint = "Built-in vouchers, top-up requests & P2P transfers"
+            )
             CapabilityRow("Duffel Flights API", snapshot.flights.duffelConfigured)
-            CapabilityRow("Google Play Billing (First-Party)", snapshot.flights.googlePlayConfigured)
-            CapabilityRow("Google Play RTDN Webhook", snapshot.flights.googlePlayRtdnConfigured)
+            CapabilityRow(
+                "Google Play Billing (Optional)",
+                snapshot.flights.googlePlayConfigured,
+                hint = if (snapshot.flights.googlePlayConfigured) "Ready" else "Optional — Neon Pay works without it"
+            )
             CapabilityRow(
                 "Third-Party Processors Disabled",
                 !snapshot.flights.thirdPartyPaymentsEnabled,

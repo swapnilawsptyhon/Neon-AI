@@ -3,6 +3,7 @@ package com.example
 import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -64,12 +65,16 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
         assertEquals(0, vm.savedCards.value.size)
 
+        composeTestRule.onNodeWithTag("cards_wallet_list")
+            .performScrollToNode(hasTestTag("wallet_cardholder_input"))
         composeTestRule.onNodeWithTag("wallet_cardholder_input").performTextInput("Nova Sterling")
         composeTestRule.onNodeWithTag("wallet_card_number_input").performTextInput("4111111111111112")
         composeTestRule.onNodeWithTag("wallet_expiry_input").performTextInput("1229")
         composeTestRule.onNodeWithTag("wallet_cvc_input").performTextInput("742")
         composeTestRule.waitForIdle()
 
+        composeTestRule.onNodeWithTag("cards_wallet_list")
+            .performScrollToNode(hasTestTag("wallet_add_card_button"))
         composeTestRule.onNodeWithTag("wallet_add_card_button").performClick()
         composeTestRule.waitForIdle()
 
@@ -80,6 +85,9 @@ class ExampleRobolectricTest {
             .performScrollToNode(hasText("ADDED CARDS (1)"))
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("ADDED CARDS (1)").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("cards_wallet_list")
+            .performScrollToNode(hasText("Visa •••• 1112"))
+        composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("Visa •••• 1112").assertIsDisplayed()
     }
 }
