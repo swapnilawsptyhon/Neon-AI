@@ -36,4 +36,17 @@ class NeonMemoryContextTest {
             NeonMemoryContext.select("Draft a summary memo document", memories)
         )
     }
+
+    @Test
+    fun stemMatchingPlanningDomainAndNewestFirstTieBreakingWork() {
+        val memories = listOf(
+            NeonMemoryItem("newest", "Keep morning routine habits under 30 minutes"),
+            NeonMemoryItem("older", "Keep evening routine habits lightweight"),
+            NeonMemoryItem("planning", "Review subscription budget every Sunday")
+        )
+        val selected = NeonMemoryContext.select("Plan my daily routines and goals", memories)
+        assertEquals("Keep morning routine habits under 30 minutes", selected[0])
+        assertEquals("Keep evening routine habits lightweight", selected[1])
+        assertEquals("Review subscription budget every Sunday", selected[2])
+    }
 }

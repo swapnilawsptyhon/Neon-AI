@@ -60,7 +60,8 @@ data class AgentRunnerCallbacks(
     val authorizeQuotaRequest: suspend (requestId: String, module: String) -> String? = { _, _ -> null },
     val releaseQuotaRequest: suspend (requestId: String) -> Unit = {},
     val classifyBackendIntentWithRequest: (suspend (goal: String, memories: List<String>, todayIso: String, requestId: String) -> BackendIntentResult?)? = null,
-    val runResearchCouncilWithRequest: (suspend (topic: String, requestId: String) -> AiCouncilUiState)? = null
+    val runResearchCouncilWithRequest: (suspend (topic: String, requestId: String) -> AiCouncilUiState)? = null,
+    val runSpecialistPromptWithRequest: (suspend (instruction: String, personaOverride: NeonPersona?, requestId: String) -> AgentGeneratedMessage)? = null
 )
 
 /**
@@ -474,10 +475,9 @@ class AgentRunnerDelegate(
                 }
                 AgentToolType.CODE_ARCHITECT -> {
                     val task = step.payload["task"].orEmpty().ifBlank { run.goal }
-                    val message = callbacks.runSpecialistPrompt(
-                        "Act as Neon's Senior Code Architect. For this engineering task:\n$task\n\nProvide:\n1. Architecture & modules\n2. Key edge cases & security checks\n3. Minimal unit test plan.",
-                        NeonPersona.ARCHITECT
-                    )
+                    val instruction = "Act as Neon's Senior Code Architect. For this engineering task:\n$task\n\nProvide:\n1. Architecture & modules\n2. Key edge cases & security checks\n3. Minimal unit test plan."
+                    val message = callbacks.runSpecialistPromptWithRequest?.invoke(instruction, NeonPersona.ARCHITECT, runId)
+                        ?: callbacks.runSpecialistPrompt(instruction, NeonPersona.ARCHITECT)
                     deliverSpecialistMessage(
                         runId = runId,
                         message = message,
@@ -487,10 +487,9 @@ class AgentRunnerDelegate(
                 }
                 AgentToolType.DOCUMENT_SYNTHESIS -> {
                     val topic = step.payload["topic"].orEmpty().ifBlank { run.goal }
-                    val message = callbacks.runSpecialistPrompt(
-                        "Act as Neon's Document Specialist. Produce a crisp, well-structured brief for:\n$topic\n\nInclude: Executive Summary, Key Points, and Next Actions.",
-                        null
-                    )
+                    val instruction = "Act as Neon's Document Specialist. Produce a crisp, well-structured brief for:\n$topic\n\nInclude: Executive Summary, Key Points, and Next Actions."
+                    val message = callbacks.runSpecialistPromptWithRequest?.invoke(instruction, null, runId)
+                        ?: callbacks.runSpecialistPrompt(instruction, null)
                     deliverSpecialistMessage(
                         runId = runId,
                         message = message,
@@ -506,7 +505,8 @@ class AgentRunnerDelegate(
                     } else {
                         "Create a concise 3-bullet action brief (no fluff) for this goal:\n${run.goal}"
                     }
-                    val message = callbacks.runSpecialistPrompt(briefInstruction, null)
+                    val message = callbacks.runSpecialistPromptWithRequest?.invoke(briefInstruction, null, runId)
+                        ?: callbacks.runSpecialistPrompt(briefInstruction, null)
                     deliverSpecialistMessage(
                         runId = runId,
                         message = message,

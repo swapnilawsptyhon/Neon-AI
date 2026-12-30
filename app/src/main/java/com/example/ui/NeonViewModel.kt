@@ -125,7 +125,8 @@ class NeonViewModel(
     aiCouncilClient: AiCouncilClient? = null,
     agentIntentClient: AgentIntentClient? = null,
     val backendConnectionManager: BackendConnectionManager = BackendConnectionManager(),
-    quotaDelegate: NeonQuotaDelegate? = null
+    quotaDelegate: NeonQuotaDelegate? = null,
+    backendAiClient: NeonBackendAiClient? = null
 ) : ViewModel() {
 
     val quotaDelegate: NeonQuotaDelegate = quotaDelegate ?: NeonQuotaDelegate(
@@ -151,7 +152,7 @@ class NeonViewModel(
         authTokenProvider = { backendConnectionManager.currentAuthToken() },
         accountIdProvider = { this@NeonViewModel.quotaDelegate.currentAccountId() }
     )
-    private val backendAiClient: NeonBackendAiClient = NeonBackendAiClient(
+    private val backendAiClient: NeonBackendAiClient = backendAiClient ?: NeonBackendAiClient(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
         authTokenProvider = { backendConnectionManager.currentAuthToken() },
         accountIdProvider = { this@NeonViewModel.quotaDelegate.currentAccountId() }
@@ -195,6 +196,11 @@ class NeonViewModel(
     val backendBaseUrl: StateFlow<String?> = backendConnectionManager.baseUrl
     val backendStatusState: StateFlow<BackendStatusUiState> = backendConnectionManager.statusState
     val hasBackendSessionToken: StateFlow<Boolean> = backendConnectionManager.hasSessionToken
+    val selectedAiProvider: StateFlow<String?> = backendConnectionManager.selectedAiProvider
+    val selectedAiModel: StateFlow<String?> = backendConnectionManager.selectedAiModel
+
+    fun setSelectedAiProvider(providerId: String?, modelId: String? = null) =
+        backendConnectionManager.setSelectedAiProvider(providerId, modelId)
 
     private var appContext: Context? = null
     private var backgroundObserverJob: Job? = null
@@ -285,8 +291,18 @@ class NeonViewModel(
                     prompt = topic,
                     requestId = requestId
                 )
+                if (result is AiCouncilUiState.Error && result.quota != null) {
+                    syncQuotaMirrors(this@NeonViewModel.quotaDelegate.applyServerSnapshot(result.quota))
+                }
                 _aiCouncilState.value = result
                 result
+            },
+            runSpecialistPromptWithRequest = { instruction, personaOverride, requestId ->
+                runAgentSpecialistPrompt(
+                    instruction = instruction,
+                    personaOverride = personaOverride,
+                    requestId = requestId
+                )
             }
         )
     )
@@ -1472,7 +1488,9 @@ class NeonViewModel(
                         history = historyTurns,
                         module = "chat",
                         requestId = requestId,
-                        attachment = encodedAttachment
+                        attachment = encodedAttachment,
+                        provider = backendConnectionManager.currentAiProvider(),
+                        model = backendConnectionManager.currentAiModel()
                     )) {
                         is BackendChatResult.Success -> {
                             proxyResult.quota?.let { snap ->
@@ -1485,16 +1503,30 @@ class NeonViewModel(
                                 modelText = proxyResult.text,
                                 imageBitmap = imageBitmap
                             )
+                            val providerTag = "${proxyResult.providerName} • ${proxyResult.model}"
                             _messages.value = _messages.value + ChatMessage(
                                 id = UUID.randomUUID().toString(),
                                 isUser = false,
                                 text = proxyResult.text,
                                 engineUsed = initialEngine,
-                                fallbackTriggered = false,
-                                fallbackReason = null,
+                                fallbackTriggered = proxyResult.fallbackUsed,
+                                fallbackReason = proxyResult.fallbackReason,
                                 latencyMs = elapsedMs,
                                 timestampLabel = currentTimestamp(),
-                                pipelineTrace = null
+                                pipelineTrace = null,
+                                providerLabel = providerTag
+                            )
+                            recordTelemetry(
+                                feature = "Studio Chat (${proxyResult.providerName})",
+                                engineUsed = initialEngine,
+                                fallbackTriggered = proxyResult.fallbackUsed,
+                                detail = buildString {
+                                    append("${proxyResult.providerName} (${proxyResult.model})")
+                                    if (proxyResult.fallbackUsed && !proxyResult.fallbackReason.isNullOrBlank()) {
+                                        append(" • Failover: ${proxyResult.fallbackReason}")
+                                    }
+                                },
+                                latencyMs = elapsedMs
                             )
                             _chatStreamState.value = ChatStreamState.Idle
                             _lastFailedPrompt.value = null
@@ -1708,6 +1740,70 @@ class NeonViewModel(
             var quotaReserved = false
             var completed = false
             try {
+                if (backendAiClient.isReady) {
+                    val startMs = System.currentTimeMillis()
+                    val blueprintPrompt = """
+                        Create an actionable, futuristic Neon Blueprint as a single JSON object with keys:
+                        "title" (string), "category" (string), "complexity" ("Rapid" | "Balanced" | "Deep Stack"), "summary" (string), "highlights" (string array, 3-5 items), "actionSteps" (string array, 3-5 items).
+                        Request:
+                        "$topic"
+                    """.trimIndent()
+                    when (val proxyResult = backendAiClient.generateReply(
+                        prompt = blueprintPrompt,
+                        systemInstruction = "You are Neon AI Blueprint Synthesizer. Return strictly valid JSON.",
+                        history = emptyList(),
+                        module = "coding",
+                        requestId = requestId,
+                        responseMimeType = "application/json",
+                        provider = backendConnectionManager.currentAiProvider(),
+                        model = backendConnectionManager.currentAiModel()
+                    )) {
+                        is BackendChatResult.Success -> {
+                            proxyResult.quota?.let { snap ->
+                                syncQuotaMirrors(quotaDelegate.applyServerSnapshot(snap, requestId))
+                            }
+                            completed = true
+                            val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                            val blueprint = engine.parseBlueprintJson(
+                                rawJson = proxyResult.text,
+                                engineUsed = EngineUsed.GEMINI_4_NEON,
+                                fallbackTriggered = proxyResult.fallbackUsed,
+                                fallbackReason = proxyResult.fallbackReason,
+                                latencyMs = elapsedMs
+                            )
+                            _labUiState.value = LabUiState.Success(blueprint)
+                            recordTelemetry(
+                                feature = "Prompt Lab (${proxyResult.providerName} JSON)",
+                                engineUsed = EngineUsed.GEMINI_4_NEON,
+                                fallbackTriggered = proxyResult.fallbackUsed,
+                                detail = "Verified via ${proxyResult.providerName} (${proxyResult.model})",
+                                latencyMs = elapsedMs
+                            )
+                            return@launch
+                        }
+
+                        is BackendChatResult.QuotaExceeded -> {
+                            proxyResult.quota?.let { snap ->
+                                syncQuotaMirrors(quotaDelegate.applyServerSnapshot(snap))
+                            }
+                            _labUiState.value = LabUiState.Error(proxyResult.message)
+                            return@launch
+                        }
+
+                        is BackendChatResult.AuthRejected -> {
+                            _labUiState.value = LabUiState.Error(proxyResult.message)
+                            return@launch
+                        }
+
+                        is BackendChatResult.Failure -> {
+                            _labUiState.value = LabUiState.Error(proxyResult.message)
+                            return@launch
+                        }
+
+                        is BackendChatResult.NotConfigured -> Unit
+                    }
+                }
+
                 val denyMessage = authorizeSharedAiRequest("coding", requestId)
                 if (denyMessage != null) {
                     _labUiState.value = LabUiState.Error(denyMessage)
@@ -1863,6 +1959,73 @@ class NeonViewModel(
             var quotaReserved = false
             var completed = false
             try {
+                if (backendAiClient.isReady) {
+                    val startMs = System.currentTimeMillis()
+                    val catalogLines = neonShopCatalog.joinToString("\n") { product ->
+                        "- id=${product.id} | name=${product.name} | category=${product.category.label} | price=$${product.priceCents / 100.0} | ${product.subtitle}"
+                    }
+                    val shopperPrompt = """
+                        User request: "$query"
+                        Available Neon Shop catalog:
+                        $catalogLines
+                        Return strictly valid JSON with keys "summary" (string) and "recommendedIds" (array of 1 to 3 exact product IDs from the catalog above).
+                    """.trimIndent()
+                    when (val proxyResult = backendAiClient.generateReply(
+                        prompt = shopperPrompt,
+                        systemInstruction = "You are the Gemini 4 Neon Personal Shopper for Neon Shop. Recommend only IDs present in the catalog.",
+                        history = emptyList(),
+                        module = "shopper",
+                        requestId = requestId,
+                        responseMimeType = "application/json",
+                        provider = backendConnectionManager.currentAiProvider(),
+                        model = backendConnectionManager.currentAiModel()
+                    )) {
+                        is BackendChatResult.Success -> {
+                            proxyResult.quota?.let { snap ->
+                                syncQuotaMirrors(quotaDelegate.applyServerSnapshot(snap, requestId))
+                            }
+                            completed = true
+                            val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                            val (summary, ids) = engine.parseShopperJson(proxyResult.text, neonShopCatalog)
+                            _shopperState.value = NeonShopperState.Success(
+                                summary = summary,
+                                recommendedIds = ids,
+                                engineUsed = EngineUsed.GEMINI_4_NEON,
+                                fallbackTriggered = proxyResult.fallbackUsed,
+                                latencyMs = elapsedMs
+                            )
+                            recordTelemetry(
+                                feature = "Neon Shop Concierge (${proxyResult.providerName})",
+                                engineUsed = EngineUsed.GEMINI_4_NEON,
+                                fallbackTriggered = proxyResult.fallbackUsed,
+                                detail = "Verified via ${proxyResult.providerName} (${proxyResult.model})",
+                                latencyMs = elapsedMs
+                            )
+                            return@launch
+                        }
+
+                        is BackendChatResult.QuotaExceeded -> {
+                            proxyResult.quota?.let { snap ->
+                                syncQuotaMirrors(quotaDelegate.applyServerSnapshot(snap))
+                            }
+                            _shopperState.value = NeonShopperState.Error(proxyResult.message)
+                            return@launch
+                        }
+
+                        is BackendChatResult.AuthRejected -> {
+                            _shopperState.value = NeonShopperState.Error(proxyResult.message)
+                            return@launch
+                        }
+
+                        is BackendChatResult.Failure -> {
+                            _shopperState.value = NeonShopperState.Error(proxyResult.message)
+                            return@launch
+                        }
+
+                        is BackendChatResult.NotConfigured -> Unit
+                    }
+                }
+
                 val denyMessage = authorizeSharedAiRequest("shopper", requestId)
                 if (denyMessage != null) {
                     _shopperState.value = NeonShopperState.Error(denyMessage)
@@ -2299,6 +2462,9 @@ class NeonViewModel(
                 }
                 quotaReserved = true
                 val result = aiCouncilClient.askAllPlatforms(clean, requestId = requestId)
+                if (result is AiCouncilUiState.Error && result.quota != null) {
+                    syncQuotaMirrors(quotaDelegate.applyServerSnapshot(result.quota))
+                }
                 val deliveredAny = result is AiCouncilUiState.Completed && result.result.completedCount > 0
                 if (!deliveredAny) {
                     releaseSharedAiRequest(requestId)
@@ -2347,14 +2513,60 @@ class NeonViewModel(
 
     private suspend fun runAgentSpecialistPrompt(
         instruction: String,
-        personaOverride: NeonPersona?
+        personaOverride: NeonPersona?,
+        requestId: String? = null
     ): AgentGeneratedMessage {
+        val activePersona = personaOverride ?: _selectedPersona.value
         val contextualPrompt = composePromptWithContext(instruction)
+        val prefix = if (personaOverride == NeonPersona.ARCHITECT) "agent_code" else "agent_out"
+        if (backendAiClient.isReady && !requestId.isNullOrBlank()) {
+            val startMs = System.currentTimeMillis()
+            when (val proxyResult = backendAiClient.generateReply(
+                prompt = contextualPrompt,
+                systemInstruction = activePersona.systemInstruction,
+                history = emptyList(),
+                module = "agent",
+                requestId = requestId,
+                provider = backendConnectionManager.currentAiProvider(),
+                model = backendConnectionManager.currentAiModel()
+            )) {
+                is BackendChatResult.Success -> {
+                    proxyResult.quota?.let { snap ->
+                        syncQuotaMirrors(quotaDelegate.applyServerSnapshot(snap, requestId))
+                    }
+                    return AgentGeneratedMessage(
+                        idPrefix = prefix,
+                        text = proxyResult.text,
+                        engineUsed = EngineUsed.GEMINI_4_NEON,
+                        fallbackTriggered = proxyResult.fallbackUsed,
+                        latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                    )
+                }
+
+                is BackendChatResult.QuotaExceeded -> {
+                    proxyResult.quota?.let { snap ->
+                        syncQuotaMirrors(quotaDelegate.applyServerSnapshot(snap))
+                    }
+                    throw IllegalStateException(proxyResult.message)
+                }
+
+                is BackendChatResult.AuthRejected, is BackendChatResult.Failure -> {
+                    val msg = when (proxyResult) {
+                        is BackendChatResult.AuthRejected -> proxyResult.message
+                        is BackendChatResult.Failure -> proxyResult.message
+                        else -> "Backend AI error."
+                    }
+                    throw IllegalStateException(msg)
+                }
+
+                is BackendChatResult.NotConfigured -> Unit
+            }
+        }
         val result = engine.streamChatTurn(
             history = emptyList(),
             userText = contextualPrompt,
             attachedImage = null,
-            persona = personaOverride ?: _selectedPersona.value,
+            persona = activePersona,
             routingMode = _routingMode.value,
             membershipTier = _membershipTier.value,
             researchNotes = null,
@@ -2362,7 +2574,7 @@ class NeonViewModel(
             onChunkText = { _, _, _, _ -> }
         )
         return AgentGeneratedMessage(
-            idPrefix = if (personaOverride == NeonPersona.ARCHITECT) "agent_code" else "agent_out",
+            idPrefix = prefix,
             text = result.value,
             engineUsed = result.engineUsed,
             fallbackTriggered = result.fallbackTriggered,
@@ -2382,7 +2594,9 @@ class NeonViewModel(
             systemInstruction = systemInstruction,
             history = history,
             module = "football_coach",
-            requestId = requestId
+            requestId = requestId,
+            provider = backendConnectionManager.currentAiProvider(),
+            model = backendConnectionManager.currentAiModel()
         )
         when (result) {
             is BackendChatResult.Success -> result.quota?.let { snap ->

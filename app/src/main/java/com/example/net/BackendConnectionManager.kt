@@ -49,6 +49,24 @@ data class BackendAuthStatus(
     val adminAuthConfigured: Boolean = false
 )
 
+data class BackendAiProviderInfo(
+    val id: String,
+    val name: String,
+    val developer: String,
+    val configured: Boolean,
+    val enabled: Boolean = true,
+    val defaultModel: String = "",
+    val circuitState: String = "closed"
+)
+
+data class BackendAiRouterStatus(
+    val configuredCount: Int = 0,
+    val totalProviders: Int = 6,
+    val fallbackEnabled: Boolean = true,
+    val priorityOrder: List<String> = emptyList(),
+    val providers: List<BackendAiProviderInfo> = emptyList()
+)
+
 data class BackendStatusSnapshot(
     val ok: Boolean,
     val service: String,
@@ -63,7 +81,8 @@ data class BackendStatusSnapshot(
     val aiIntentModel: String,
     val football: BackendFootballStatus,
     val readiness: BackendReadiness,
-    val auth: BackendAuthStatus = BackendAuthStatus()
+    val auth: BackendAuthStatus = BackendAuthStatus(),
+    val aiRouter: BackendAiRouterStatus = BackendAiRouterStatus()
 )
 
 sealed interface BackendStatusUiState {
@@ -97,6 +116,12 @@ class BackendConnectionManager(
     private val _hasSessionToken = MutableStateFlow(false)
     val hasSessionToken: StateFlow<Boolean> = _hasSessionToken.asStateFlow()
 
+    private val _selectedAiProvider = MutableStateFlow<String?>(null)
+    val selectedAiProvider: StateFlow<String?> = _selectedAiProvider.asStateFlow()
+
+    private val _selectedAiModel = MutableStateFlow<String?>(null)
+    val selectedAiModel: StateFlow<String?> = _selectedAiModel.asStateFlow()
+
     private val _statusState = MutableStateFlow<BackendStatusUiState>(
         if (_baseUrl.value == null) BackendStatusUiState.NotConfigured
         else BackendStatusUiState.Checking(_baseUrl.value.orEmpty())
@@ -108,6 +133,16 @@ class BackendConnectionManager(
     fun currentBaseUrl(): String? = _baseUrl.value
 
     fun currentAuthToken(): String? = sessionClientToken
+
+    fun currentAiProvider(): String? = _selectedAiProvider.value
+
+    fun currentAiModel(): String? = _selectedAiModel.value
+
+    fun setSelectedAiProvider(providerId: String?, modelId: String? = null) {
+        val cleanProvider = providerId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "auto" }
+        _selectedAiProvider.value = cleanProvider
+        _selectedAiModel.value = modelId?.trim()?.takeIf { it.isNotEmpty() && cleanProvider != null }
+    }
 
     fun setBaseUrl(rawUrl: String): String? {
         val trimmed = rawUrl.trim()
@@ -234,9 +269,52 @@ class BackendConnectionManager(
             val readinessObj = root.optJSONObject("readiness") ?: JSONObject()
 
             val councilMap = linkedMapOf<String, Boolean>()
-            for (key in listOf("grok", "claude", "chatgpt", "meta_ai", "gemini")) {
+            for (key in listOf("grok", "claude", "chatgpt", "meta_ai", "groq", "gemini")) {
                 councilMap[key] = councilObj.optBoolean(key, false)
             }
+
+            val aiProvidersObj = root.optJSONObject("aiProviders")
+            val providerInfos = buildList {
+                val arr = aiProvidersObj?.optJSONArray("providers")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val p = arr.optJSONObject(i) ?: continue
+                        val id = p.optString("id").trim()
+                        if (id.isEmpty()) continue
+                        add(
+                            BackendAiProviderInfo(
+                                id = id,
+                                name = p.optString("name", id).trim(),
+                                developer = p.optString("developer", "").trim(),
+                                configured = p.optBoolean("configured", false),
+                                enabled = p.optBoolean("enabled", true),
+                                defaultModel = p.optString("defaultModel", "").trim(),
+                                circuitState = p.optString("circuitState", "closed").trim()
+                            )
+                        )
+                    }
+                }
+            }
+            val priorityList = buildList {
+                val pArr = aiProvidersObj?.optJSONArray("priorityOrder")
+                if (pArr != null) {
+                    for (i in 0 until pArr.length()) {
+                        val id = pArr.optString(i).trim()
+                        if (id.isNotEmpty()) add(id)
+                    }
+                }
+            }
+            val configuredRouterCount = aiProvidersObj?.optInt(
+                "configuredCount",
+                providerInfos.count { it.configured }
+            ) ?: councilMap.values.count { it }
+            val aiRouterStatus = BackendAiRouterStatus(
+                configuredCount = configuredRouterCount,
+                totalProviders = aiProvidersObj?.optInt("totalProviders", 6)?.coerceAtLeast(1) ?: 6,
+                fallbackEnabled = aiProvidersObj?.optBoolean("fallbackEnabled", true) ?: true,
+                priorityOrder = priorityList,
+                providers = providerInfos
+            )
 
             val compArray = footballObj.optJSONArray("competitions")
             val competitions = buildList {
@@ -309,7 +387,8 @@ class BackendConnectionManager(
                     competitions = competitions
                 ),
                 readiness = readiness,
-                auth = authStatus
+                auth = authStatus,
+                aiRouter = aiRouterStatus
             )
         }.getOrNull()
     }

@@ -33,9 +33,18 @@ const COUNCIL_PLATFORMS = Object.freeze({
     name: 'Meta AI',
     developer: 'Meta',
     officialUrl: 'https://www.meta.ai/',
-    strengths: 'Free multimodal chat, image/video generation',
+    strengths: 'Meta Model API & Muse Spark reasoning, multimodal insights',
     researchFocus:
       'Focus on a crisp, conversational, easy-to-scan explanation with concrete takeaways and visual/multimodal ideas when useful.',
+  },
+  groq: {
+    id: 'groq',
+    name: 'Groq',
+    developer: 'Groq',
+    officialUrl: 'https://console.groq.com/',
+    strengths: 'Ultra-low-latency Llama 3.3 inference and rapid verification',
+    researchFocus:
+      'Focus on rapid, structured, high-signal verification and concise step-by-step synthesis.',
   },
   gemini: {
     id: 'gemini',
@@ -48,7 +57,9 @@ const COUNCIL_PLATFORMS = Object.freeze({
   },
 });
 
-const SYNTHESIS_PRIORITY = Object.freeze(['gemini', 'claude', 'chatgpt', 'grok', 'meta_ai']);
+const CLASSIC_DEFAULT_PLATFORMS = Object.freeze(['grok', 'claude', 'chatgpt', 'meta_ai', 'gemini']);
+const ALL_SIX_PLATFORMS = Object.freeze(['grok', 'claude', 'chatgpt', 'meta_ai', 'groq', 'gemini']);
+const SYNTHESIS_PRIORITY = Object.freeze(['gemini', 'claude', 'chatgpt', 'grok', 'meta_ai', 'groq']);
 
 export function getAiCouncilStatus(aiConfig) {
   return {
@@ -56,6 +67,7 @@ export function getAiCouncilStatus(aiConfig) {
     claude: Boolean(aiConfig.claudeApiKey),
     chatgpt: Boolean(aiConfig.openaiApiKey),
     meta_ai: Boolean(aiConfig.metaApiKey),
+    groq: Boolean(aiConfig.groqApiKey),
     gemini: Boolean(aiConfig.geminiApiKey),
   };
 }
@@ -74,15 +86,18 @@ export function validateAiCouncilRequest(body) {
   const systemPrompt = String(body.systemPrompt || '').trim().slice(0, 1500);
   const synthesize = body.synthesize !== false;
 
-  let platforms = Object.keys(COUNCIL_PLATFORMS);
+  let platforms = body.includeGroq === true ? [...ALL_SIX_PLATFORMS] : [...CLASSIC_DEFAULT_PLATFORMS];
   if (Array.isArray(body.platforms) && body.platforms.length > 0) {
-    platforms = Array.from(
-      new Set(
-        body.platforms
-          .map((p) => String(p || '').trim().toLowerCase())
-          .filter((p) => Object.prototype.hasOwnProperty.call(COUNCIL_PLATFORMS, p))
-      )
-    );
+    const normalizedInput = body.platforms.map((p) => String(p || '').trim().toLowerCase());
+    if (normalizedInput.includes('all') || normalizedInput.includes('six')) {
+      platforms = [...ALL_SIX_PLATFORMS];
+    } else {
+      platforms = Array.from(
+        new Set(
+          normalizedInput.filter((p) => Object.prototype.hasOwnProperty.call(COUNCIL_PLATFORMS, p))
+        )
+      );
+    }
     if (platforms.length === 0) {
       return {
         error: `platforms must contain one or more of: ${Object.keys(COUNCIL_PLATFORMS).join(', ')}`,
@@ -127,7 +142,18 @@ async function fetchJsonWithTimeout(fetchImpl, url, options, timeoutMs) {
         data?.error?.message ||
         data?.message ||
         `Provider returned HTTP ${response.status}.`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      if (response.status === 429) {
+        err.statusCode = 429;
+        err.code = 'UPSTREAM_RATE_LIMIT';
+        const retryAfter = Number.parseInt(String(response.headers?.get?.('retry-after') || ''), 10);
+        if (Number.isFinite(retryAfter) && retryAfter > 0) {
+          err.retryAfterSeconds = Math.min(retryAfter, 3600);
+        }
+      } else {
+        err.statusCode = response.status >= 400 && response.status < 500 ? response.status : 502;
+      }
+      throw err;
     }
     return data;
   } catch (err) {
@@ -142,9 +168,22 @@ async function fetchJsonWithTimeout(fetchImpl, url, options, timeoutMs) {
   }
 }
 
+function joinProviderPath(baseUrl, pathSuffix) {
+  const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
+  const cleanSuffix = String(pathSuffix || '').replace(/^\/+/, '');
+  if (cleanSuffix.startsWith('v1/') && cleanBase.endsWith('/v1')) {
+    return `${cleanBase}/${cleanSuffix.slice(3)}`;
+  }
+  if (cleanSuffix.startsWith('openai/v1/') && cleanBase.endsWith('/openai/v1')) {
+    return `${cleanBase}/${cleanSuffix.slice('openai/v1/'.length)}`;
+  }
+  return `${cleanBase}/${cleanSuffix}`;
+}
+
 async function queryOpenAiCompatible({
   fetchImpl,
   baseUrl,
+  endpointPath = 'v1/chat/completions',
   apiKey,
   model,
   prompt,
@@ -154,7 +193,7 @@ async function queryOpenAiCompatible({
 }) {
   const data = await fetchJsonWithTimeout(
     fetchImpl,
-    `${baseUrl}/v1/chat/completions`,
+    joinProviderPath(baseUrl, endpointPath),
     {
       method: 'POST',
       headers: {
@@ -173,20 +212,28 @@ async function queryOpenAiCompatible({
     },
     timeoutMs
   );
-  const reply = String(data?.choices?.[0]?.message?.content || '').trim();
+  const nativeContent = data?.completion_message?.content;
+  const nativeText =
+    typeof nativeContent === 'string'
+      ? nativeContent
+      : typeof nativeContent?.text === 'string'
+        ? nativeContent.text
+        : '';
+  const reply = String(data?.choices?.[0]?.message?.content || nativeText || '').trim();
   if (!reply) throw new Error('Provider returned an empty response.');
   return { reply, model: String(data?.model || model) };
 }
 
 async function queryClaude({ fetchImpl, aiConfig, prompt, systemPrompt, maxTokens, timeoutMs }) {
+  const version = String(aiConfig.claudeVersion || '2026-10-21').trim() || '2026-10-21';
   const data = await fetchJsonWithTimeout(
     fetchImpl,
-    `${aiConfig.claudeBaseUrl}/v1/messages`,
+    joinProviderPath(aiConfig.claudeBaseUrl || 'https://api.anthropic.com', 'v1/messages'),
     {
       method: 'POST',
       headers: {
         'x-api-key': aiConfig.claudeApiKey,
-        'anthropic-version': '2023-06-01',
+        'anthropic-version': version,
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
@@ -253,6 +300,7 @@ export function createAiCouncilService({ aiConfig, fetchImpl = globalThis.fetch,
     if (platformId === 'claude') return Boolean(aiConfig.claudeApiKey);
     if (platformId === 'chatgpt') return Boolean(aiConfig.openaiApiKey);
     if (platformId === 'meta_ai') return Boolean(aiConfig.metaApiKey);
+    if (platformId === 'groq') return Boolean(aiConfig.groqApiKey);
     if (platformId === 'gemini') return Boolean(aiConfig.geminiApiKey);
     return false;
   }
@@ -288,9 +336,23 @@ export function createAiCouncilService({ aiConfig, fetchImpl = globalThis.fetch,
     if (platformId === 'meta_ai') {
       return queryOpenAiCompatible({
         fetchImpl,
-        baseUrl: aiConfig.metaBaseUrl,
+        baseUrl: aiConfig.metaBaseUrl || 'https://api.meta.ai',
+        endpointPath: 'v1/chat/completions',
         apiKey: aiConfig.metaApiKey,
-        model: aiConfig.metaModel,
+        model: aiConfig.metaModel || 'muse-spark-1.3',
+        prompt,
+        systemPrompt,
+        maxTokens,
+        timeoutMs,
+      });
+    }
+    if (platformId === 'groq') {
+      return queryOpenAiCompatible({
+        fetchImpl,
+        baseUrl: aiConfig.groqBaseUrl || 'https://api.groq.com',
+        endpointPath: 'openai/v1/chat/completions',
+        apiKey: aiConfig.groqApiKey,
+        model: aiConfig.groqModel || 'llama-3.3-70b-versatile',
         prompt,
         systemPrompt,
         maxTokens,
@@ -329,6 +391,7 @@ export function createAiCouncilService({ aiConfig, fetchImpl = globalThis.fetch,
         officialUrl: meta.officialUrl,
         strengths: meta.strengths,
         status: 'error',
+        ...(Number.isInteger(err?.statusCode) ? { statusCode: err.statusCode } : {}),
         latencyMs: Date.now() - startMs,
         error: redactSecrets(err?.message || 'Upstream AI request failed.'),
       };
@@ -347,7 +410,7 @@ export function createAiCouncilService({ aiConfig, fetchImpl = globalThis.fetch,
     };
   }
 
-  async function synthesizeConsensus(prompt, okResponses) {
+  async function synthesizeConsensus(prompt, okResponses, totalRequested = okResponses.length) {
     if (okResponses.length === 0) return null;
     const synthPlatform = SYNTHESIS_PRIORITY.find((p) => isPlatformConfigured(p));
     if (!synthPlatform) return null;
@@ -357,17 +420,28 @@ export function createAiCouncilService({ aiConfig, fetchImpl = globalThis.fetch,
       .map((r) => `### ${r.name} (${r.developer})\n${r.reply.slice(0, 2000)}`)
       .join('\n\n');
 
+    const coverageNote =
+      okResponses.length < totalRequested
+        ? `Partial council coverage: ${okResponses.length} of ${totalRequested} requested platforms responded.`
+        : `Full council coverage: ${okResponses.length} of ${totalRequested} requested platforms responded.`;
+
     const synthesisPrompt =
       `User question:\n${prompt}\n\n` +
-      `Research answers received from ${okResponses.length} AI platform(s):\n\n${compiled}\n\n` +
-      `Write one crisp, unified answer that highlights consensus facts, notes any meaningful differences between models, and gives the best clear takeaway. Only reference answers shown above.`;
+      `${coverageNote}\n` +
+      `Research answers received:\n\n${compiled}\n\n` +
+      `Synthesize one crisp, grounded final answer with these clear parts when applicable:\n` +
+      `1) Verified consensus points agreed upon across answers.\n` +
+      `2) Conflicts or notable trade-offs between models (or note if single-source/uncontested).\n` +
+      `3) Key uncertainties, missing evidence, or assumptions the user should verify.\n` +
+      `4) Clear recommended next step.\n` +
+      `Only cite facts present in the answers shown above.`;
 
     try {
       const result = await callProvider(synthPlatform, {
         prompt: synthesisPrompt,
         systemPrompt:
-          'You synthesize multiple AI research answers into one balanced, concise, well-verified final answer. Never invent answers from platforms not listed.',
-        maxTokens: 700,
+          'You synthesize multiple AI research answers into one balanced, evidence-grounded final answer. Explicitly distinguish consensus facts, model disagreements, and unverified assumptions. Never invent answers from platforms not listed.',
+        maxTokens: 750,
       });
       return {
         status: 'ok',
@@ -376,6 +450,8 @@ export function createAiCouncilService({ aiConfig, fetchImpl = globalThis.fetch,
         model: result.model,
         summary: result.reply,
         sourcesCount: okResponses.length,
+        totalRequested,
+        partial: okResponses.length < totalRequested,
       };
     } catch (err) {
       return {
@@ -384,6 +460,8 @@ export function createAiCouncilService({ aiConfig, fetchImpl = globalThis.fetch,
         providerName: synthMeta.name,
         error: redactSecrets(err?.message || 'Could not synthesize consensus summary.'),
         sourcesCount: okResponses.length,
+        totalRequested,
+        partial: okResponses.length < totalRequested,
       };
     }
   }
@@ -391,15 +469,18 @@ export function createAiCouncilService({ aiConfig, fetchImpl = globalThis.fetch,
   async function runCouncil(req) {
     const responses = await Promise.all(req.platforms.map((p) => invokeOne(p, req)));
     const okResponses = responses.filter((r) => r.status === 'ok');
+    const failedCount = responses.filter((r) => r.status === 'error').length;
     const synthesis =
       req.synthesize !== false && okResponses.length > 0
-        ? await synthesizeConsensus(req.prompt, okResponses)
+        ? await synthesizeConsensus(req.prompt, okResponses, responses.length)
         : null;
 
     return {
       prompt: req.prompt,
       completedCount: okResponses.length,
+      failedCount,
       totalRequested: responses.length,
+      degraded: okResponses.length < responses.length,
       responses,
       ...(synthesis ? { synthesis } : {}),
     };

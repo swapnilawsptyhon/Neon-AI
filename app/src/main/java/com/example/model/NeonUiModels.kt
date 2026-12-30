@@ -285,7 +285,8 @@ data class ChatMessage(
     val fallbackReason: String? = null,
     val latencyMs: Long? = null,
     val timestampLabel: String = "",
-    val pipelineTrace: PipelineTrace? = null
+    val pipelineTrace: PipelineTrace? = null,
+    val providerLabel: String? = null
 )
 
 sealed interface ChatStreamState {

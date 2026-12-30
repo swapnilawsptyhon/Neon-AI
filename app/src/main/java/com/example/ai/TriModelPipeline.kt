@@ -351,7 +351,7 @@ class TriModelPipeline(
         fallbackDraft: String,
         expectJson: Boolean
     ): ErrorCheckOutput {
-        val json = JSONObject(raw)
+        val json = JSONObject(NeonAiEngine.extractJsonObjectString(raw))
         val issuesFound = json.optBoolean("issuesFound", false)
         val defaultNote = if (issuesFound) {
             "Error-Check Agent corrected issues in the paraphrased draft."
@@ -360,14 +360,17 @@ class TriModelPipeline(
         }
         val auditNote = json.optString("auditNote", defaultNote).ifBlank { defaultNote }
         val finalText = if (expectJson) {
-            val candidateStr = json.optString("correctedJsonString", "").trim()
+            val candidateStr = NeonAiEngine.extractJsonObjectString(
+                json.optString("correctedJsonString", "")
+            ).takeIf { json.optString("correctedJsonString", "").isNotBlank() }.orEmpty()
             val candidateObj = json.optJSONObject("correctedJson")
+            val finalCandidate = NeonAiEngine.extractJsonObjectString(json.optString("finalText", ""))
             when {
                 candidateStr.isNotBlank() && runCatching { JSONObject(candidateStr) }.isSuccess -> candidateStr
                 candidateObj != null -> candidateObj.toString()
-                else -> json.optString("finalText", "").takeIf {
+                else -> finalCandidate.takeIf {
                     it.isNotBlank() && runCatching { JSONObject(it) }.isSuccess
-                } ?: fallbackDraft
+                } ?: NeonAiEngine.extractJsonObjectString(fallbackDraft)
             }
         } else {
             json.optString("finalText", "").ifBlank { fallbackDraft }

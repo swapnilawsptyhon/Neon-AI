@@ -87,4 +87,38 @@ class AiCouncilClientTest {
         assertTrue(state is AiCouncilUiState.Error)
         assertEquals("Council overloaded", (state as AiCouncilUiState.Error).message)
     }
+
+    @Test
+    fun distinguishesFreePlanExhaustionFromUpstreamRateLimitOn429() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var body = """
+            {
+              "code": "FREE_QUOTA_EXCEEDED",
+              "error": "Free Plan daily limit of 20 tasks reached.",
+              "quota": {"tier":"FREE","dailyLimit":20,"used":20,"remaining":0,"dayKeyUtc":"2026-12-30","resetAtIso":"2026-12-31T00:00:00.000Z"}
+            }
+        """.trimIndent()
+        val client = AiCouncilClient(
+            rawBaseUrl = "https://api.neonai.example",
+            transport = { _, _, _, _ -> FlightHttpResponse(429, body) },
+            ioDispatcher = dispatcher
+        )
+
+        val exhaustedState = client.askAllPlatforms("Test quota") as AiCouncilUiState.Error
+        assertTrue(exhaustedState.isQuotaExceeded)
+        assertEquals(20, exhaustedState.quota?.usedToday)
+        assertEquals(0, exhaustedState.quota?.remainingToday)
+
+        body = """
+            {
+              "code": "UPSTREAM_RATE_LIMIT",
+              "error": "Upstream provider throttled requests.",
+              "quota": {"tier":"FREE","dailyLimit":20,"used":4,"remaining":16,"dayKeyUtc":"2026-12-30","resetAtIso":"2026-12-31T00:00:00.000Z"}
+            }
+        """.trimIndent()
+        val rateLimitedState = client.askAllPlatforms("Test rate limit") as AiCouncilUiState.Error
+        assertEquals(false, rateLimitedState.isQuotaExceeded)
+        assertEquals(4, rateLimitedState.quota?.usedToday)
+        assertEquals(16, rateLimitedState.quota?.remainingToday)
+    }
 }

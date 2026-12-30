@@ -158,4 +158,55 @@ class TriModelPipelineTest {
         assertTrue(err?.message.orEmpty().contains("Stage 1 (Research Agent)"))
         assertTrue(err?.message.orEmpty().contains("403"))
     }
+
+    @Test
+    fun `stage 3 error check recovers markdown fenced outer json and correctedJsonString`() = runTest {
+        val fencedClient = object : PipelineAgentClient {
+            override suspend fun runResearch(
+                userRequest: String,
+                taskContext: String,
+                hasAttachedImage: Boolean
+            ): StageCallResult = StageCallResult("Verified note", RESEARCH_PRIMARY_MODEL_ID)
+
+            override suspend fun runErrorCheck(
+                originalRequest: String,
+                researchNotes: String,
+                paraphrasedDraft: String,
+                expectJson: Boolean
+            ): StageCallResult = StageCallResult(
+                text = """
+                    Audit output:
+                    ```json
+                    {
+                      "issuesFound": true,
+                      "auditNote": "Stripped markdown fences from JSON.",
+                      "correctedJsonString": "```json\n{\"title\":\"Clean Recovered\"}\n```"
+                    }
+                    ```
+                """.trimIndent(),
+                modelId = ERROR_CHECK_PRIMARY_MODEL_ID
+            )
+        }
+
+        val pipeline = TriModelPipeline(agentClient = fencedClient)
+        val result = pipeline.executeFullPipeline(
+            userRequest = "Recover fenced JSON",
+            taskContext = "Structured JSON Blueprint",
+            expectJson = true,
+            runGeminiParaphrase = {
+                EngineExecutionResult(
+                    value = """{"title":"Draft"}""",
+                    engineUsed = EngineUsed.GEMINI_4_NEON,
+                    fallbackTriggered = false,
+                    fallbackReason = null,
+                    latencyMs = 50L
+                )
+            },
+            decodeFinal = { finalText, _, _ -> finalText }
+        )
+
+        assertEquals("""{"title":"Clean Recovered"}""", result.value)
+        assertTrue(result.trace.issuesFound)
+        assertEquals("Stripped markdown fences from JSON.", result.trace.auditNote)
+    }
 }

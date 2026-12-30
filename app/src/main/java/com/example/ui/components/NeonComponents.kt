@@ -419,10 +419,13 @@ fun NeonEngineBadge(
     latencyMs: Long?,
     fallbackReason: String? = null,
     pipelineTrace: PipelineTrace? = null,
+    providerLabel: String? = null,
     modifier: Modifier = Modifier
 ) {
+    val cleanProvider = providerLabel?.trim()?.takeIf { it.isNotEmpty() }
     val accent = when {
         fallbackTriggered -> NeonAmber
+        cleanProvider != null -> modelAccentFor(cleanProvider)
         engineUsed.isBackup -> NeonMagenta
         else -> NeonMint
     }
@@ -430,7 +433,12 @@ fun NeonEngineBadge(
         if (pipelineTrace != null) {
             append("RESEARCH → ")
         }
-        if (fallbackTriggered) {
+        if (cleanProvider != null) {
+            append(cleanProvider.uppercase())
+            if (fallbackTriggered) {
+                append(" • FAILOVER")
+            }
+        } else if (fallbackTriggered) {
             append("G4 HYDROGEN")
         } else if (engineUsed.isBackup) {
             append("GEMINI 4H")
@@ -467,8 +475,13 @@ fun NeonEngineBadge(
                         borderWidth = 1.dp
                     )
                 } else {
+                    val logoUrl = if (cleanProvider != null) {
+                        modelLogoUrlFor(cleanProvider)
+                    } else {
+                        modelLogoUrlFor(engineUsed)
+                    }
                     ModelLogoAvatar(
-                        logoUrl = modelLogoUrlFor(engineUsed),
+                        logoUrl = logoUrl,
                         contentDescription = null,
                         accent = accent,
                         width = 18.dp,
@@ -582,7 +595,8 @@ fun NeonMessageBubble(
                             fallbackTriggered = message.fallbackTriggered,
                             latencyMs = message.latencyMs,
                             fallbackReason = message.fallbackReason,
-                            pipelineTrace = message.pipelineTrace
+                            pipelineTrace = message.pipelineTrace,
+                            providerLabel = message.providerLabel
                         )
                     } else {
                         Text(
@@ -657,7 +671,7 @@ fun NeonMessageBubble(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Research in 5 Dedicated AI Sections",
+                                text = "Query Configured AI Council",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = NeonCyan
                             )
@@ -665,7 +679,7 @@ fun NeonMessageBubble(
                     }
                     ExternalAiHandoffRow(
                         text = message.text,
-                        labelPrefix = "Get help from all 5 AI platforms (★ recommended):"
+                        labelPrefix = "Open on an official AI platform (★ recommended):"
                     )
                 }
             }

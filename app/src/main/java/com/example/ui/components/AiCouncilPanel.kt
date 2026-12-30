@@ -110,15 +110,15 @@ fun AiCouncilPanel(
                     )
                     Column {
                         Text(
-                            text = "5-AI Research Report",
+                            text = "Multi-AI Research Report",
                             style = MaterialTheme.typography.titleSmall,
                             color = StarlightWhite,
                             fontWeight = FontWeight.SemiBold
                         )
                         val subtitle = when (state) {
-                            is AiCouncilUiState.Researching -> "Every AI is researching your topic in its own section…"
-                            is AiCouncilUiState.Completed -> "${state.result.completedCount}/${state.result.totalRequested} live reports ready"
-                            is AiCouncilUiState.NotConfigured -> "5 dedicated research sections ready on official sites"
+                            is AiCouncilUiState.Researching -> "Querying configured providers on your backend…"
+                            is AiCouncilUiState.Completed -> "${state.result.completedCount}/${state.result.totalRequested} configured providers answered inline"
+                            is AiCouncilUiState.NotConfigured -> "Backend offline — 5 official web handoffs ready"
                             is AiCouncilUiState.Error -> "Live backend unavailable — open each AI section below"
                             AiCouncilUiState.Idle -> ""
                         }

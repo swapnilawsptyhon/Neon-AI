@@ -5821,3 +5821,758 @@ test('41. Free Plan 20/UTC-day exhaustive suite: cross-module limit, 25x concurr
     fs.rmSync(persistDir, { recursive: true, force: true });
   }
 });
+
+test('42. Evolution hardening: agentIntent prose/fence JSON recovery, /v1/ai/intent upstream 429 refund, and partial aiCouncil degraded/synthesis metadata', async () => {
+  const { signUserSessionToken } = await import('../src/crypto.mjs');
+  const { openSqliteDb: openDb } = await import('../src/sqliteDb.mjs');
+  const { createSqliteQuotaStore: mkQuotas } = await import('../src/sqliteStores.mjs');
+
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-evolution-42-'));
+  const db = openDb({ persistDir });
+  try {
+    const quotaStore = mkQuotas(db, { dailyLimit: 20, now: () => TEST_NOW_MS });
+    const cfg = makeBaseConfig({
+      AUTH_TOKEN_SECRET: 'evolution_42_hmac_secret_32_chars_ok',
+      GEMINI_API_KEY: 'gem_evo_42_key',
+      ANTHROPIC_API_KEY: 'ant_evo_42_key',
+      RATE_LIMIT_PER_MINUTE: '200',
+    });
+    const tok = signUserSessionToken({ accountId: 'evo_user_42', secret: cfg.authTokenSecret, nowMs: TEST_NOW_MS }).token;
+
+    let intentMode = '429';
+    let capturedSynthPrompt = '';
+    const mockFetch = async (url, init = {}) => {
+      const s = String(url);
+      if (s.includes('generativelanguage.googleapis.com')) {
+        const body = JSON.parse(String(init.body));
+        if (body.generationConfig?.responseSchema) {
+          if (intentMode === '429') {
+            return new Response(JSON.stringify({ error: { message: 'Upstream RPM limit' } }), {
+              status: 429,
+              headers: { 'Retry-After': '19', 'Content-Type': 'application/json' },
+            });
+          }
+          // Return prose + fenced JSON containing braces inside a string field
+          const payload =
+            'Here is the classification result:\n```json\n' +
+            JSON.stringify({
+              summary: 'Build helper with format {id} cleanly',
+              wantsCoding: true,
+              codingTask: 'Refactor parser',
+            }) +
+            '\n```\nHope that helps!';
+          return new Response(
+            JSON.stringify({ candidates: [{ content: { parts: [{ text: payload }] } }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        const promptText = String(body.contents?.[0]?.parts?.[0]?.text || '');
+        if (promptText.includes('Verified consensus')) {
+          capturedSynthPrompt = promptText;
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Verified consensus: TypeScript strict mode helps.' }] } }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'Strict types catch integration bugs early.' }] } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (s.includes('api.anthropic.com')) {
+        return new Response(JSON.stringify({ error: { message: 'Anthropic temporary overload' } }), {
+          status: 502,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    await withServer({ config: cfg, quotaStore, fetchImpl: mockFetch, now: () => TEST_NOW_MS }, async (baseUrl) => {
+      // 1) Upstream 429 on /v1/ai/intent preserves HTTP 429, Retry-After, UPSTREAM_RATE_LIMIT, and refunds quota
+      const res429 = await fetch(`${baseUrl}/v1/ai/intent`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tok}`,
+          'Content-Type': 'application/json',
+          'X-Neon-Request-Id': 'evo_intent_429',
+        },
+        body: JSON.stringify({ goal: 'Refactor parser', todayIso: '2026-12-30' }),
+      });
+      assert.equal(res429.status, 429);
+      assert.equal(res429.headers.get('retry-after'), '19');
+      const body429 = await res429.json();
+      assert.equal(body429.code, 'UPSTREAM_RATE_LIMIT');
+      assert.equal(body429.quota.used, 0);
+      assert.equal(body429.quota.remaining, 20);
+
+      // 2) Prose + markdown fenced JSON recovers cleanly into validated intent
+      intentMode = 'prose_fence';
+      const resOk = await fetch(`${baseUrl}/v1/ai/intent`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tok}`,
+          'Content-Type': 'application/json',
+          'X-Neon-Request-Id': 'evo_intent_ok',
+        },
+        body: JSON.stringify({ goal: 'Refactor parser', todayIso: '2026-12-30' }),
+      });
+      assert.equal(resOk.status, 200);
+      const bodyOk = await resOk.json();
+      assert.equal(bodyOk.intent.wantsCoding, true);
+      assert.equal(bodyOk.intent.codingTask, 'Refactor parser');
+      assert.equal(bodyOk.intent.summary, 'Build helper with format {id} cleanly');
+      const quotaAfterOk = await (await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tok}` } })).json();
+      assert.equal(quotaAfterOk.used, 1);
+
+      // 3) Partial AI Council run flags failedCount, degraded=true, synthesis.partial=true, and structured prompt sections
+      const councilRes = await fetch(`${baseUrl}/v1/ai/council`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tok}`,
+          'Content-Type': 'application/json',
+          'X-Neon-Request-Id': 'evo_council_partial',
+        },
+        body: JSON.stringify({ prompt: 'Should we enable strict TypeScript?', platforms: ['gemini', 'claude'], synthesize: true }),
+      });
+      assert.equal(councilRes.status, 200);
+      const councilBody = await councilRes.json();
+      assert.equal(councilBody.completedCount, 1);
+      assert.equal(councilBody.failedCount, 1);
+      assert.equal(councilBody.degraded, true);
+      assert.equal(councilBody.synthesis.partial, true);
+      assert.equal(councilBody.synthesis.totalRequested, 2);
+      assert.ok(capturedSynthPrompt.includes('Conflicts or notable trade-offs'));
+      assert.ok(capturedSynthPrompt.includes('Key uncertainties, missing evidence, or assumptions'));
+      assert.ok(capturedSynthPrompt.includes('Clear recommended next step'));
+      assert.ok(capturedSynthPrompt.includes('1 of 2 requested platforms responded'));
+    });
+  } finally {
+    db.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+test('43. Six-provider wire specs (Gemini, OpenAI Chat/Responses, Grok, Meta Model API/Muse, Groq, Claude) and secret redaction', async () => {
+  const { redactSecrets } = await import('../src/crypto.mjs');
+  const { createAiRouterService } = await import('../src/aiRouter.mjs');
+
+  // Verify redactSecrets scrubs Groq (gsk_...) and Meta (meta-...) keys cleanly
+  const leaked = 'err gsk_AbCdEfGh12345678 and meta-SecretToken9999 and sk-proj-999999999';
+  const redacted = redactSecrets(leaked);
+  assert.equal(redacted.includes('gsk_AbCdEfGh12345678'), false);
+  assert.equal(redacted.includes('meta-SecretToken9999'), false);
+  assert.equal(redacted.includes('sk-proj-999999999'), false);
+  assert.ok(redacted.includes('[REDACTED]'));
+
+  const capturedCalls = [];
+  const cfg = makeBaseConfig({
+    GEMINI_API_KEY: 'AIza_test_gemini_12345678',
+    GEMINI_MODEL: 'gemini-3.5-flash-lite',
+    OPENAI_API_KEY: 'sk-test-openai-12345678',
+    OPENAI_MODEL: 'gpt-4o-mini',
+    XAI_API_KEY: 'xai-test-grok-12345678',
+    XAI_MODEL: 'grok-3-mini',
+    MODEL_API_KEY: 'meta-test-muse-12345678',
+    META_MODEL: 'muse-spark-1.3',
+    GROQ_API_KEY: 'gsk_test_groq_12345678',
+    GROQ_MODEL: 'llama-3.3-70b-versatile',
+    ANTHROPIC_API_KEY: 'sk-ant-test-claude-12345678',
+    ANTHROPIC_MODEL: 'claude-sonnet-4-20250514',
+    ANTHROPIC_VERSION: '2026-10-21',
+  });
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    const headers = init.headers || {};
+    const body = JSON.parse(String(init.body || '{}'));
+    capturedCalls.push({ url: u, headers, body });
+
+    if (u.includes('generativelanguage.googleapis.com')) {
+      return new Response(
+        JSON.stringify({
+          modelVersion: 'gemini-2.5-flash',
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  { text: 'internal hidden chain of thought', thought: true },
+                  { text: 'Gemini answer' },
+                ],
+              },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('api.openai.com/v1/responses')) {
+      return new Response(
+        JSON.stringify({
+          id: 'resp_oai_1',
+          model: 'gpt-4o-mini',
+          status: 'completed',
+          output: [{ type: 'message', content: [{ type: 'output_text', text: 'OpenAI Responses answer' }] }],
+          usage: { input_tokens: 11, output_tokens: 6, total_tokens: 17 },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('api.openai.com/v1/chat/completions')) {
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-4o-mini',
+          choices: [{ finish_reason: 'stop', message: { content: 'OpenAI Chat answer' } }],
+          usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('api.x.ai/v1/chat/completions')) {
+      return new Response(
+        JSON.stringify({
+          model: 'grok-3-mini',
+          choices: [{ finish_reason: 'stop', message: { content: 'Grok answer' } }],
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('api.meta.ai/v1/responses')) {
+      return new Response(
+        JSON.stringify({
+          id: 'resp_meta_1',
+          model: 'muse-spark-1.3',
+          output_text: 'Meta Muse Responses answer',
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('api.meta.ai/v1/messages')) {
+      return new Response(
+        JSON.stringify({
+          model: 'muse-spark-1.3',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'Meta Muse Messages answer' }],
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('api.meta.ai/v1/chat/completions')) {
+      return new Response(
+        JSON.stringify({
+          model: 'muse-spark-1.3',
+          choices: [{ finish_reason: 'stop', message: { content: 'Meta Muse Chat answer' } }],
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('api.groq.com/openai/v1/chat/completions')) {
+      return new Response(
+        JSON.stringify({
+          model: 'llama-3.3-70b-versatile',
+          choices: [{ finish_reason: 'stop', message: { content: 'Groq answer' } }],
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('api.anthropic.com/v1/messages')) {
+      return new Response(
+        JSON.stringify({
+          model: 'claude-sonnet-4-20250514',
+          stop_reason: 'tool_use',
+          content: [
+            { type: 'text', text: 'Claude answer' },
+            { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { q: 'neon' } },
+          ],
+          usage: { input_tokens: 12, output_tokens: 9 },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const router = createAiRouterService({ aiConfig: cfg.ai, fetchImpl: mockFetch, now: () => TEST_NOW_MS });
+
+  // 1) Gemini 2.5 thinkingConfig + thought filtering
+  const rGem = await router.generateReply({
+    provider: 'gemini',
+    model: 'gemini-2.5-flash',
+    prompt: 'Hello Gemini',
+    systemInstruction: 'Sys',
+    maxOutputTokens: 256,
+    temperature: 0.5,
+  });
+  assert.equal(rGem.provider, 'gemini');
+  assert.equal(rGem.text, 'Gemini answer');
+  assert.equal(capturedCalls[0].url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent');
+  assert.equal(capturedCalls[0].headers['x-goog-api-key'], 'AIza_test_gemini_12345678');
+  assert.deepEqual(capturedCalls[0].body.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+
+  // 2) OpenAI Chat Completions & Responses API
+  const rOaiChat = await router.generateReply({ provider: 'openai', prompt: 'Hi OAI', systemInstruction: 'Sys', maxOutputTokens: 200, temperature: 0.4 });
+  assert.equal(rOaiChat.text, 'OpenAI Chat answer');
+  assert.equal(capturedCalls[1].url, 'https://api.openai.com/v1/chat/completions');
+  assert.equal(capturedCalls[1].headers.Authorization, 'Bearer sk-test-openai-12345678');
+
+  const rOaiResp = await router.generateReply({ provider: 'openai', apiSurface: 'responses', prompt: 'Hi Responses', systemInstruction: 'Sys', maxOutputTokens: 200, temperature: 0.4 });
+  assert.equal(rOaiResp.text, 'OpenAI Responses answer');
+  assert.equal(capturedCalls[2].url, 'https://api.openai.com/v1/responses');
+
+  // 3) xAI Grok
+  const rGrok = await router.generateReply({ provider: 'grok', prompt: 'Hi Grok', systemInstruction: 'Sys', maxOutputTokens: 200, temperature: 0.4 });
+  assert.equal(rGrok.text, 'Grok answer');
+  assert.equal(capturedCalls[3].url, 'https://api.x.ai/v1/chat/completions');
+  assert.equal(capturedCalls[3].headers.Authorization, 'Bearer xai-test-grok-12345678');
+  assert.equal(capturedCalls[3].body.model, 'grok-3-mini');
+
+  // 4) Meta Model API (Muse Spark) across Chat Completions, Responses, and Messages + forbidden param omission
+  const rMetaChat = await router.generateReply({
+    provider: 'meta_ai',
+    prompt: 'Hi Muse',
+    systemInstruction: 'Sys',
+    responseMimeType: 'application/json',
+    maxOutputTokens: 200,
+    temperature: 0.4,
+  });
+  assert.equal(rMetaChat.text, 'Meta Muse Chat answer');
+  const metaChatCall = capturedCalls[4];
+  assert.equal(metaChatCall.url, 'https://api.meta.ai/v1/chat/completions');
+  assert.equal(metaChatCall.headers.Authorization, 'Bearer meta-test-muse-12345678');
+  assert.equal(metaChatCall.body.model, 'muse-spark-1.3');
+  assert.equal('reasoning_effort' in metaChatCall.body, false);
+  assert.equal('stop' in metaChatCall.body, false);
+  assert.equal('logit_bias' in metaChatCall.body, false);
+  assert.equal('logprobs' in metaChatCall.body, false);
+  assert.equal('response_format' in metaChatCall.body, false);
+
+  const rMetaResp = await router.generateReply({ provider: 'meta_ai', apiSurface: 'responses', prompt: 'Hi Muse Resp', systemInstruction: 'Sys', maxOutputTokens: 200, temperature: 0.4 });
+  assert.equal(rMetaResp.text, 'Meta Muse Responses answer');
+  assert.equal(capturedCalls[5].url, 'https://api.meta.ai/v1/responses');
+
+  const rMetaMsgs = await router.generateReply({ provider: 'meta_ai', apiSurface: 'messages', prompt: 'Hi Muse Msgs', systemInstruction: 'Sys', maxOutputTokens: 200, temperature: 0.4 });
+  assert.equal(rMetaMsgs.text, 'Meta Muse Messages answer');
+  assert.equal(capturedCalls[6].url, 'https://api.meta.ai/v1/messages');
+
+  // 5) Groq
+  const rGroq = await router.generateReply({
+    provider: 'groq',
+    prompt: 'Hi Groq',
+    systemInstruction: 'Sys',
+    history: [{ role: 'user', name: 'bad_name_field', parts: [{ text: 'prev' }] }],
+    maxOutputTokens: 200,
+    temperature: 0,
+  });
+  assert.equal(rGroq.text, 'Groq answer');
+  const groqCall = capturedCalls[7];
+  assert.equal(groqCall.url, 'https://api.groq.com/openai/v1/chat/completions');
+  assert.equal(groqCall.headers.Authorization, 'Bearer gsk_test_groq_12345678');
+  assert.equal(groqCall.body.n, 1);
+  assert.ok(groqCall.body.temperature > 0 && groqCall.body.temperature <= 2.0);
+  assert.equal('logprobs' in groqCall.body, false);
+  assert.equal('logit_bias' in groqCall.body, false);
+  assert.equal('top_logprobs' in groqCall.body, false);
+  assert.equal(groqCall.body.messages.every((m) => !('name' in m)), true);
+
+  // 6) Anthropic Claude + tool_use + document PDF block
+  const rClaude = await router.generateReply({
+    provider: 'claude',
+    prompt: 'Analyze PDF',
+    systemInstruction: 'Sys',
+    attachment: { mimeType: 'application/pdf', dataBase64: Buffer.from('%PDF-1.4\ntest').toString('base64') },
+    maxOutputTokens: 300,
+    temperature: 0.5,
+  });
+  assert.equal(rClaude.text, 'Claude answer');
+  assert.equal(rClaude.toolCalls?.length, 1);
+  assert.equal(rClaude.toolCalls[0].name, 'lookup');
+  assert.equal(rClaude.usage.totalTokens, 21);
+  const claudeCall = capturedCalls[8];
+  assert.equal(claudeCall.url, 'https://api.anthropic.com/v1/messages');
+  assert.equal(claudeCall.headers['x-api-key'], 'sk-ant-test-claude-12345678');
+  assert.equal(claudeCall.headers['anthropic-version'], '2026-10-21');
+  assert.equal(claudeCall.body.messages[0].content[0].type, 'document');
+});
+
+test('44. Six-provider sequential fallback, 400/422 non-failover, manual strict pinning, and single Free Plan quota charge', async () => {
+  const { signUserSessionToken } = await import('../src/crypto.mjs');
+  const { openSqliteDb: openDb } = await import('../src/sqliteDb.mjs');
+  const { createSqliteQuotaStore: mkQuotas } = await import('../src/sqliteStores.mjs');
+
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-six-fallback-44-'));
+  const db = openDb({ persistDir });
+  try {
+    const quotaStore = mkQuotas(db, { dailyLimit: 20, now: () => TEST_NOW_MS });
+    const cfg = makeBaseConfig({
+      AUTH_TOKEN_SECRET: 'six_fallback_44_hmac_secret_32_chars',
+      GEMINI_API_KEY: 'AIza_fall_gemini_12345678',
+      OPENAI_API_KEY: 'sk-fall-openai-12345678',
+      XAI_API_KEY: 'xai-fall-grok-12345678',
+      MODEL_API_KEY: 'meta-fall-muse-12345678',
+      GROQ_API_KEY: 'gsk_fall_groq_12345678',
+      ANTHROPIC_API_KEY: 'sk-ant-fall-claude-12345678',
+      AI_MAX_RETRIES: '0',
+      RATE_LIMIT_PER_MINUTE: '200',
+    });
+    const tok = signUserSessionToken({ accountId: 'fallback_user_44', secret: cfg.authTokenSecret, nowMs: TEST_NOW_MS }).token;
+
+    let scenario = 'cascade_to_claude';
+    const calledHosts = [];
+    const mockFetch = async (url) => {
+      const s = String(url);
+      calledHosts.push(new URL(s).host);
+
+      if (scenario === 'cascade_to_claude') {
+        if (s.includes('generativelanguage.googleapis.com')) {
+          return new Response(JSON.stringify({ error: { message: 'Service unavailable' } }), { status: 503 });
+        }
+        if (s.includes('api.openai.com')) {
+          return new Response(JSON.stringify({ error: { message: 'Rate limited' } }), { status: 429, headers: { 'Retry-After': '5' } });
+        }
+        if (s.includes('api.x.ai')) {
+          return new Response(JSON.stringify({ error: { message: 'Bad gateway' } }), { status: 502 });
+        }
+        if (s.includes('api.meta.ai')) {
+          throw new Error('ECONNRESET network error');
+        }
+        if (s.includes('api.groq.com')) {
+          const timeoutErr = new Error('The operation was aborted');
+          timeoutErr.name = 'AbortError';
+          throw timeoutErr;
+        }
+        if (s.includes('api.anthropic.com')) {
+          return new Response(
+            JSON.stringify({
+              model: 'claude-sonnet-4-20250514',
+              stop_reason: 'end_turn',
+              content: [{ type: 'text', text: '6th provider Claude rescued the request' }],
+            }),
+            { status: 200 }
+          );
+        }
+      }
+
+      if (scenario === 'gemini_400') {
+        return new Response(JSON.stringify({ error: { message: 'Invalid JSON schema payload' } }), { status: 400 });
+      }
+      if (scenario === 'gemini_safety_422') {
+        return new Response(
+          JSON.stringify({ promptFeedback: { blockReason: 'SAFETY' } }),
+          { status: 200 }
+        );
+      }
+      if (scenario === 'groq_503') {
+        return new Response(JSON.stringify({ error: { message: 'Groq down' } }), { status: 503 });
+      }
+      return new Response(JSON.stringify({ error: { message: 'All providers failed' } }), { status: 502 });
+    };
+
+    await withServer({ config: cfg, quotaStore, fetchImpl: mockFetch, now: () => TEST_NOW_MS }, async (baseUrl) => {
+      // 1) Fail first 5 providers sequentially -> 6th (Claude) succeeds -> strictly 1 quota unit charged
+      const res1 = await fetch(`${baseUrl}/v1/ai/chat`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tok}`,
+          'Content-Type': 'application/json',
+          'X-Neon-Request-Id': 'cascade_req_1',
+        },
+        body: JSON.stringify({ prompt: 'Run cascade test', module: 'chat' }),
+      });
+      assert.equal(res1.status, 200);
+      const body1 = await res1.json();
+      assert.equal(body1.provider, 'claude');
+      assert.equal(body1.fallbackUsed, true);
+      assert.equal(body1.attemptedProviders.length, 6);
+      assert.deepEqual(calledHosts, [
+        'generativelanguage.googleapis.com',
+        'api.openai.com',
+        'api.x.ai',
+        'api.meta.ai',
+        'api.groq.com',
+        'api.anthropic.com',
+      ]);
+      assert.equal(body1.quota.used, 1);
+      assert.equal(body1.quota.remaining, 19);
+
+      // 2) HTTP 400 invalid user input -> NO failover to OpenAI + quota refunded
+      scenario = 'gemini_400';
+      calledHosts.length = 0;
+      const res400 = await fetch(`${baseUrl}/v1/ai/chat`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'no_fall_400' },
+        body: JSON.stringify({ prompt: 'Bad input' }),
+      });
+      assert.equal(res400.status, 400);
+      assert.deepEqual(calledHosts, ['generativelanguage.googleapis.com']);
+      assert.equal((await (await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tok}` } })).json()).used, 1);
+
+      // 3) Safety refusal (422) -> NO failover + quota refunded
+      scenario = 'gemini_safety_422';
+      calledHosts.length = 0;
+      const res422 = await fetch(`${baseUrl}/v1/ai/chat`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'no_fall_422' },
+        body: JSON.stringify({ prompt: 'Safety test' }),
+      });
+      assert.equal(res422.status, 422);
+      assert.deepEqual(calledHosts, ['generativelanguage.googleapis.com']);
+      assert.equal((await (await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tok}` } })).json()).used, 1);
+
+      // 4) Strict manual pinning (allowFallback: false) to Groq does not fail over & refunds quota
+      scenario = 'groq_503';
+      calledHosts.length = 0;
+      const resPin = await fetch(`${baseUrl}/v1/ai/chat`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'pin_groq_1' },
+        body: JSON.stringify({ prompt: 'Pin groq', provider: 'groq', routingMode: 'manual', allowFallback: false }),
+      });
+      assert.equal(resPin.status, 502);
+      assert.deepEqual(calledHosts, ['api.groq.com']);
+      assert.equal((await (await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tok}` } })).json()).used, 1);
+    });
+  } finally {
+    db.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+test('45. Circuit breaker open/half-open recovery, /v1/ai/providers auth, and /v1/admin/ai/providers toggle/reset', async () => {
+  const { signUserSessionToken } = await import('../src/crypto.mjs');
+  const { createAiHealthTracker } = await import('../src/aiRouter.mjs');
+
+  let clockMs = TEST_NOW_MS;
+  const tracker = createAiHealthTracker({ failureThreshold: 3, cooldownMs: 30_000, now: () => clockMs });
+  const cfg = makeBaseConfig({
+    REQUIRE_CLIENT_AUTH: 'true',
+    AUTH_TOKEN_SECRET: 'circuit_45_hmac_secret_32_chars_long',
+    ADMIN_API_TOKEN: 'admin_circuit_45_secret',
+    GEMINI_API_KEY: 'AIza_cb_gemini_12345678',
+    OPENAI_API_KEY: 'sk-cb-openai-12345678',
+    RATE_LIMIT_PER_MINUTE: '200',
+  });
+  const tok = signUserSessionToken({ accountId: 'cb_user_45', secret: cfg.authTokenSecret, nowMs: clockMs }).token;
+
+  let geminiShouldFail = true;
+  const hostsHit = [];
+  const mockFetch = async (url) => {
+    const u = String(url);
+    hostsHit.push(new URL(u).host);
+    if (u.includes('generativelanguage.googleapis.com')) {
+      if (geminiShouldFail) {
+        return new Response(JSON.stringify({ error: { message: 'Gemini outage' } }), { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Gemini recovered!' }] } }] }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('api.openai.com')) {
+      return new Response(
+        JSON.stringify({ model: 'gpt-4o-mini', choices: [{ message: { content: 'OpenAI healthy' } }] }),
+        { status: 200 }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  await withServer(
+    { config: cfg, healthTracker: tracker, fetchImpl: mockFetch, now: () => clockMs },
+    async (baseUrl) => {
+      // Unauthenticated GET /v1/ai/providers is rejected with 401
+      const unauthProviders = await fetch(`${baseUrl}/v1/ai/providers`);
+      assert.equal(unauthProviders.status, 401);
+
+      // 3 consecutive failures trip Gemini circuit -> 4th call skips Gemini completely without calling fetchImpl for Gemini
+      for (let i = 1; i <= 3; i += 1) {
+        const res = await fetch(`${baseUrl}/v1/ai/chat`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': `cb_trip_${i}` },
+          body: JSON.stringify({ prompt: `Trip ${i}` }),
+        });
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        assert.equal(body.provider, 'openai');
+        assert.equal(body.fallbackUsed, true);
+      }
+
+      hostsHit.length = 0;
+      const skippedRes = await fetch(`${baseUrl}/v1/ai/chat`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'cb_skip_4' },
+        body: JSON.stringify({ prompt: 'Should skip Gemini' }),
+      });
+      assert.equal(skippedRes.status, 200);
+      const skippedBody = await skippedRes.json();
+      assert.deepEqual(hostsHit, ['api.openai.com']);
+      assert.equal(skippedBody.attemptedProviders[0].status, 'skipped_circuit_open');
+
+      // GET /v1/ai/providers shows circuitState === 'open' and fallbackUsedFromCount >= 3
+      const catalogRes = await fetch(`${baseUrl}/v1/ai/providers`, {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      assert.equal(catalogRes.status, 200);
+      const catalog = await catalogRes.json();
+      assert.equal(catalog.health.gemini.circuitState, 'open');
+      assert.equal(catalog.health.gemini.fallbackUsedFromCount, 3);
+
+      // Non-admin user session token receives 401 on admin endpoints
+      const nonAdminToggle = await fetch(`${baseUrl}/v1/admin/ai/providers/toggle`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'openai', enabled: false }),
+      });
+      assert.equal(nonAdminToggle.status, 401);
+
+      // Advance clock past cooldown -> circuit enters half-open and recovers when Gemini responds 200
+      clockMs += 35_000;
+      geminiShouldFail = false;
+      hostsHit.length = 0;
+      const recoveredRes = await fetch(`${baseUrl}/v1/ai/chat`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'cb_recover_5' },
+        body: JSON.stringify({ prompt: 'Recover Gemini' }),
+      });
+      assert.equal(recoveredRes.status, 200);
+      const recoveredBody = await recoveredRes.json();
+      assert.equal(recoveredBody.provider, 'gemini');
+      assert.deepEqual(hostsHit, ['generativelanguage.googleapis.com']);
+
+      // Admin toggle off + reset-circuit endpoints work with ADMIN_API_TOKEN
+      const adminToggleOff = await fetch(`${baseUrl}/v1/admin/ai/providers/toggle`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cfg.adminApiToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'gemini', enabled: false }),
+      });
+      assert.equal(adminToggleOff.status, 200);
+      assert.equal((await adminToggleOff.json()).catalog.health.gemini.enabled, false);
+
+      const adminToggleOn = await fetch(`${baseUrl}/v1/admin/ai/providers/toggle`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cfg.adminApiToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'gemini', enabled: true }),
+      });
+      assert.equal(adminToggleOn.status, 200);
+
+      const adminReset = await fetch(`${baseUrl}/v1/admin/ai/providers/reset-circuit`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cfg.adminApiToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'gemini' }),
+      });
+      assert.equal(adminReset.status, 200);
+      assert.equal((await adminReset.json()).catalog.health.gemini.circuitState, 'closed');
+    }
+  );
+});
+
+test('46. SSE streaming failover (pre-first-token) and safe mid-stream interruption refund without splicing', async () => {
+  const { signUserSessionToken } = await import('../src/crypto.mjs');
+  const { openSqliteDb: openDb } = await import('../src/sqliteDb.mjs');
+  const { createSqliteQuotaStore: mkQuotas } = await import('../src/sqliteStores.mjs');
+
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-sse-46-'));
+  const db = openDb({ persistDir });
+  try {
+    const quotaStore = mkQuotas(db, { dailyLimit: 20, now: () => TEST_NOW_MS });
+    const cfg = makeBaseConfig({
+      AUTH_TOKEN_SECRET: 'sse_46_hmac_secret_32_characters_min',
+      GEMINI_API_KEY: 'AIza_sse_gemini_12345678',
+      OPENAI_API_KEY: 'sk-sse-openai-12345678',
+      RATE_LIMIT_PER_MINUTE: '200',
+    });
+    const tok = signUserSessionToken({ accountId: 'sse_user_46', secret: cfg.authTokenSecret, nowMs: TEST_NOW_MS }).token;
+
+    let mode = 'pre_token_failover';
+    const mockFetch = async (url) => {
+      const s = String(url);
+      if (mode === 'pre_token_failover') {
+        if (s.includes('generativelanguage.googleapis.com')) {
+          return new Response(JSON.stringify({ error: { message: 'Gemini unavailable before stream start' } }), { status: 503 });
+        }
+        if (s.includes('api.openai.com')) {
+          const enc = new TextEncoder();
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello ' } }] })}\n\n`));
+              controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'world!' } }] })}\n\n`));
+              controller.enqueue(enc.encode('data: [DONE]\n\n'));
+              controller.close();
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+      }
+
+      if (mode === 'mid_stream_abort') {
+        if (s.includes('generativelanguage.googleapis.com')) {
+          const enc = new TextEncoder();
+          let pulled = 0;
+          const stream = new ReadableStream({
+            pull(controller) {
+              if (pulled === 0) {
+                pulled += 1;
+                controller.enqueue(
+                  enc.encode(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Partial chunk ' }] } }] })}\n\n`)
+                );
+              } else {
+                controller.error(new Error('Upstream TCP reset mid-stream'));
+              }
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+        // Should NEVER reach OpenAI after partial token was emitted
+        throw new Error('OpenAI MUST NOT be called to splice a second provider mid-stream');
+      }
+
+      return new Response('{}', { status: 500 });
+    };
+
+    await withServer({ config: cfg, quotaStore, fetchImpl: mockFetch, now: () => TEST_NOW_MS }, async (baseUrl) => {
+      // Case A: Pre-first-token failure seamlessly fails over to OpenAI SSE stream and charges 1 quota
+      const resA = await fetch(`${baseUrl}/v1/ai/chat/stream`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'sse_req_a' },
+        body: JSON.stringify({ prompt: 'Stream test A' }),
+      });
+      assert.equal(resA.status, 200);
+      const textA = await resA.text();
+      assert.ok(textA.includes('event: start'));
+      assert.ok(textA.includes('"provider":"openai"'));
+      assert.ok(textA.includes('"fallbackUsed":true'));
+      assert.ok(textA.includes('event: delta'));
+      assert.ok(textA.includes('Hello '));
+      assert.ok(textA.includes('world!'));
+      assert.ok(textA.includes('event: done'));
+      const qAfterA = await (await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tok}` } })).json();
+      assert.equal(qAfterA.used, 1);
+
+      // Case B: Mid-stream failure after emitting partial delta emits STREAM_INTERRUPTED and refunds quota (stays 1)
+      mode = 'mid_stream_abort';
+      const resB = await fetch(`${baseUrl}/v1/ai/chat/stream`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'sse_req_b' },
+        body: JSON.stringify({ prompt: 'Stream test B' }),
+      });
+      assert.equal(resB.status, 200);
+      const textB = await resB.text();
+      assert.ok(textB.includes('"provider":"gemini"'));
+      assert.ok(textB.includes('Partial chunk '));
+      assert.ok(textB.includes('event: error'));
+      assert.ok(textB.includes('STREAM_INTERRUPTED'));
+      assert.equal(textB.includes('"provider":"openai"'), false);
+      const qAfterB = await (await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tok}` } })).json();
+      assert.equal(qAfterB.used, 1);
+    });
+  } finally {
+    db.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+

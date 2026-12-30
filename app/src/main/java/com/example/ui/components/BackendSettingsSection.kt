@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -32,22 +33,24 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.runtime.rememberCoroutineScope
 import com.example.auth.NeonAuthState
 import com.example.auth.NeonAuthUser
 import com.example.auth.performInteractiveGoogleSignIn
@@ -56,6 +59,7 @@ import com.example.net.BackendStatusUiState
 import com.example.ui.theme.LocalNeonPalette
 import com.example.ui.theme.NeonAmber
 import com.example.ui.theme.NeonCoral
+import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.NeonMint
 import kotlinx.coroutines.launch
 
@@ -75,6 +79,8 @@ fun BackendSettingsSection(
     onGoogleSignInError: (String) -> Unit = {},
     onRefreshAuthSession: () -> Unit = {},
     onSignOut: () -> Unit = {},
+    selectedAiProvider: String? = null,
+    onSelectAiProvider: (String?) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = LocalNeonPalette.current
@@ -127,7 +133,7 @@ fun BackendSettingsSection(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Connect your deployed Neon backend once to verify Google Play Billing subscriptions, enforce your 20/day Free Plan quota, and enable 5-AI Council, backend Gemini routing, and optional football-data.org Champions League data.",
+                        text = "Connect your deployed Neon backend once to verify Google Play Billing subscriptions, enforce your 20/day Free Plan quota, and enable configured server AI providers (up to 6) and optional football-data.org Champions League data.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary
                     )
@@ -240,7 +246,17 @@ fun BackendSettingsSection(
 
         if (statusState is BackendStatusUiState.Connected) {
             item {
-                BackendCapabilitiesCard(snapshot = statusState.snapshot)
+                BackendCapabilitiesCard(
+                    snapshot = statusState.snapshot,
+                    selectedAiProvider = selectedAiProvider,
+                    onSelectAiProvider = { providerId ->
+                        onSelectAiProvider(providerId)
+                        onFeedback(
+                            if (providerId == null) "Backend AI routing set to Auto Failover"
+                            else "Backend AI preferred provider: $providerId"
+                        )
+                    }
+                )
             }
         }
 
@@ -285,7 +301,7 @@ private fun BackendStatusHeroCard(
     val (label, detail, accent, icon) = when (statusState) {
         BackendStatusUiState.NotConfigured -> Quad(
             "NOT CONNECTED",
-            "On-device Gemini AI works keyless right now. Connect your HTTPS backend for live Flights, Football Data, and 5-AI Council.",
+            "On-device Gemini AI works keyless right now. Connect your HTTPS backend for live Flights, Football Data, and configured multi-AI routing.",
             NeonAmber,
             Icons.Outlined.CloudOff
         )
@@ -364,7 +380,11 @@ private fun BackendStatusHeroCard(
 }
 
 @Composable
-private fun BackendCapabilitiesCard(snapshot: BackendStatusSnapshot) {
+private fun BackendCapabilitiesCard(
+    snapshot: BackendStatusSnapshot,
+    selectedAiProvider: String? = null,
+    onSelectAiProvider: (String?) -> Unit = {}
+) {
     val palette = LocalNeonPalette.current
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -413,37 +433,96 @@ private fun BackendCapabilitiesCard(snapshot: BackendStatusSnapshot) {
                 snapshot.aiIntentConfigured,
                 hint = if (snapshot.aiIntentConfigured) snapshot.aiIntentModel else "Optional (app uses keyless Gemini)"
             )
+            val router = snapshot.aiRouter
+            val hasRouterList = router.providers.isNotEmpty()
+            val readyCount = if (hasRouterList) router.configuredCount else snapshot.readiness.aiCouncilReadyCount
+            val totalCount = if (hasRouterList) router.totalProviders else 6
             CapabilityRow(
-                "5-AI Council",
-                snapshot.readiness.aiCouncilReadyCount > 0,
-                hint = "${snapshot.readiness.aiCouncilReadyCount}/5 providers configured"
+                "6-Provider AI Router & Council",
+                readyCount > 0,
+                hint = "$readyCount/$totalCount providers configured • ${
+                    if (selectedAiProvider.isNullOrBlank()) "Auto Failover" else "Pinned: $selectedAiProvider"
+                }"
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = (if (selectedAiProvider == null) NeonCyan else palette.outline)
+                    .copy(alpha = if (selectedAiProvider == null) 0.18f else 0.35f),
+                border = BorderStroke(1.dp, if (selectedAiProvider == null) NeonCyan else palette.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable { onSelectAiProvider(null) }
+                    .testTag("backend_provider_auto")
             ) {
-                val labels = listOf(
-                    "grok" to "Grok",
-                    "claude" to "Claude",
-                    "chatgpt" to "GPT",
-                    "meta_ai" to "Meta",
-                    "gemini" to "Gemini"
+                Text(
+                    text = if (selectedAiProvider == null) "✓ Auto Failover (Configured Providers in Priority Order)" else "Use Auto Failover Priority Order",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (selectedAiProvider == null) NeonCyan else palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                 )
-                labels.forEach { (key, display) ->
-                    val ok = snapshot.aiCouncil[key] == true
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = (if (ok) NeonMint else palette.outline).copy(alpha = if (ok) 0.16f else 0.4f),
-                        border = BorderStroke(1.dp, if (ok) NeonMint.copy(alpha = 0.6f) else palette.outline),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = display,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (ok) NeonMint else palette.textSecondary,
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-                            maxLines = 1
-                        )
+            }
+            val slots = listOf(
+                Triple("gemini", "gemini", "Gemini"),
+                Triple("openai", "chatgpt", "GPT"),
+                Triple("grok", "grok", "Grok"),
+                Triple("meta_ai", "meta_ai", "Meta Muse"),
+                Triple("groq", "groq", "Groq"),
+                Triple("claude", "claude", "Claude")
+            )
+            slots.chunked(3).forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    rowItems.forEach { (routerId, councilKey, display) ->
+                        val info = router.providers.firstOrNull { it.id == routerId }
+                        val configured = info?.configured ?: (snapshot.aiCouncil[councilKey] == true)
+                        val openCircuit = info?.circuitState == "open"
+                        val enabled = info?.enabled ?: true
+                        val ok = configured && enabled && !openCircuit
+                        val selected = selectedAiProvider == routerId
+                        val chipColor = when {
+                            selected -> NeonCyan
+                            openCircuit -> NeonCoral
+                            ok -> NeonMint
+                            else -> palette.outline
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = chipColor.copy(alpha = if (ok || selected || openCircuit) 0.16f else 0.35f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected || ok || openCircuit) chipColor.copy(alpha = 0.7f) else palette.outline
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .clickable(enabled = configured && enabled) {
+                                    onSelectAiProvider(if (selected) null else routerId)
+                                }
+                                .testTag("backend_provider_chip_$routerId")
+                        ) {
+                            Text(
+                                text = when {
+                                    openCircuit -> "$display • OFF"
+                                    configured && enabled -> if (selected) "✓ $display" else display
+                                    else -> "$display • —"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = when {
+                                    selected -> NeonCyan
+                                    openCircuit -> NeonCoral
+                                    ok -> NeonMint
+                                    else -> palette.textSecondary
+                                },
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }

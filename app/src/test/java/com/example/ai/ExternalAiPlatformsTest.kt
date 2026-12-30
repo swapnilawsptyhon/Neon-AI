@@ -1,6 +1,8 @@
 package com.example.ai
 
 import android.net.Uri
+import com.example.ui.components.CLAUDE_LOGO_URL
+import com.example.ui.components.modelLogoUrlFor
 import com.example.ui.screens.isAllowedInAppUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -88,5 +90,14 @@ class ExternalAiPlatformsTest {
         assertFalse(isAllowedInAppUrl(Uri.parse("http://claude.ai/")))
         assertFalse(isAllowedInAppUrl(Uri.parse("https://evil.example.com/")))
         assertFalse(isAllowedInAppUrl(Uri.parse("javascript:alert(1)")))
+    }
+
+    @Test
+    fun `claude logo uses exact requested wikimedia url`() {
+        val expected =
+            "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b0/Claude_AI_symbol.svg/960px-Claude_AI_symbol.svg.png?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=thumbnail"
+        assertEquals(expected, CLAUDE_LOGO_URL)
+        assertEquals(expected, modelLogoUrlFor("claude-sonnet-4-20250514"))
+        assertEquals(expected, modelLogoUrlFor("Claude"))
     }
 }

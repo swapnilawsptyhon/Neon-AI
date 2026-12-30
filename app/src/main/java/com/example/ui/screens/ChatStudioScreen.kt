@@ -97,6 +97,7 @@ import com.example.model.NeonMembershipTier
 import com.example.model.NeonPersona
 import com.example.model.StarterPrompt
 import com.example.agent.AgentRun
+import com.example.net.BackendAiRouterStatus
 import com.example.quota.NeonQuotaState
 import com.example.ui.components.AiCouncilPanel
 import com.example.ui.components.ExternalAiHandoffRow
@@ -164,7 +165,8 @@ fun ChatStudioScreen(
     attachedDocument: AttachedDocument? = null,
     onAttachDocument: (Uri?) -> Unit = {},
     onClearDocument: () -> Unit = {},
-    quotaState: NeonQuotaState? = null
+    quotaState: NeonQuotaState? = null,
+    backendAiRouterStatus: BackendAiRouterStatus? = null
 ) {
     val palette = LocalNeonPalette.current
     var draftPrompt by rememberSaveable { mutableStateOf("") }
@@ -452,7 +454,10 @@ fun ChatStudioScreen(
                         )
                     }
                     item {
-                        StudioModelLineupCard(onModelClick = onOpenEngine)
+                        StudioModelLineupCard(
+                            onModelClick = onOpenEngine,
+                            aiRouterStatus = backendAiRouterStatus
+                        )
                     }
                     item { Spacer(modifier = Modifier.height(8.dp)) }
                 }
@@ -676,7 +681,7 @@ fun ChatStudioScreen(
                                             modifier = Modifier.size(16.dp)
                                         )
                                         Text(
-                                            text = "5-AI Research",
+                                            text = "AI Council",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = palette.accentBlue,
                                             maxLines = 1
@@ -686,7 +691,7 @@ fun ChatStudioScreen(
                             }
                             ExternalAiHandoffRow(
                                 text = draftPrompt,
-                                labelPrefix = "Ask AI Council for help with your draft:",
+                                labelPrefix = "Open draft on an official AI site:",
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }

@@ -130,6 +130,8 @@ fun NeonControlsHubScreen(
     onGoogleSignInError: (String) -> Unit = {},
     onRefreshAuthSession: () -> Unit = {},
     onSignOut: () -> Unit = {},
+    selectedAiProvider: String? = null,
+    onSelectAiProvider: (String?) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = LocalNeonPalette.current
@@ -276,6 +278,8 @@ fun NeonControlsHubScreen(
                     onGoogleSignInError = onGoogleSignInError,
                     onRefreshAuthSession = onRefreshAuthSession,
                     onSignOut = onSignOut,
+                    selectedAiProvider = selectedAiProvider,
+                    onSelectAiProvider = onSelectAiProvider,
                     modifier = Modifier.weight(1f)
                 )
 

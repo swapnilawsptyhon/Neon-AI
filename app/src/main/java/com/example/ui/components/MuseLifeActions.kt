@@ -24,7 +24,7 @@ import androidx.compose.material.icons.outlined.CreditCard
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.FlightTakeoff
-import androidx.compose.material.icons.outlined.ReceiptLong
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.ShoppingBag
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -554,7 +554,7 @@ fun MuseSubscriptionsSection(
         // Official cancellation portal directory
         item {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Outlined.ReceiptLong, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Outlined.ReceiptLong, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(18.dp))
                 Text("OFFICIAL CANCEL PORTALS", style = MaterialTheme.typography.labelMedium, color = NeonCyan)
             }
         }

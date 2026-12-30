@@ -66,6 +66,7 @@ import com.example.ai.ExternalAiRouter
 import com.example.ai.PRIMARY_MODEL_NAME
 import com.example.ai.RESEARCH_PRIMARY_MODEL_ID
 import com.example.model.EngineUsed
+import com.example.net.BackendAiRouterStatus
 import com.example.ui.screens.LocalOpenInAppWeb
 import com.example.ui.screens.LocalOpenMuseHub
 import com.example.ui.theme.CyberSurface
@@ -96,6 +97,8 @@ const val GEMINI_LOGO_URL =
     "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTMg-lOp34yfGtW37bLceEQk4_DridquqpLuJ60f_yKcA&s=10"
 const val GEMINI_HYDROGEN_LOGO_URL =
     "https://antigravity.google/assets/image/blog/4-Hydrogen---Wide.png"
+const val CLAUDE_LOGO_URL =
+    "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b0/Claude_AI_symbol.svg/960px-Claude_AI_symbol.svg.png?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=thumbnail"
 const val MUSE_AI_LOGO_URL =
     "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQM35Zse5HzJX-DcNmVxBI343kDAz3ZjXZnr1NSeIOlwD8XtJqmDPtqd6g&s=10"
 
@@ -228,19 +231,26 @@ fun isMetaAiLogoUrl(url: String): Boolean =
     url.contains("Meta_AI_Logo", ignoreCase = true)
 
 fun modelLogoUrlFor(modelId: String): String = when {
-    modelId.contains("meta", ignoreCase = true) -> META_AI_LOGO_THUMB_URL
-    modelId.contains("gpt", ignoreCase = true) || modelId.contains("astra", ignoreCase = true) -> GPT_ASTRA_LOGO_URL
+    modelId.contains("claude", ignoreCase = true) || modelId.contains("anthropic", ignoreCase = true) -> CLAUDE_LOGO_URL
+    modelId.contains("meta", ignoreCase = true) || modelId.contains("muse-spark", ignoreCase = true) ||
+        modelId.contains("muse-wonder", ignoreCase = true) || modelId.contains("muse-ember", ignoreCase = true) -> META_AI_LOGO_THUMB_URL
+    modelId.contains("gpt", ignoreCase = true) || modelId.contains("openai", ignoreCase = true) ||
+        modelId.contains("astra", ignoreCase = true) -> GPT_ASTRA_LOGO_URL
     modelId.contains("hydrogen", ignoreCase = true) -> GEMINI_HYDROGEN_LOGO_URL
-    modelId.contains("neon", ignoreCase = true) || modelId.contains("flash", ignoreCase = true) || modelId.contains("gemini", ignoreCase = true) ->
-        GEMINI_LOGO_URL
+    modelId.contains("neon", ignoreCase = true) || modelId.contains("flash", ignoreCase = true) ||
+        modelId.contains("gemini", ignoreCase = true) -> GEMINI_LOGO_URL
     else -> GEMINI_HYDROGEN_LOGO_URL
 }
 
 fun modelLogoUrlFor(engineUsed: EngineUsed): String = modelLogoUrlFor(engineUsed.modelId)
 
 fun modelAccentFor(modelId: String): Color = when {
-    modelId.contains("meta", ignoreCase = true) -> NeonCyan
-    modelId.contains("gpt", ignoreCase = true) || modelId.contains("astra", ignoreCase = true) -> NeonMint
+    modelId.contains("claude", ignoreCase = true) || modelId.contains("anthropic", ignoreCase = true) -> NeonAmber
+    modelId.contains("meta", ignoreCase = true) || modelId.contains("muse-spark", ignoreCase = true) -> NeonCyan
+    modelId.contains("gpt", ignoreCase = true) || modelId.contains("openai", ignoreCase = true) ||
+        modelId.contains("astra", ignoreCase = true) -> NeonMint
+    modelId.contains("grok", ignoreCase = true) || modelId.contains("xai", ignoreCase = true) -> StarlightWhite
+    modelId.contains("groq", ignoreCase = true) || modelId.contains("llama", ignoreCase = true) -> NeonCyan
     modelId.contains("hydrogen", ignoreCase = true) -> Ultraviolet
     modelId.contains("neon", ignoreCase = true) -> NeonMagenta
     else -> NeonCyan
@@ -554,27 +564,26 @@ fun PlatformCouncilBadge(
                 modifier = Modifier.size((size * 0.56f).coerceAtLeast(10.dp))
             )
         }
-        ExternalAiPlatform.CLAUDE -> Box(
+        ExternalAiPlatform.CLAUDE -> ModelLogoAvatar(
+            logoUrl = CLAUDE_LOGO_URL,
+            contentDescription = stringResource(R.string.cd_model_logo_claude),
+            accent = accent,
+            width = size,
+            height = size,
+            shape = RoundedCornerShape(8.dp),
+            borderWidth = 1.dp,
+            contentScale = ContentScale.Fit,
+            lightBackdrop = true,
+            innerPadding = 2.dp,
             modifier = modifier
-                .size(size)
-                .clip(RoundedCornerShape(8.dp))
-                .background(accent.copy(alpha = 0.14f))
-                .border(1.dp, accent.copy(alpha = 0.75f), RoundedCornerShape(8.dp)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.Code,
-                contentDescription = stringResource(R.string.cd_model_logo_claude),
-                tint = accent,
-                modifier = Modifier.size((size * 0.56f).coerceAtLeast(10.dp))
-            )
-        }
+        )
     }
 }
 
 @Composable
 fun StudioModelLineupCard(
     onModelClick: (() -> Unit)? = null,
+    aiRouterStatus: BackendAiRouterStatus? = null,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -608,20 +617,28 @@ fun StudioModelLineupCard(
                     style = MaterialTheme.typography.labelMedium,
                     color = NeonCyan
                 )
+                val badgeText = if (aiRouterStatus != null) {
+                    "${aiRouterStatus.configuredCount}/${aiRouterStatus.totalProviders} LIVE + WEB"
+                } else {
+                    stringResource(R.string.studio_models_badge)
+                }
                 Text(
-                    text = stringResource(R.string.studio_models_badge),
+                    text = badgeText,
                     style = MaterialTheme.typography.labelSmall,
-                    color = NeonMint
+                    color = if ((aiRouterStatus?.configuredCount ?: 0) > 0) NeonMint else NeonAmber
                 )
             }
 
             val context = LocalContext.current
             val openInAppWeb = LocalOpenInAppWeb.current
 
-            // All 5 external AI platforms with developer, official host, and primary strengths
+            // Official web handoff cards with live status when backend reports configured keys
             Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 ExternalAiPlatform.allPlatforms.forEach { platform ->
                     val accent = platformAccent(platform)
+                    val routerKey = if (platform == ExternalAiPlatform.CHATGPT) "openai" else platform.id
+                    val serverProvider = aiRouterStatus?.providers?.firstOrNull { it.id == routerKey }
+                    val isLiveReady = serverProvider != null && serverProvider.configured && serverProvider.enabled
                     Surface(
                         shape = RoundedCornerShape(13.dp),
                         color = CyberSurface.copy(alpha = 0.94f),
@@ -678,6 +695,18 @@ fun StudioModelLineupCard(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = (if (isLiveReady) NeonMint else MistSlate).copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, (if (isLiveReady) NeonMint else MistSlate).copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = if (isLiveReady) "LIVE" else "WEB",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isLiveReady) NeonMint else MistSlate,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
                             Icon(
                                 imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
                                 contentDescription = "Open ${platform.displayName}",
@@ -689,7 +718,7 @@ fun StudioModelLineupCard(
                 }
             }
 
-            // In-app keyless engine status link
+            // In-app engine & server router status link
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = CyberSurface.copy(alpha = 0.78f),
@@ -716,8 +745,13 @@ fun StudioModelLineupCard(
                             modelUrls = listOf(GEMINI_LOGO_URL, GEMINI_HYDROGEN_LOGO_URL),
                             avatarSize = 20.dp
                         )
+                        val engineSummary = if (aiRouterStatus != null && aiRouterStatus.configuredCount > 0) {
+                            "Server AI: ${aiRouterStatus.configuredCount}/${aiRouterStatus.totalProviders} configured + Gemini local"
+                        } else {
+                            "In-app engine: Gemini 4 Neon + Hydrogen backup"
+                        }
                         Text(
-                            text = "In-app engine: Gemini 4 Neon + Hydrogen backup",
+                            text = engineSummary,
                             style = MaterialTheme.typography.labelSmall,
                             color = NeonMint,
                             maxLines = 1,

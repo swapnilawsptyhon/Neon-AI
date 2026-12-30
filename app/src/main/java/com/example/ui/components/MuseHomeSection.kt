@@ -37,7 +37,7 @@ import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Psychology
-import androidx.compose.material.icons.outlined.ReceiptLong
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.TrackChanges
@@ -161,7 +161,7 @@ fun MuseHomeSection(
     val bentoTiles = remember {
         listOf(
             MuseBentoTile(MuseSection.EMAILS, "Inbox Triage", "Summarize & draft replies", Icons.Outlined.Email, NeonAmber),
-            MuseBentoTile(MuseSection.SUBS, "Subscriptions", "Cut extra recurring spend", Icons.Outlined.ReceiptLong, NeonMagenta),
+            MuseBentoTile(MuseSection.SUBS, "Subscriptions", "Cut extra recurring spend", Icons.AutoMirrored.Outlined.ReceiptLong, NeonMagenta),
             MuseBentoTile(MuseSection.FLIGHTS, "Flight Desk", "Cards & live airline fares", Icons.Outlined.FlightTakeoff, NeonCyan),
             MuseBentoTile(MuseSection.IDEAS, "Proactive Ideas", "Smart AI next moves", Icons.Outlined.AutoAwesome, NeonMint),
             MuseBentoTile(MuseSection.THREADS, "Side Chats", "Isolated focused threads", Icons.Outlined.Forum, Ultraviolet),

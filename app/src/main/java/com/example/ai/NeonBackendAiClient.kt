@@ -26,10 +26,14 @@ sealed interface BackendChatResult {
     data class Success(
         val text: String,
         val model: String,
-        val quota: RemoteQuotaSnapshot? = null
+        val quota: RemoteQuotaSnapshot? = null,
+        val provider: String = "gemini",
+        val providerName: String = "Gemini",
+        val fallbackUsed: Boolean = false,
+        val fallbackReason: String? = null
     ) : BackendChatResult
 
-    /** Returned when no backend URL/token is set or the server reports GEMINI_API_KEY unconfigured (503). */
+    /** Returned when no backend URL/token is set or the server reports zero configured AI providers (503). */
     data object NotConfigured : BackendChatResult
 
     /** Returned when the daily Free Plan quota is exhausted — client MUST NOT fall back to Firebase AI Logic. */
@@ -45,8 +49,8 @@ sealed interface BackendChatResult {
 }
 
 /**
- * Calls the authenticated HTTPS backend `POST /v1/ai/chat` proxy so quota reservation,
- * commit, and refund are enforced strictly on the server (keeping provider keys off-device).
+ * Calls the authenticated HTTPS backend `POST /v1/ai/chat` multi-provider router so quota
+ * reservation, commit, refund, and automatic fallback are enforced strictly on the server.
  */
 class NeonBackendAiClient(
     private val baseUrlProvider: () -> String?,
@@ -69,7 +73,9 @@ class NeonBackendAiClient(
         module: String,
         requestId: String,
         attachment: BackendChatAttachment? = null,
-        responseMimeType: String? = null
+        responseMimeType: String? = null,
+        provider: String? = null,
+        model: String? = null
     ): BackendChatResult {
         val base = baseUrlProvider()?.let { FlightBookingValidator.normalizeBaseUrl(it) }
             ?: return BackendChatResult.NotConfigured
@@ -87,6 +93,15 @@ class NeonBackendAiClient(
             }
             put("module", module.trim().ifEmpty { "chat" })
             put("requestId", requestId.trim())
+            val cleanProvider = provider?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "auto" }
+            if (cleanProvider != null) {
+                put("provider", cleanProvider)
+                put("routingMode", "manual")
+            }
+            val cleanModel = model?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanModel != null) {
+                put("model", cleanModel)
+            }
             if (attachment != null && attachment.mimeType.isNotBlank() && attachment.dataBase64.isNotBlank()) {
                 put("attachment", JSONObject().apply {
                     put("mimeType", attachment.mimeType.trim())
@@ -132,14 +147,22 @@ class NeonBackendAiClient(
                 when (response.statusCode) {
                     in 200..299 -> {
                         val reply = root?.optString("text")?.trim().orEmpty()
-                        val model = root?.optString("model")?.trim().orEmpty()
+                        val modelOut = root?.optString("model")?.trim().orEmpty()
+                        val providerOut = root?.optString("provider")?.trim().orEmpty().ifEmpty { "gemini" }
+                        val providerNameOut = root?.optString("providerName")?.trim().orEmpty().ifEmpty { providerOut }
+                        val fallbackUsed = root?.optBoolean("fallbackUsed", false) ?: false
+                        val fallbackReason = root?.optString("fallbackReason")?.trim()?.takeIf { it.isNotEmpty() }
                         if (reply.isEmpty()) {
                             BackendChatResult.Failure("Backend AI returned an empty response.")
                         } else {
                             BackendChatResult.Success(
                                 text = reply,
-                                model = model.ifEmpty { "backend-gemini" },
-                                quota = quota
+                                model = modelOut.ifEmpty { "backend-gemini" },
+                                quota = quota,
+                                provider = providerOut,
+                                providerName = providerNameOut,
+                                fallbackUsed = fallbackUsed,
+                                fallbackReason = fallbackReason
                             )
                         }
                     }
@@ -168,7 +191,9 @@ class NeonBackendAiClient(
                     )
 
                     503 -> {
-                        if (serverError?.contains("GEMINI_API_KEY", ignoreCase = true) == true) {
+                        if (errorCode == "NOT_CONFIGURED" ||
+                            serverError?.contains("GEMINI_API_KEY", ignoreCase = true) == true
+                        ) {
                             BackendChatResult.NotConfigured
                         } else {
                             BackendChatResult.Failure(

@@ -20,7 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CalendarMonth
-import androidx.compose.material.icons.outlined.Chat
+import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -1100,7 +1100,7 @@ fun MuseConnectSection(
             ConnectorRowCard(
                 title = "WhatsApp Handoff",
                 subtitle = "Send a Muse note or update directly into WhatsApp",
-                icon = Icons.Outlined.Chat,
+                icon = Icons.AutoMirrored.Outlined.Chat,
                 accent = NeonMint,
                 onClick = {
                     MuseConnectors.openWhatsAppShare(context, "Check-in from Neon AI Muse Agent Hub.")

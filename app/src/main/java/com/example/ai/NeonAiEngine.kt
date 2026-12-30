@@ -631,7 +631,7 @@ class NeonAiEngine(
         latencyMs: Long,
         pipelineTrace: PipelineTrace? = null
     ): StructuredBlueprint {
-        val json = JSONObject(rawJson)
+        val json = JSONObject(extractJsonObjectString(rawJson))
         val highlightsArray = json.optJSONArray("highlights")
         val highlights = buildList {
             if (highlightsArray != null) {
@@ -729,7 +729,7 @@ class NeonAiEngine(
     }
 
     fun parseShopperJson(rawJson: String, catalog: List<NeonProduct>): Pair<String, List<String>> {
-        val json = JSONObject(rawJson)
+        val json = JSONObject(extractJsonObjectString(rawJson))
         val summary = json.optString("summary", "Curated picks from the 3-stage pipeline:")
         val idsArray = json.optJSONArray("recommendedIds")
         val validCatalogIds = catalog.map { it.id }.toSet()
@@ -814,8 +814,57 @@ class NeonAiEngine(
         Companion.parseAgentIntentJson(rawJson)
 
     companion object {
+        fun extractJsonObjectString(raw: String): String {
+            var trimmed = raw.trim()
+            if (trimmed.isEmpty()) return "{}"
+            if (trimmed.startsWith("```")) {
+                val firstNewline = trimmed.indexOf('\n')
+                trimmed = if (firstNewline >= 0) {
+                    trimmed.substring(firstNewline + 1)
+                } else {
+                    trimmed.removePrefix("```json").removePrefix("```")
+                }
+                val lastFence = trimmed.lastIndexOf("```")
+                if (lastFence >= 0) {
+                    trimmed = trimmed.substring(0, lastFence)
+                }
+                trimmed = trimmed.trim()
+            }
+            if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                return trimmed
+            }
+            val start = trimmed.indexOf('{')
+            if (start < 0) return trimmed
+            var depth = 0
+            var inString = false
+            var escaped = false
+            for (i in start until trimmed.length) {
+                val ch = trimmed[i]
+                if (inString) {
+                    when {
+                        escaped -> escaped = false
+                        ch == '\\' -> escaped = true
+                        ch == '"' -> inString = false
+                    }
+                } else {
+                    when (ch) {
+                        '"' -> inString = true
+                        '{' -> depth += 1
+                        '}' -> {
+                            depth -= 1
+                            if (depth == 0) {
+                                return trimmed.substring(start, i + 1)
+                            }
+                        }
+                    }
+                }
+            }
+            val end = trimmed.lastIndexOf('}')
+            return if (end > start) trimmed.substring(start, end + 1) else trimmed.substring(start)
+        }
+
         fun parseAgentIntentJson(rawJson: String): AgentIntentPlan {
-            val json = JSONObject(rawJson)
+            val json = JSONObject(extractJsonObjectString(rawJson))
             val summary = json.optString("summary", "").trim()
             val missingInfoPrompt = json.optNullableString("missingInfoPrompt")
 

@@ -194,4 +194,61 @@ class NeonBackendAiClientTest {
         assertEquals("iVBORw0KGgo=", att.getString("dataBase64"))
         assertEquals("application/json", parsed.getString("responseMimeType"))
     }
+
+    @Test
+    fun `generateReply sends manual provider pin and parses fallback metadata`() = runTest(testDispatcher) {
+        var capturedBody = ""
+        val transport = object : FlightHttpTransport {
+            override fun execute(
+                method: String,
+                url: String,
+                headers: Map<String, String>,
+                jsonBody: String?
+            ): FlightHttpResponse {
+                capturedBody = jsonBody.orEmpty()
+                return FlightHttpResponse(
+                    statusCode = 200,
+                    body = """
+                        {
+                          "ok": true,
+                          "provider": "claude",
+                          "providerName": "Claude",
+                          "model": "claude-sonnet-4-20250514",
+                          "fallbackUsed": true,
+                          "fallbackReason": "Meta Model API (Muse): PROVIDER_TIMEOUT",
+                          "text": "Recovered via Claude"
+                        }
+                    """.trimIndent()
+                )
+            }
+        }
+        val client = NeonBackendAiClient(
+            baseUrlProvider = { "https://api.neonai.example" },
+            authTokenProvider = { "nt1.test.token" },
+            transport = transport,
+            ioDispatcher = testDispatcher
+        )
+
+        val res = client.generateReply(
+            prompt = "Test pin",
+            systemInstruction = "Sys",
+            history = emptyList(),
+            module = "chat",
+            requestId = "req_pin_1",
+            provider = "meta_ai",
+            model = "muse-spark-1.3"
+        )
+        assertTrue(res is BackendChatResult.Success)
+        val ok = res as BackendChatResult.Success
+        assertEquals("claude", ok.provider)
+        assertEquals("Claude", ok.providerName)
+        assertEquals("claude-sonnet-4-20250514", ok.model)
+        assertTrue(ok.fallbackUsed)
+        assertEquals("Meta Model API (Muse): PROVIDER_TIMEOUT", ok.fallbackReason)
+
+        val parsed = org.json.JSONObject(capturedBody)
+        assertEquals("meta_ai", parsed.getString("provider"))
+        assertEquals("manual", parsed.getString("routingMode"))
+        assertEquals("muse-spark-1.3", parsed.getString("model"))
+    }
 }

@@ -1,4 +1,8 @@
-import { redactSecrets } from './crypto.mjs';
+import {
+  createAiHealthTracker,
+  createAiRouterService,
+  normalizeProviderId,
+} from './aiRouter.mjs';
 
 const MAX_PROMPT_CHARS = 12_000;
 const MAX_SYSTEM_CHARS = 4_000;
@@ -23,6 +27,7 @@ const ALLOWED_MODULES = new Set([
   'muse',
   'general',
 ]);
+const ALLOWED_SURFACES = new Set(['', 'chat_completions', 'responses', 'messages']);
 const BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function hasValidAttachmentMagicBytes(mimeType, buf) {
@@ -123,6 +128,36 @@ export function validateAiChatRequest(body) {
   const rawModule = String(body.module || 'chat').trim().toLowerCase();
   const moduleName = ALLOWED_MODULES.has(rawModule) ? rawModule : 'chat';
 
+  const rawProvider = String(body.provider || body.preferredProvider || '').trim().toLowerCase();
+  let provider = '';
+  if (rawProvider && rawProvider !== 'auto') {
+    provider = normalizeProviderId(rawProvider);
+    if (!provider) {
+      return {
+        error: 'provider must be one of: auto, gemini, openai, grok, meta_ai, groq, claude.',
+      };
+    }
+  }
+
+  const rawModel = String(body.model || body.preferredModel || '').trim();
+  if (rawModel && (rawModel.length > 120 || !/^[a-zA-Z0-9._:/-]+$/.test(rawModel))) {
+    return { error: 'model identifier contains invalid characters or exceeds 120 characters.' };
+  }
+
+  const routingMode = String(body.routingMode || 'auto').trim().toLowerCase() === 'manual'
+    ? 'manual'
+    : 'auto';
+  const allowFallback = body.allowFallback !== false;
+
+  const apiSurface = String(body.apiSurface || '').trim().toLowerCase();
+  if (!ALLOWED_SURFACES.has(apiSurface)) {
+    return { error: 'apiSurface must be chat_completions, responses, or messages.' };
+  }
+
+  const previousResponseId = String(body.previousResponseId || '').trim().slice(0, 128);
+  const preferResponses = body.preferResponses === true;
+  const stream = body.stream === true;
+
   return {
     value: {
       prompt,
@@ -133,134 +168,47 @@ export function validateAiChatRequest(body) {
       maxOutputTokens,
       temperature,
       module: moduleName,
+      provider,
+      model: rawModel,
+      routingMode,
+      allowFallback,
+      apiSurface,
+      previousResponseId,
+      preferResponses,
+      stream,
     },
   };
 }
 
 /**
- * Authenticated server-side Gemini multimodal chat & specialist proxy.
- * Keeps provider credentials strictly on the server so quota enforcement is authoritative.
+ * Authenticated server-side Six-Provider AI Proxy with automatic sequential fallback,
+ * health metrics, circuit breakers, and strict quota preservation.
  */
 export function createAiChatProxyService({
   aiConfig,
   fetchImpl = globalThis.fetch,
+  healthTracker = createAiHealthTracker(),
   timeoutMs = 25_000,
+  now = () => Date.now(),
 }) {
-  const isConfigured = Boolean(aiConfig?.geminiApiKey);
+  const effectiveConfig =
+    timeoutMs && !aiConfig?.requestTimeoutMs
+      ? { ...(aiConfig || {}), requestTimeoutMs: timeoutMs }
+      : aiConfig;
 
-  async function generateReply({
-    prompt,
-    systemInstruction,
-    history,
-    attachment = null,
-    responseMimeType = '',
-    maxOutputTokens,
-    temperature,
-  }) {
-    if (!isConfigured) {
-      const err = new Error('GEMINI_API_KEY is not configured on the backend server.');
-      err.code = 'NOT_CONFIGURED';
-      err.statusCode = 503;
-      throw err;
-    }
-
-    const model = String(aiConfig.geminiModel || 'gemini-3.5-flash-lite').trim();
-    const endpoint = `${aiConfig.geminiBaseUrl}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const isGemini25 = model.toLowerCase().startsWith('gemini-2.5');
-    const userParts = [];
-    if (attachment) {
-      userParts.push({
-        inlineData: {
-          mimeType: attachment.mimeType,
-          data: attachment.dataBase64,
-        },
-      });
-    }
-    userParts.push({ text: prompt });
-
-    const contents = [
-      ...history,
-      { role: 'user', parts: userParts },
-    ];
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let data;
-    try {
-      const response = await fetchImpl(endpoint, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'x-goog-api-key': aiConfig.geminiApiKey,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemInstruction || DEFAULT_SYSTEM_INSTRUCTION }] },
-          contents,
-          generationConfig: {
-            maxOutputTokens,
-            temperature,
-            ...(responseMimeType ? { responseMimeType } : {}),
-            ...(isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
-          },
-        }),
-      });
-      const text = await response.text();
-      try {
-        data = text ? JSON.parse(text) : null;
-      } catch {
-        data = null;
-      }
-      if (!response.ok) {
-        const msg = redactSecrets(
-          data?.error?.message || `Gemini proxy request failed (HTTP ${response.status}).`
-        );
-        const err = new Error(msg);
-        if (response.status === 429) {
-          err.statusCode = 429;
-          err.code = 'UPSTREAM_RATE_LIMIT';
-          const retryAfter = Number.parseInt(String(response.headers?.get?.('retry-after') || ''), 10);
-          if (Number.isFinite(retryAfter) && retryAfter > 0) {
-            err.retryAfterSeconds = Math.min(retryAfter, 3600);
-          }
-        } else {
-          err.statusCode = response.status >= 400 && response.status < 500 ? 400 : 502;
-        }
-        throw err;
-      }
-    } catch (err) {
-      if (err?.name === 'AbortError') {
-        const timeoutErr = new Error('Backend AI request timed out.');
-        timeoutErr.statusCode = 504;
-        throw timeoutErr;
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-    }
-
-    const reply = (data?.candidates?.[0]?.content?.parts || [])
-      .filter((p) => p && !p.thought && typeof p.text === 'string')
-      .map((p) => p.text)
-      .join('')
-      .trim();
-
-    if (!reply) {
-      const err = new Error('Backend AI returned an empty response.');
-      err.statusCode = 502;
-      throw err;
-    }
-
-    return {
-      source: 'backend_gemini',
-      model,
-      text: reply,
-    };
-  }
+  const router = createAiRouterService({
+    aiConfig: effectiveConfig,
+    fetchImpl,
+    healthTracker,
+    now,
+  });
 
   return {
-    isConfigured,
-    generateReply,
+    isConfigured: router.isConfigured(),
+    generateReply: router.generateReply,
+    generateStream: router.generateStream,
+    getCatalogAndHealth: router.getCatalogAndHealth,
+    getConfiguredMap: router.getConfiguredMap,
+    healthTracker,
   };
 }

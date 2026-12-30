@@ -19,7 +19,10 @@ import com.example.model.MuseTriagedEmail
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
@@ -29,6 +32,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -43,6 +47,8 @@ private const val MUSE_PRIMARY_MODEL = "gemini-4-hydrogen"
 private const val MUSE_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 private const val MUSE_PRIMARY_TIMEOUT_MS = 18_000L
 private const val MUSE_FALLBACK_TIMEOUT_MS = 12_000L
+private val MUSE_NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val MUSE_TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
 
 class MuseAgentEngine {
 
@@ -413,6 +419,23 @@ class MuseAgentEngine {
         )
     }
 
+    private fun isTransientMuseError(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException || e is IOException) {
+            return true
+        }
+        val msg = e.message.orEmpty().lowercase(Locale.US)
+        if ("app check" in msg || MUSE_NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) {
+            return false
+        }
+        return e is ServerException ||
+            MUSE_TRANSIENT_HTTP_REGEX.containsMatchIn(msg) ||
+            "timeout" in msg ||
+            "unavailable" in msg ||
+            "overloaded" in msg ||
+            "rate limit" in msg ||
+            "resource exhausted" in msg
+    }
+
     private suspend fun executeWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
@@ -431,7 +454,8 @@ class MuseAgentEngine {
             }
             if (text.isBlank()) error("Empty response from fallback Muse planner")
             text to MUSE_FALLBACK_MODEL
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (!isTransientMuseError(e)) throw e
             val text = withTimeout(MUSE_FALLBACK_TIMEOUT_MS) {
                 fallback.generateContent(prompt).text.orEmpty()
             }
@@ -457,7 +481,7 @@ class MuseAgentEngine {
     }
 
     private fun parseGoalPlan(rawJson: String, modelUsed: String): MuseGoalPlanResult {
-        val json = JSONObject(rawJson.trim())
+        val json = JSONObject(NeonAiEngine.extractJsonObjectString(rawJson))
         val now = timestamp()
         val goalId = UUID.randomUUID().toString()
         val stepsArr = json.optJSONArray("steps") ?: JSONArray()
@@ -513,7 +537,7 @@ class MuseAgentEngine {
     }
 
     private fun parseSpace(rawJson: String): MuseSpace {
-        val json = JSONObject(rawJson.trim())
+        val json = JSONObject(NeonAiEngine.extractJsonObjectString(rawJson))
         val isCounter = json.optBoolean("isCounterMode", false)
         val itemsArr = json.optJSONArray("items") ?: JSONArray()
         val items = buildList {
@@ -541,7 +565,7 @@ class MuseAgentEngine {
     }
 
     private fun parseStoryboard(rawJson: String, modelUsed: String): MuseStoryboard {
-        val json = JSONObject(rawJson.trim())
+        val json = JSONObject(NeonAiEngine.extractJsonObjectString(rawJson))
         val scenesArr = json.optJSONArray("scenes") ?: JSONArray()
         val scenes = buildList {
             for (i in 0 until scenesArr.length()) {
@@ -570,7 +594,7 @@ class MuseAgentEngine {
     }
 
     private fun parseIdeas(rawJson: String, modelUsed: String): List<MuseIdea> {
-        val json = JSONObject(rawJson.trim())
+        val json = JSONObject(NeonAiEngine.extractJsonObjectString(rawJson))
         val now = timestamp()
         val arr = json.optJSONArray("ideas") ?: JSONArray()
         return buildList {
@@ -634,7 +658,7 @@ class MuseAgentEngine {
     }
 
     private fun parseTriagedEmail(rawJson: String, modelUsed: String): MuseTriagedEmail {
-        val json = JSONObject(rawJson.trim())
+        val json = JSONObject(NeonAiEngine.extractJsonObjectString(rawJson))
         val itemsArr = json.optJSONArray("actionItems") ?: JSONArray()
         val actionItems = buildList {
             for (i in 0 until itemsArr.length()) {
@@ -660,7 +684,7 @@ class MuseAgentEngine {
     }
 
     private fun parseSubscriptionAudit(rawJson: String, modelUsed: String): MuseSubscriptionAudit {
-        val json = JSONObject(rawJson.trim())
+        val json = JSONObject(NeonAiEngine.extractJsonObjectString(rawJson))
         val recsArr = json.optJSONArray("recommendations") ?: JSONArray()
         val recs = buildList {
             for (i in 0 until recsArr.length()) {

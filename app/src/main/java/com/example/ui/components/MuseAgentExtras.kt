@@ -29,7 +29,7 @@ import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
-import androidx.compose.material.icons.outlined.VolumeUp
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -466,7 +466,7 @@ fun MuseThreadsSection(
                                                     modifier = Modifier.minimumInteractiveComponentSize()
                                                 ) {
                                                     Icon(
-                                                        imageVector = Icons.Outlined.VolumeUp,
+                                                        imageVector = Icons.AutoMirrored.Outlined.VolumeUp,
                                                         contentDescription = "Read reply aloud",
                                                         tint = NeonMint,
                                                         modifier = Modifier.size(18.dp)
@@ -749,7 +749,7 @@ fun MuseRoutinesSection(
                                             modifier = Modifier.minimumInteractiveComponentSize()
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Outlined.VolumeUp,
+                                                imageVector = Icons.AutoMirrored.Outlined.VolumeUp,
                                                 contentDescription = "Read brief aloud",
                                                 tint = NeonMint,
                                                 modifier = Modifier.size(18.dp)

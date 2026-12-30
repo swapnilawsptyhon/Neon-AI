@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createAgentIntentService, validateAgentIntentRequest } from './agentIntent.mjs';
 import { createAiCouncilService, validateAiCouncilRequest } from './aiCouncil.mjs';
 import { createAiChatProxyService, validateAiChatRequest } from './aiProxy.mjs';
+import { createAiHealthTracker, normalizeProviderId } from './aiRouter.mjs';
 import { assertProductionConfig, loadConfig } from './config.mjs';
 import {
   constantTimeEqualString,
@@ -122,11 +123,19 @@ function createShortTtlSearchCache({ ttlMs = 30_000, maxEntries = 100, now }) {
       return entry.offers;
     },
     set(key, offers) {
+      const currentMs = now();
       if (cache.size >= maxEntries) {
-        const oldestKey = cache.keys().next().value;
-        if (oldestKey !== undefined) cache.delete(oldestKey);
+        for (const [k, entry] of cache.entries()) {
+          if (currentMs - entry.cachedAtMs >= ttlMs) {
+            cache.delete(k);
+          }
+        }
+        if (cache.size >= maxEntries) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey !== undefined) cache.delete(oldestKey);
+        }
       }
-      cache.set(key, { cachedAtMs: now(), offers });
+      cache.set(key, { cachedAtMs: currentMs, offers });
     },
   };
 }
@@ -361,6 +370,7 @@ export function createRequestHandler({
   const inFlightCheckoutKeys = new Set();
   const inFlightTopUpKeys = new Set();
   const revokedJtis = activeRevocationStore;
+  const aiHealthTracker = createAiHealthTracker({ now });
 
   let cachedFirebaseProjectId = '';
   let cachedFirebaseVerifier = firebaseAuthVerifier;
@@ -493,7 +503,9 @@ export function createRequestHandler({
       aiChatProxy: createAiChatProxyService({
         aiConfig: activeConfig.ai,
         fetchImpl,
-        timeoutMs: Math.max(activeConfig.upstreamTimeoutMs, 25_000),
+        healthTracker: aiHealthTracker,
+        timeoutMs: Math.max(activeConfig.upstreamTimeoutMs, activeConfig.ai?.requestTimeoutMs || 25_000),
+        now,
       }),
       football: getFootballClient(activeConfig),
     };
@@ -1168,6 +1180,7 @@ export function createRequestHandler({
             clientAuthEnabled,
           },
           aiCouncil: aiCouncilStatus,
+          aiProviders: services.aiChatProxy.getCatalogAndHealth(),
           aiIntent: {
             configured: services.agentIntent.isConfigured,
             model: activeConfig.ai.geminiModel,
@@ -2369,23 +2382,80 @@ export function createRequestHandler({
           if (quota.charged) {
             activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
           }
+          if (err?.statusCode === 429) {
+            if (err.retryAfterSeconds) {
+              res.setHeader('Retry-After', String(err.retryAfterSeconds));
+            }
+            return sendJson(res, 429, {
+              error: redactSecrets(err.message || 'Upstream AI rate limit reached. Try again shortly.'),
+              code: err.code || 'UPSTREAM_RATE_LIMIT',
+              quota: activeQuotaStore.getStatus(subject),
+            });
+          }
           throw err;
         }
       }
 
-      // 6b) Authenticated server-side Gemini chat proxy (authoritative shared quota enforcement)
-      if (req.method === 'POST' && pathname === '/v1/ai/chat') {
+      // 6b) Authenticated Six-Provider AI Router & Health Catalog
+      if (req.method === 'GET' && pathname === '/v1/ai/providers') {
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        return sendJson(res, 200, {
+          ok: true,
+          ...services.aiChatProxy.getCatalogAndHealth(),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/admin/ai/providers/toggle') {
+        if (!requireAdminAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const providerId = normalizeProviderId(body?.provider);
+        if (!providerId) {
+          return sendJson(res, 400, { error: 'provider must be gemini, openai, grok, meta_ai, groq, or claude.' });
+        }
+        const enabled = body?.enabled !== false;
+        aiHealthTracker.setEnabled(providerId, enabled);
+        return sendJson(res, 200, {
+          ok: true,
+          provider: providerId,
+          enabled,
+          catalog: services.aiChatProxy.getCatalogAndHealth(),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/admin/ai/providers/reset-circuit') {
+        if (!requireAdminAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const providerId = body?.provider ? normalizeProviderId(body.provider) : '';
+        if (body?.provider && !providerId) {
+          return sendJson(res, 400, { error: 'Unknown provider identifier.' });
+        }
+        aiHealthTracker.resetCircuit(providerId || undefined);
+        return sendJson(res, 200, {
+          ok: true,
+          provider: providerId || 'all',
+          catalog: services.aiChatProxy.getCatalogAndHealth(),
+        });
+      }
+
+      // 6c) Authenticated server-side Six-Provider AI Router proxy (authoritative shared quota enforcement + automatic fallback + streaming)
+      if (req.method === 'POST' && (pathname === '/v1/ai/chat' || pathname === '/v1/ai/chat/stream')) {
         if (!allowAiRate(clientIp)) {
           res.setHeader('Retry-After', '60');
           return sendJson(res, 429, { error: 'Too many AI requests. Please wait a minute.', code: 'RATE_LIMITED' });
         }
         if (!(await requireClientAuth(req, res, activeConfig))) return;
         const body = parseJsonBody(await readBoundedBody(req, MAX_AI_CHAT_BODY_BYTES));
-        const { value, error } = validateAiChatRequest(body);
+        const { value, error } = validateAiChatRequest({
+          ...body,
+          ...(pathname === '/v1/ai/chat/stream' ? { stream: true } : {}),
+        });
         if (error) return sendJson(res, 400, { error });
 
         if (!services.aiChatProxy.isConfigured) {
-          return sendJson(res, 503, { error: 'GEMINI_API_KEY is not configured on the backend server.' });
+          return sendJson(res, 503, {
+            error: 'No AI providers are configured on the backend server (GEMINI_API_KEY / provider keys missing).',
+            code: 'NOT_CONFIGURED',
+          });
         }
 
         const subject = resolveQuotaSubject(req, clientIp, body, activeConfig);
@@ -2409,10 +2479,74 @@ export function createRequestHandler({
             ...quota.status,
           });
         }
+
+        if (value.stream) {
+          let sseOpened = false;
+          try {
+            const streamResult = await services.aiChatProxy.generateStream(value, {
+              onStart: (meta) => {
+                if (!sseOpened) {
+                  sseOpened = true;
+                  res.statusCode = 200;
+                  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+                  res.setHeader('Cache-Control', 'no-store');
+                }
+                res.write(`event: start\ndata: ${JSON.stringify(meta)}\n\n`);
+              },
+              onChunk: (chunk) => {
+                if (!sseOpened) {
+                  sseOpened = true;
+                  res.statusCode = 200;
+                  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+                  res.setHeader('Cache-Control', 'no-store');
+                }
+                res.write(`event: delta\ndata: ${JSON.stringify({ delta: chunk.delta })}\n\n`);
+              },
+            });
+            if (quota.charged) {
+              activeQuotaStore.commitRequest({ rawSubject: subject, requestId });
+            }
+            const donePayload = {
+              ...streamResult,
+              quota: activeQuotaStore.getStatus(subject),
+            };
+            res.write(`event: done\ndata: ${JSON.stringify(donePayload)}\n\n`);
+            res.end();
+            return;
+          } catch (err) {
+            if (quota.charged) {
+              activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+            }
+            if (sseOpened) {
+              res.write(
+                `event: error\ndata: ${JSON.stringify({
+                  code: err?.streamInterrupted ? 'STREAM_INTERRUPTED' : err?.code || 'STREAM_ERROR',
+                  interrupted: Boolean(err?.streamInterrupted),
+                  error: redactSecrets(err?.message || 'AI stream interrupted.'),
+                  quota: activeQuotaStore.getStatus(subject),
+                })}\n\n`
+              );
+              res.end();
+              return;
+            }
+            if (err?.statusCode === 429) {
+              if (err.retryAfterSeconds) {
+                res.setHeader('Retry-After', String(err.retryAfterSeconds));
+              }
+              return sendJson(res, 429, {
+                error: redactSecrets(err.message || 'Upstream AI rate limit reached. Try again shortly.'),
+                code: err.code || 'UPSTREAM_RATE_LIMIT',
+                quota: activeQuotaStore.getStatus(subject),
+              });
+            }
+            throw err;
+          }
+        }
+
         try {
           const result = await services.aiChatProxy.generateReply(value);
           if (quota.charged) {
-            if (!result?.text) {
+            if (!result?.text && !(Array.isArray(result?.toolCalls) && result.toolCalls.length > 0)) {
               activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
             } else {
               activeQuotaStore.commitRequest({ rawSubject: subject, requestId });

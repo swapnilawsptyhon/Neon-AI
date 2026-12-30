@@ -62,6 +62,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.R
 import com.example.ai.ExternalAiHandoff
 import com.example.ai.ExternalAiPlatform
+import com.example.ui.components.CLAUDE_LOGO_URL
 import com.example.ui.components.GEMINI_LOGO_URL
 import com.example.ui.components.GPT_ASTRA_LOGO_URL
 import com.example.ui.components.META_AI_LOGO_THUMB_URL
@@ -138,6 +139,7 @@ fun ExternalAiWebScreen(
         ExternalAiPlatform.META_AI -> META_AI_LOGO_THUMB_URL
         ExternalAiPlatform.CHATGPT -> GPT_ASTRA_LOGO_URL
         ExternalAiPlatform.GEMINI -> GEMINI_LOGO_URL
+        ExternalAiPlatform.CLAUDE -> CLAUDE_LOGO_URL
         else -> if (target.isMetaAi) META_AI_LOGO_THUMB_URL else GPT_ASTRA_LOGO_URL
     }
     val displayHost = remember(currentUrl, target.platform) {

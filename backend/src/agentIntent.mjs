@@ -307,6 +307,48 @@ export function normalizeAgentIntentOutput(raw, { todayIso = null } = {}) {
   };
 }
 
+function extractJsonObjectText(rawJoined) {
+  const stripped = String(rawJoined || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!stripped) return '';
+  if (stripped.startsWith('{') && stripped.endsWith('}')) {
+    return stripped;
+  }
+  const start = stripped.indexOf('{');
+  if (start < 0) return stripped;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < stripped.length; i++) {
+    const ch = stripped[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return stripped.slice(start, i + 1);
+      }
+    }
+  }
+  const lastBrace = stripped.lastIndexOf('}');
+  return lastBrace > start ? stripped.slice(start, lastBrace + 1) : stripped.slice(start);
+}
+
 export function createAgentIntentService({ aiConfig, fetchImpl = globalThis.fetch, timeoutMs = 15_000 }) {
   const isConfigured = Boolean(aiConfig.geminiApiKey);
 
@@ -363,7 +405,16 @@ export function createAgentIntentService({ aiConfig, fetchImpl = globalThis.fetc
           data?.error?.message || `Gemini intent classification failed (HTTP ${response.status}).`
         );
         const err = new Error(msg);
-        err.statusCode = response.status >= 400 && response.status < 500 ? 400 : 502;
+        if (response.status === 429) {
+          err.statusCode = 429;
+          err.code = 'UPSTREAM_RATE_LIMIT';
+          const retryAfter = Number.parseInt(String(response.headers?.get?.('retry-after') || ''), 10);
+          if (Number.isFinite(retryAfter) && retryAfter > 0) {
+            err.retryAfterSeconds = Math.min(retryAfter, 3600);
+          }
+        } else {
+          err.statusCode = response.status >= 400 && response.status < 500 ? 400 : 502;
+        }
         throw err;
       }
     } catch (err) {
@@ -382,10 +433,7 @@ export function createAgentIntentService({ aiConfig, fetchImpl = globalThis.fetc
       .map((p) => p.text)
       .join('')
       .trim();
-    const rawText = rawJoined
-      .replace(/^```(?:json)?\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
+    const rawText = extractJsonObjectText(rawJoined);
 
     if (!rawText) {
       const err = new Error('Backend Gemini returned an empty intent response.');

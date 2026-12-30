@@ -84,19 +84,37 @@ export function loadConfig(env = process.env) {
       grokBaseUrl: normalizeUpstreamBase(env.XAI_API_BASE_URL, 'https://api.x.ai'),
       claudeApiKey: String(env.ANTHROPIC_API_KEY || '').trim(),
       claudeModel: String(env.ANTHROPIC_MODEL || 'claude-sonnet-4-20250514').trim(),
+      claudeVersion: String(env.ANTHROPIC_VERSION || '2026-10-21').trim() || '2026-10-21',
       claudeBaseUrl: normalizeUpstreamBase(env.ANTHROPIC_API_BASE_URL, 'https://api.anthropic.com'),
       openaiApiKey: String(env.OPENAI_API_KEY || '').trim(),
       openaiModel: String(env.OPENAI_MODEL || 'gpt-4o-mini').trim(),
       openaiBaseUrl: normalizeUpstreamBase(env.OPENAI_API_BASE_URL, 'https://api.openai.com'),
-      metaApiKey: String(env.META_AI_API_KEY || '').trim(),
-      metaModel: String(env.META_AI_MODEL || 'Llama-4-Maverick-17B-128E-Instruct-FP8').trim(),
-      metaBaseUrl: normalizeUpstreamBase(env.META_AI_BASE_URL, 'https://api.llama.com'),
+      metaApiKey: String(env.MODEL_API_KEY || env.META_AI_API_KEY || '').trim(),
+      metaModel: String(env.META_MODEL || env.META_AI_MODEL || 'muse-spark-1.3').trim(),
+      metaBaseUrl: normalizeUpstreamBase(
+        env.META_AI_BASE_URL || env.META_BASE_URL,
+        'https://api.meta.ai'
+      ),
+      groqApiKey: String(env.GROQ_API_KEY || '').trim(),
+      groqModel: String(env.GROQ_MODEL || 'llama-3.3-70b-versatile').trim(),
+      groqBaseUrl: normalizeUpstreamBase(env.GROQ_API_BASE_URL, 'https://api.groq.com'),
       geminiApiKey: String(env.GEMINI_API_KEY || '').trim(),
       geminiModel: String(env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim(),
       geminiBaseUrl: normalizeUpstreamBase(
         env.GEMINI_API_BASE_URL,
         'https://generativelanguage.googleapis.com'
       ),
+      providerPriority: String(
+        env.AI_PROVIDER_PRIORITY || 'gemini,openai,grok,meta_ai,groq,claude'
+      ).trim(),
+      requestTimeoutMs: parsePositiveInt(
+        env.AI_REQUEST_TIMEOUT_MS,
+        parsePositiveInt(env.UPSTREAM_TIMEOUT_MS, 25_000, 1_000, 60_000),
+        500,
+        120_000
+      ),
+      maxRetries: parsePositiveInt(env.AI_MAX_RETRIES, 0, 0, 3),
+      fallbackEnabled: String(env.AI_FALLBACK_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
     }),
     football: Object.freeze({
       apiKey: String(env.FOOTBALL_DATA_API_KEY || '').trim(),

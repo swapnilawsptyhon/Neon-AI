@@ -77,11 +77,19 @@ function createShortTtlCache({ ttlMs = 60_000, maxEntries = 80, now = () => Date
       return entry.value;
     },
     set(key, value) {
+      const currentMs = now();
       if (entries.size >= maxEntries) {
-        const oldest = entries.keys().next().value;
-        if (oldest !== undefined) entries.delete(oldest);
+        for (const [k, entry] of entries.entries()) {
+          if (currentMs - entry.cachedAtMs >= ttlMs) {
+            entries.delete(k);
+          }
+        }
+        if (entries.size >= maxEntries) {
+          const oldest = entries.keys().next().value;
+          if (oldest !== undefined) entries.delete(oldest);
+        }
       }
-      entries.set(key, { cachedAtMs: now(), value });
+      entries.set(key, { cachedAtMs: currentMs, value });
     },
   };
 }

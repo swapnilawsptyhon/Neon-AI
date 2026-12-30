@@ -9,7 +9,7 @@ export function constantTimeEqualString(a, b) {
 }
 
 const SECRET_VALUE_REGEX =
-  /(?:sk_live_|sk_test_|rk_live_|rk_test_|duffel_live_|duffel_test_|whsec_|xai-|AIza|sk-|ghp_|gsk_)[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{16,}|nt1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|ya29\.[A-Za-z0-9._-]+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+  /(?:sk_live_|sk_test_|rk_live_|rk_test_|duffel_live_|duffel_test_|whsec_|xai-|AIza|sk-|ghp_|gsk_|meta[_-])[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{16,}|nt1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|ya29\.[A-Za-z0-9._-]+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 
 export function redactSecrets(value) {
   return String(value ?? '').replace(SECRET_VALUE_REGEX, '[REDACTED]');

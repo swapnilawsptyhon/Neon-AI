@@ -103,4 +103,59 @@ class BackendConnectionManagerTest {
         assertEquals("acct_123foo", headers["X-Neon-Account-Id"])
         assertEquals("req_456bar", headers["X-Neon-Request-Id"])
     }
+
+    @Test
+    fun parsesSixProviderAiRouterAndTracksPinnedSelection() = runTest {
+        val manager = BackendConnectionManager(
+            initialBaseUrl = "https://neon.example.com",
+            transport = { _, _, _, _ ->
+                FlightHttpResponse(
+                    statusCode = 200,
+                    body = """
+                        {
+                          "ok": true,
+                          "service": "neon-ai-backend",
+                          "version": "1.0.0",
+                          "uptimeSeconds": 10,
+                          "vaultState": "unlocked",
+                          "aiCouncil": { "grok": false, "claude": false, "chatgpt": false, "meta_ai": true, "groq": true, "gemini": true },
+                          "aiProviders": {
+                            "configuredCount": 3,
+                            "totalProviders": 6,
+                            "fallbackEnabled": true,
+                            "priorityOrder": ["gemini", "openai", "grok", "meta_ai", "groq", "claude"],
+                            "providers": [
+                              { "id": "gemini", "name": "Gemini", "developer": "Google", "configured": true, "enabled": true, "defaultModel": "gemini-3.5-flash-lite", "circuitState": "closed" },
+                              { "id": "openai", "name": "ChatGPT (OpenAI)", "developer": "OpenAI", "configured": false, "enabled": true, "defaultModel": "gpt-4o-mini", "circuitState": "closed" },
+                              { "id": "grok", "name": "Grok", "developer": "xAI", "configured": false, "enabled": true, "defaultModel": "grok-3-mini", "circuitState": "closed" },
+                              { "id": "meta_ai", "name": "Meta Model API (Muse)", "developer": "Meta", "configured": true, "enabled": true, "defaultModel": "muse-spark-1.3", "circuitState": "closed" },
+                              { "id": "groq", "name": "Groq", "developer": "Groq", "configured": true, "enabled": true, "defaultModel": "llama-3.3-70b-versatile", "circuitState": "open" },
+                              { "id": "claude", "name": "Claude", "developer": "Anthropic", "configured": false, "enabled": true, "defaultModel": "claude-sonnet-4-20250514", "circuitState": "closed" }
+                            ]
+                          }
+                        }
+                    """.trimIndent()
+                )
+            },
+            ioDispatcher = StandardTestDispatcher(testScheduler)
+        )
+
+        val state = manager.checkStatus()
+        assertTrue(state is BackendStatusUiState.Connected)
+        val snap = (state as BackendStatusUiState.Connected).snapshot
+        assertEquals(true, snap.aiCouncil["groq"])
+        assertEquals(3, snap.aiRouter.configuredCount)
+        assertEquals(6, snap.aiRouter.totalProviders)
+        assertEquals(6, snap.aiRouter.providers.size)
+        assertEquals("muse-spark-1.3", snap.aiRouter.providers.first { it.id == "meta_ai" }.defaultModel)
+        assertEquals("open", snap.aiRouter.providers.first { it.id == "groq" }.circuitState)
+
+        manager.setSelectedAiProvider("meta_ai", "muse-spark-1.3")
+        assertEquals("meta_ai", manager.currentAiProvider())
+        assertEquals("muse-spark-1.3", manager.currentAiModel())
+
+        manager.setSelectedAiProvider("auto")
+        assertNull(manager.currentAiProvider())
+        assertNull(manager.currentAiModel())
+    }
 }

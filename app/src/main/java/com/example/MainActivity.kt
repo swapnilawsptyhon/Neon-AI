@@ -231,6 +231,7 @@ fun NeonAiApp(
     val backendBaseUrl by viewModel.backendBaseUrl.collectAsStateWithLifecycle()
     val backendStatusState by viewModel.backendStatusState.collectAsStateWithLifecycle()
     val hasBackendSessionToken by viewModel.hasBackendSessionToken.collectAsStateWithLifecycle()
+    val selectedAiProvider by viewModel.selectedAiProvider.collectAsStateWithLifecycle()
     val authState by viewModel.authState.collectAsStateWithLifecycle()
     val subscriptionCheckoutBusy by viewModel.subscriptionCheckoutBusy.collectAsStateWithLifecycle()
     val neonPayWalletState by viewModel.neonPayWalletState.collectAsStateWithLifecycle()
@@ -540,6 +541,7 @@ fun NeonAiApp(
                                 onAttachDocument = { uri -> viewModel.attachDocument(context, uri) },
                                 onClearDocument = viewModel::clearAttachedDocument,
                                 quotaState = quotaState,
+                                backendAiRouterStatus = (backendStatusState as? com.example.net.BackendStatusUiState.Connected)?.snapshot?.aiRouter,
                                 modifier = Modifier.weight(1f)
                             )
 
@@ -809,6 +811,8 @@ fun NeonAiApp(
             onGoogleSignInError = viewModel::setAuthError,
             onRefreshAuthSession = { viewModel.refreshBackendAuthSession() },
             onSignOut = { viewModel.signOutGoogleAccount() },
+            selectedAiProvider = selectedAiProvider,
+            onSelectAiProvider = { id -> viewModel.setSelectedAiProvider(id) },
             modifier = Modifier.fillMaxSize()
         )
     }
@@ -816,8 +820,8 @@ fun NeonAiApp(
     pendingCouncilTopic?.let { topic ->
         AlertDialog(
             onDismissRequest = { pendingCouncilTopic = null },
-            title = { Text("Run 5-AI Research?") },
-            text = { Text("Neon AI will send this prompt to the 5-AI research council backend:\n\n\"${topic.take(180)}\"") },
+            title = { Text("Run AI Council Research?") },
+            text = { Text("Neon AI will query the AI providers configured on your backend:\n\n\"${topic.take(180)}\"") },
             confirmButton = {
                 Button(onClick = {
                     pendingCouncilTopic = null

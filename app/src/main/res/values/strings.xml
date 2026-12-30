@@ -9,7 +9,7 @@
     <string name="tab_engine">Engine</string>
     <string name="hero_badge">3-STAGE INTELLIGENCE</string>
     <string name="hero_headline">Ask Neon AI anything</string>
-    <string name="hero_description">Research, fact-check, book flights, or collaborate across 5 leading AI platforms.</string>
+    <string name="hero_description">Research, fact-check, book flights, or collaborate across configured AI providers &amp; web handoffs.</string>
     <string name="prompt_hint">Ask Neon AI anything…</string>
     <string name="lab_prompt_hint">Describe an app, system, concept, or launch plan…</string>
     <string name="generate_blueprint">Generate Blueprint</string>
@@ -23,8 +23,8 @@
     <string name="cd_hero_banner">Neon AI cyber horizon artwork</string>
     <string name="cd_attached_image">Attached image preview</string>
     <string name="cd_remove_image">Remove attached image</string>
-    <string name="studio_models_title">AI COUNCIL • 5 PLATFORMS</string>
-    <string name="studio_models_badge">LIVE + 5 OFFICIAL</string>
+    <string name="studio_models_title">AI COUNCIL • WEB + ROUTER</string>
+    <string name="studio_models_badge">GEMINI + WEB</string>
     <string name="cd_model_logo_grok">Grok by xAI logo</string>
     <string name="cd_model_logo_claude">Claude by Anthropic logo</string>
     <string name="cd_model_logo_meta">Meta AI logo</string>
@@ -36,7 +36,7 @@
     <string name="handoff_meta_ai">Meta AI</string>
     <string name="handoff_chatgpt">ChatGPT</string>
     <string name="handoff_gemini">Gemini</string>
-    <string name="handoff_helper_note">In-app pipeline runs keyless on Gemini. Tap Grok, Claude, ChatGPT, Meta AI, or Gemini to get tailored help on their official site (prompt auto-copied, no API key).</string>
+    <string name="handoff_helper_note">In-app AI runs on Gemini or your configured backend providers. Tap any platform below to open its official site (prompt auto-copied).</string>
     <string name="web_screen_back">Back</string>
     <string name="web_screen_reload">Reload page</string>
     <string name="web_screen_open_browser">Open in browser</string>

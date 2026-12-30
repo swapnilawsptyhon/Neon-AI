@@ -9,8 +9,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.io.IOException
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class NeonAiEngineTest {
 
     private val engine = NeonAiEngine(logWarn = { _, _ -> })
@@ -185,5 +190,48 @@ class NeonAiEngineTest {
         assertEquals("recovered-after-hydrogen-stall", result.value)
         assertEquals(EngineUsed.GEMINI_4_HYDROGEN, result.engineUsed)
         assertTrue(result.fallbackTriggered)
+    }
+
+    @Test
+    fun `json extractor recovers fenced and prose wrapped payloads with nested braces in strings`() {
+        val wrappedBlueprint = """
+            Sure, here is the structured output:
+            ```json
+            {
+              "title": "Formatter {v2}",
+              "category": "Coding",
+              "complexity": "Medium",
+              "summary": "Handles {braces} safely inside string literals.",
+              "highlights": ["Balanced extraction", "Zero key exposure"],
+              "actionSteps": ["Parse cleanly", "Render card"]
+            }
+            ```
+            Let me know if you want edits!
+        """.trimIndent()
+
+        val extracted = NeonAiEngine.extractJsonObjectString(wrappedBlueprint)
+        assertTrue(extracted.startsWith("{"))
+        assertTrue(extracted.endsWith("}"))
+        assertTrue(extracted.contains("\"Formatter {v2}\""))
+
+        val blueprint = engine.parseBlueprintJson(
+            rawJson = wrappedBlueprint,
+            engineUsed = EngineUsed.GEMINI_4_NEON,
+            fallbackTriggered = false,
+            fallbackReason = null,
+            latencyMs = 45L
+        )
+        assertEquals("Formatter {v2}", blueprint.title)
+        assertEquals(2, blueprint.actionSteps.size)
+
+        val wrappedIntent = """
+            Result:
+            ```json
+            {"summary":"Research {topic}","wantsResearch":true,"researchTopic":"Kotlin flows","wantsCheckout":false}
+            ```
+        """.trimIndent()
+        val plan = NeonAiEngine.parseAgentIntentJson(wrappedIntent)
+        assertEquals("Research {topic}", plan.summary)
+        assertEquals("Kotlin flows", plan.research?.topic)
     }
 }

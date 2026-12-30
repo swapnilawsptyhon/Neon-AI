@@ -1,6 +1,8 @@
 package com.example.ai
 
 import com.example.BuildConfig
+import com.example.quota.RemoteQuotaSnapshot
+import com.example.quota.parseQuotaSnapshotJson
 import com.example.travel.FlightBookingValidator
 import com.example.travel.FlightHttpTransport
 import com.example.travel.HttpsFlightTransport
@@ -69,7 +71,12 @@ sealed interface AiCouncilUiState {
     data class Researching(val prompt: String) : AiCouncilUiState
     data class Completed(val result: AiCouncilResult) : AiCouncilUiState
     data class NotConfigured(val prompt: String, val message: String) : AiCouncilUiState
-    data class Error(val prompt: String, val message: String) : AiCouncilUiState
+    data class Error(
+        val prompt: String,
+        val message: String,
+        val quota: RemoteQuotaSnapshot? = null,
+        val isQuotaExceeded: Boolean = false
+    ) : AiCouncilUiState
 }
 
 /**
@@ -114,7 +121,7 @@ class AiCouncilClient(
         }
         val activeBase = baseUrl ?: return AiCouncilUiState.NotConfigured(
             prompt = cleanPrompt,
-            message = "Connect your HTTPS backend in Controls → Backend and add provider keys at /setup so all 5 AIs can answer inline. Tap any platform below to research on its official site right now."
+            message = "Connect your HTTPS backend in Controls → Backend and configure provider keys at /setup so enabled providers can answer inline. Tap any platform below to open its official site right now."
         )
 
         val payload = JSONObject().apply {
@@ -137,11 +144,26 @@ class AiCouncilClient(
                     jsonBody = payload
                 )
                 if (response.statusCode !in 200..299) {
-                    val errorMsg = runCatching {
-                        JSONObject(response.body).optString("error")
-                    }.getOrNull()?.takeIf { it.isNotBlank() }
-                        ?: "AI Council request failed (HTTP ${response.statusCode})."
-                    return@withContext AiCouncilUiState.Error(cleanPrompt, errorMsg)
+                    val errRoot = runCatching { JSONObject(response.body) }.getOrNull()
+                    val errorCode = errRoot?.optString("code")?.trim().orEmpty()
+                    val parsedQuota = errRoot?.optJSONObject("quota")?.let(::parseQuotaSnapshotJson)
+                        ?: errRoot?.takeIf { it.has("usedToday") || it.has("used") }?.let(::parseQuotaSnapshotJson)
+                    val defaultMsg = if (response.statusCode == 429 && errorCode != "RATE_LIMITED") {
+                        "Daily Free Plan limit reached (20/20). Resets at 00:00 UTC."
+                    } else {
+                        "AI Council request failed (HTTP ${response.statusCode})."
+                    }
+                    val errorMsg = errRoot?.optString("error")?.takeIf { it.isNotBlank() } ?: defaultMsg
+                    val quotaExhausted = response.statusCode == 429 &&
+                        errorCode != "RATE_LIMITED" &&
+                        errorCode != "UPSTREAM_RATE_LIMIT" &&
+                        (parsedQuota?.remainingToday?.let { it <= 0 } ?: true)
+                    return@withContext AiCouncilUiState.Error(
+                        prompt = cleanPrompt,
+                        message = errorMsg,
+                        quota = parsedQuota,
+                        isQuotaExceeded = quotaExhausted
+                    )
                 }
                 val parsed = parseCouncilResponse(cleanPrompt, response.body)
                 AiCouncilUiState.Completed(parsed)
