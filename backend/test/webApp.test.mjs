@@ -131,4 +131,10 @@ test('W3. Web client enforces DOM safety, in-memory-only tokens, responsive brea
   assert.match(sw, /url\.pathname\.startsWith\('\/v1\/'\)/);
   assert.match(sw, /url\.pathname\.startsWith\('\/api\/'\)/);
   assert.match(sw, /req\.headers\.has\('authorization'\)/);
+
+  // Football Kingdom displays games/fixtures, status filters, match events, and full standings
+  assert.match(js, /\/matches`/);
+  assert.match(js, /\/events`/);
+  assert.match(js, /Games & Fixtures/);
+  assert.match(css, /\.matches-grid/);
 });

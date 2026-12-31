@@ -63,8 +63,12 @@ const state = {
   flightBusy: false,
   footballCompetitions: [],
   footballCode: 'PL',
+  footballFilter: 'ALL',
   footballStandings: [],
   footballMatches: [],
+  footballSource: '',
+  footballEventsByMatch: {},
+  footballEventsLoading: '',
   footballBusy: false,
   wallet: null,
   walletLedger: [],
@@ -968,6 +972,57 @@ async function searchFlights(body) {
 }
 
 /* ---------- Module 5: Football Kingdom ---------- */
+const FOOTBALL_FALLBACK_COMPETITIONS = [
+  { code: 'PL', name: 'Premier League' },
+  { code: 'PD', name: 'La Liga' },
+  { code: 'SA', name: 'Serie A' },
+  { code: 'BL1', name: 'Bundesliga' },
+  { code: 'FL1', name: 'Ligue 1' },
+  { code: 'CL', name: 'UEFA Champions League' },
+  { code: 'DED', name: 'Eredivisie' },
+  { code: 'PPL', name: 'Primeira Liga' },
+  { code: 'MLS', name: 'MLS' },
+  { code: 'BRA', name: 'Brasileirão Série A' },
+  { code: 'ARG', name: 'Liga Profesional' },
+  { code: 'TUR', name: 'Süper Lig' },
+  { code: 'KSA', name: 'Saudi Pro League' },
+  { code: 'JPN', name: 'J.League' },
+  { code: 'FAC', name: 'English FA Cup' },
+];
+
+function isLiveMatchStatus(status) {
+  return status === 'LIVE' || status === 'IN_PLAY' || status === 'PAUSED';
+}
+
+function formatMatchKickoff(iso) {
+  if (!iso) return 'TBD';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    }).format(d);
+  } catch {
+    return iso.slice(0, 16).replace('T', ' ');
+  }
+}
+
+function renderTeamNode(name, crestUrl, isAway) {
+  const safeCrest = safeExternalUrl(crestUrl);
+  const children = [];
+  if (!isAway && safeCrest) {
+    children.push(el('img', { src: safeCrest, alt: '', className: 'team-crest', loading: 'lazy', referrerpolicy: 'no-referrer' }));
+  }
+  children.push(el('span', { className: 'match-team-name', textContent: name }));
+  if (isAway && safeCrest) {
+    children.push(el('img', { src: safeCrest, alt: '', className: 'team-crest', loading: 'lazy', referrerpolicy: 'no-referrer' }));
+  }
+  return el('div', { className: `match-team${isAway ? ' away' : ''}` }, children);
+}
+
 function renderFootballView() {
   const container = document.getElementById('view-football');
   if (!container) return;
@@ -978,31 +1033,32 @@ function renderFootballView() {
     {
       className: 'field-select',
       'aria-label': 'Competition',
-      onChange: (e) => { state.footballCode = e.target.value; },
+      onChange: (e) => {
+        state.footballCode = e.target.value;
+        state.footballEventsByMatch = {};
+      },
     },
-    (state.footballCompetitions.length
-      ? state.footballCompetitions
-      : [
-          { code: 'PL', name: 'Premier League' },
-          { code: 'PD', name: 'La Liga' },
-          { code: 'CL', name: 'Champions League' },
-          { code: 'SA', name: 'Serie A' },
-          { code: 'BL1', name: 'Bundesliga' },
-        ]
-    ).map((c) => el('option', { value: c.code, textContent: `${c.code} — ${c.name || c.code}` }))
+    (state.footballCompetitions.length ? state.footballCompetitions : FOOTBALL_FALLBACK_COMPETITIONS).map((c) =>
+      el('option', { value: c.code, textContent: `${c.code} — ${c.name || c.code}` })
+    )
   );
   codeSelect.value = state.footballCode;
 
   container.appendChild(
     el('div', { className: 'card' }, [
-      el('h2', { className: 'card-title', textContent: 'Football Kingdom Live Data' }),
-      el('p', { className: 'card-subtitle', textContent: 'Standings and fixtures loaded from your backend /v1/football routes.' }),
+      el('h2', { className: 'card-title', textContent: 'Football Kingdom — Games & Standings' }),
+      el('p', {
+        className: 'card-subtitle',
+        textContent: state.footballSource
+          ? `Live fixtures, scores, and tables from backend (/v1/football • source: ${state.footballSource}).`
+          : 'Live games, scores, match events, and league tables loaded from your backend /v1/football routes.',
+      }),
       el('div', { className: 'form-row' }, [
         el('label', { className: 'field-label' }, ['League / Cup', codeSelect]),
         el('button', {
           type: 'button',
           className: 'btn-primary',
-          textContent: state.footballBusy ? 'Loading…' : 'Load Standings',
+          textContent: state.footballBusy ? 'Loading…' : 'Load Games & Table',
           disabled: state.footballBusy,
           onClick: () => loadFootball(state.footballCode),
         }),
@@ -1010,52 +1066,222 @@ function renderFootballView() {
     ])
   );
 
+  // Games & Fixtures section
+  const allMatches = state.footballMatches;
+  const liveCount = allMatches.filter((m) => isLiveMatchStatus(m.status)).length;
+  const upcomingCount = allMatches.filter((m) => m.status === 'SCHEDULED' || m.status === 'TIMED').length;
+  const finishedCount = allMatches.filter((m) => m.status === 'FINISHED').length;
+
+  const filteredMatches = allMatches.filter((m) => {
+    if (state.footballFilter === 'LIVE') return isLiveMatchStatus(m.status);
+    if (state.footballFilter === 'UPCOMING') return m.status === 'SCHEDULED' || m.status === 'TIMED';
+    if (state.footballFilter === 'FINISHED') return m.status === 'FINISHED';
+    return true;
+  });
+
+  const filterBar = el(
+    'div',
+    { className: 'filter-row', role: 'group', 'aria-label': 'Filter games by status' },
+    [
+      { id: 'ALL', label: `All (${allMatches.length})` },
+      { id: 'LIVE', label: `Live (${liveCount})` },
+      { id: 'UPCOMING', label: `Upcoming (${upcomingCount})` },
+      { id: 'FINISHED', label: `Finished (${finishedCount})` },
+    ].map((tab) =>
+      el('button', {
+        type: 'button',
+        className: 'filter-pill',
+        'aria-pressed': String(state.footballFilter === tab.id),
+        textContent: tab.label,
+        onClick: () => {
+          state.footballFilter = tab.id;
+          renderFootballView();
+        },
+      })
+    )
+  );
+
+  const gamesSection = el('div', { className: 'card' }, [
+    el('div', { className: 'msg-meta' }, [
+      el('h3', { className: 'card-title', textContent: 'Games & Fixtures' }),
+      filterBar,
+    ]),
+  ]);
+
+  if (allMatches.length === 0) {
+    gamesSection.appendChild(
+      el('p', {
+        className: 'card-subtitle',
+        textContent: state.footballBusy
+          ? 'Fetching latest fixtures and scores…'
+          : 'Tap "Load Games & Table" to view live, upcoming, and finished matches for this competition.',
+      })
+    );
+  } else if (filteredMatches.length === 0) {
+    gamesSection.appendChild(
+      el('p', {
+        className: 'card-subtitle',
+        textContent: `No ${state.footballFilter.toLowerCase()} matches found for ${state.footballCode}. Try another filter.`,
+      })
+    );
+  } else {
+    const grid = el('div', { className: 'matches-grid' });
+    for (const m of filteredMatches) {
+      const isLive = isLiveMatchStatus(m.status);
+      const isFinished = m.status === 'FINISHED';
+      const hasScore = m.homeScore !== null && m.homeScore !== undefined && m.awayScore !== null && m.awayScore !== undefined;
+      const badgeTone = isLive ? 'coral' : isFinished ? 'mint' : 'blue';
+      const badgeText = isLive
+        ? (m.clock ? `LIVE ${m.clock}` : 'LIVE')
+        : isFinished
+          ? 'FT'
+          : 'SCHEDULED';
+      const scoreText = hasScore && (isLive || isFinished) ? `${m.homeScore} – ${m.awayScore}` : 'vs';
+      const matchKey = String(m.matchId || '');
+      const cachedEvents = matchKey ? state.footballEventsByMatch[matchKey] : null;
+      const loadingEvents = matchKey && state.footballEventsLoading === matchKey;
+
+      const cardChildren = [
+        el('div', { className: 'match-meta-row' }, [
+          el('span', { textContent: formatMatchKickoff(m.utcDate) }),
+          el('span', { className: `pill-tag ${badgeTone}`, textContent: badgeText }),
+        ]),
+        el('div', { className: 'match-scoreboard' }, [
+          renderTeamNode(m.homeTeam || 'Home', m.homeCrestUrl, false),
+          el('div', { className: 'match-score-box', textContent: scoreText }),
+          renderTeamNode(m.awayTeam || 'Away', m.awayCrestUrl, true),
+        ]),
+        el('div', { className: 'match-footer' }, [
+          el('span', { textContent: m.venue || (m.matchday ? `Matchday ${m.matchday}` : m.stage || '') }),
+          matchKey && (isLive || isFinished)
+            ? el('button', {
+                type: 'button',
+                className: 'pill-tag',
+                textContent: loadingEvents ? 'Loading…' : cachedEvents ? 'Hide Events' : 'Match Events',
+                disabled: Boolean(loadingEvents),
+                onClick: () => toggleMatchEvents(state.footballCode, matchKey),
+              })
+            : null,
+        ]),
+      ];
+
+      if (Array.isArray(cachedEvents)) {
+        const list = el('ul', { className: 'match-events-list' });
+        if (cachedEvents.length === 0) {
+          list.appendChild(el('li', { textContent: 'No detailed match events available from provider.' }));
+        } else {
+          for (const ev of cachedEvents.slice(0, 14)) {
+            const sideLabel = ev.teamSide === 'HOME' ? 'H' : ev.teamSide === 'AWAY' ? 'A' : '';
+            list.appendChild(
+              el('li', {
+                textContent: `${ev.minute || '•'} ${sideLabel ? `[${sideLabel}] ` : ''}${ev.detail || ev.type || ''}`,
+              })
+            );
+          }
+        }
+        cardChildren.push(list);
+      }
+
+      grid.appendChild(el('article', { className: `match-card${isLive ? ' is-live' : ''}` }, cardChildren));
+    }
+    gamesSection.appendChild(grid);
+  }
+  container.appendChild(gamesSection);
+
+  // League Standings section
   if (state.footballStandings.length > 0) {
     const tbody = el('tbody');
     for (const row of state.footballStandings.slice(0, 20)) {
+      const safeCrest = safeExternalUrl(row.crestUrl);
       tbody.appendChild(
         el('tr', {}, [
           el('td', { className: 'mono', textContent: String(row.position ?? '') }),
-          el('td', { textContent: row.teamName || row.team?.name || row.team || '' }),
-          el('td', { className: 'mono', textContent: String(row.playedGames ?? row.played ?? '') }),
+          el('td', {}, [
+            el('div', { className: 'match-team' }, [
+              safeCrest ? el('img', { src: safeCrest, alt: '', className: 'team-crest', loading: 'lazy', referrerpolicy: 'no-referrer' }) : null,
+              el('span', { textContent: row.teamName || row.shortName || row.team?.name || '' }),
+            ]),
+          ]),
+          el('td', { className: 'mono', textContent: String(row.played ?? row.playedGames ?? '') }),
           el('td', { className: 'mono', textContent: String(row.won ?? '') }),
+          el('td', { className: 'mono', textContent: String(row.draw ?? '') }),
+          el('td', { className: 'mono', textContent: String(row.lost ?? '') }),
+          el('td', { className: 'mono', textContent: String(row.goalDifference ?? '') }),
           el('td', { className: 'mono', textContent: String(row.points ?? '') }),
         ])
       );
     }
     container.appendChild(
-      el('div', { className: 'table-wrap' }, [
-        el('table', {}, [
-          el('thead', {}, [
-            el('tr', {}, ['#', 'Club', 'P', 'W', 'Pts'].map((h) => el('th', { textContent: h }))),
+      el('div', { className: 'card' }, [
+        el('h3', { className: 'card-title', textContent: 'League Standings' }),
+        el('div', { className: 'table-wrap' }, [
+          el('table', {}, [
+            el('thead', {}, [
+              el('tr', {}, ['#', 'Club', 'P', 'W', 'D', 'L', 'GD', 'Pts'].map((h) => el('th', { textContent: h }))),
+            ]),
+            tbody,
           ]),
-          tbody,
         ]),
       ])
     );
   }
 }
 
-async function loadFootball(code) {
-  state.footballBusy = true;
+async function toggleMatchEvents(code, matchId) {
+  if (state.footballEventsByMatch[matchId]) {
+    delete state.footballEventsByMatch[matchId];
+    renderFootballView();
+    return;
+  }
+  state.footballEventsLoading = matchId;
   renderFootballView();
   try {
-    const [comps, standings] = await Promise.allSettled([
+    const res = await apiFetchJson(
+      `/v1/football/competitions/${encodeURIComponent(code)}/matches/${encodeURIComponent(matchId)}/events`
+    );
+    state.footballEventsByMatch[matchId] = Array.isArray(res?.events) ? res.events : [];
+  } catch (err) {
+    state.footballEventsByMatch[matchId] = [];
+    showToast(err.message || 'Could not load match events.', 'err');
+  } finally {
+    state.footballEventsLoading = '';
+    renderFootballView();
+  }
+}
+
+async function loadFootball(code) {
+  state.footballBusy = true;
+  state.footballEventsByMatch = {};
+  renderFootballView();
+  try {
+    const [comps, matchesRes, standingsRes] = await Promise.allSettled([
       apiFetchJson('/v1/football/competitions'),
+      apiFetchJson(`/v1/football/competitions/${encodeURIComponent(code)}/matches`),
       apiFetchJson(`/v1/football/competitions/${encodeURIComponent(code)}/standings`),
     ]);
     if (comps.status === 'fulfilled' && Array.isArray(comps.value?.competitions)) {
       state.footballCompetitions = comps.value.competitions;
     }
-    if (standings.status === 'fulfilled') {
-      const table = standings.value?.table || standings.value?.standings?.[0]?.table || [];
-      state.footballStandings = Array.isArray(table) ? table : [];
+    if (matchesRes.status === 'fulfilled') {
+      state.footballMatches = Array.isArray(matchesRes.value?.matches) ? matchesRes.value.matches : [];
+      state.footballSource = matchesRes.value?.source || state.footballSource;
     } else {
-      throw standings.reason;
+      state.footballMatches = [];
+    }
+    if (standingsRes.status === 'fulfilled') {
+      const table = standingsRes.value?.table || standingsRes.value?.standings?.[0]?.table || [];
+      state.footballStandings = Array.isArray(table) ? table : [];
+      state.footballSource = standingsRes.value?.source || state.footballSource;
+    } else {
+      state.footballStandings = [];
+    }
+    if (matchesRes.status === 'rejected' && standingsRes.status === 'rejected') {
+      throw matchesRes.reason || standingsRes.reason;
     }
   } catch (err) {
+    state.footballMatches = [];
     state.footballStandings = [];
-    showToast(err.message || 'Sign in to load football data.', 'err');
+    showToast(err.message || 'Sign in to load football games and standings.', 'err');
   } finally {
     state.footballBusy = false;
     renderFootballView();
