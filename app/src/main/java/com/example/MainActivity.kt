@@ -87,10 +87,12 @@ import com.example.ui.screens.ExternalAiWebTarget
 import com.example.ui.screens.LocalOpenInAppWeb
 import com.example.ui.screens.LocalOpenMuseHub
 import com.example.ui.screens.ControlsSection
+import com.example.ui.screens.HealthTrackerScreen
 import com.example.ui.screens.MuseHubScreen
 import com.example.ui.screens.NeonControlsHubScreen
 import com.example.ui.screens.NeonShopScreen
 import com.example.ui.screens.PromptLabScreen
+import com.example.ui.screens.ResearchStudioScreen
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.LocalNeonPalette
 import com.example.ui.theme.MistSlate
@@ -235,6 +237,7 @@ fun NeonAiApp(
     val authState by viewModel.authState.collectAsStateWithLifecycle()
     val subscriptionCheckoutBusy by viewModel.subscriptionCheckoutBusy.collectAsStateWithLifecycle()
     val neonPayWalletState by viewModel.neonPayWalletState.collectAsStateWithLifecycle()
+    val healthDashboardState by viewModel.healthDashboardState.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -341,6 +344,8 @@ fun NeonAiApp(
     var kingdomInitialTab by rememberSaveable { mutableStateOf<KingdomTab?>(null) }
     var kingdomCoachDraft by remember { mutableStateOf<String?>(null) }
     var isControlsHubOpen by rememberSaveable { mutableStateOf(false) }
+    var isHealthTrackerOpen by rememberSaveable { mutableStateOf(false) }
+    var isResearchStudioOpen by rememberSaveable { mutableStateOf(false) }
     var controlsInitialSection by rememberSaveable { mutableStateOf(ControlsSection.PLANNER) }
     var pendingCouncilTopic by remember { mutableStateOf<String?>(null) }
     val palette = LocalNeonPalette.current
@@ -359,6 +364,8 @@ fun NeonAiApp(
         enabled = !isMuseOpen &&
             !isFootballKingdomOpen &&
             !isControlsHubOpen &&
+            !isHealthTrackerOpen &&
+            !isResearchStudioOpen &&
             activeWebTarget == null &&
             selectedTab != StudioTab.STUDIO
     ) {
@@ -483,7 +490,9 @@ fun NeonAiApp(
                                 controlsInitialSection = ControlsSection.PLANNER
                                 isControlsHubOpen = true
                             },
-                            onOpenFootballKingdom = { isFootballKingdomOpen = true }
+                            onOpenFootballKingdom = { isFootballKingdomOpen = true },
+                            onOpenResearch = { isResearchStudioOpen = true },
+                            onOpenHealthTracker = { isHealthTrackerOpen = true }
                         )
 
                         when (selectedTab) {
@@ -701,6 +710,7 @@ fun NeonAiApp(
                                     controlsInitialSection = ControlsSection.BACKEND
                                     isControlsHubOpen = true
                                 },
+                                paymentClient = viewModel.neonPaymentClient,
                                 modifier = Modifier.weight(1f)
                             )
 
@@ -853,6 +863,39 @@ fun NeonAiApp(
                 viewModel.authorizeSharedAiRequest("muse", requestId)
             },
             onReleaseMuseRequest = viewModel::releaseSharedAiRequest,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    if (isHealthTrackerOpen) {
+        HealthTrackerScreen(
+            state = healthDashboardState,
+            onClose = { isHealthTrackerOpen = false },
+            onAddSteps = viewModel::addHealthSteps,
+            onAddWaterMl = viewModel::addHealthWaterMl,
+            onSetSleep = viewModel::setHealthSleep,
+            onSetMoodAndEnergy = viewModel::setHealthMoodAndEnergy,
+            onLogWorkout = viewModel::logHealthWorkout,
+            onRemoveWorkout = viewModel::removeHealthWorkout,
+            onUpdateNotes = viewModel::updateHealthNotes,
+            onUpdateGoals = viewModel::updateHealthGoals,
+            onResetToday = viewModel::resetHealthToday,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    if (isResearchStudioOpen) {
+        ResearchStudioScreen(
+            researchClient = viewModel.researchClient,
+            onClose = { isResearchStudioOpen = false },
+            onOpenBackendSettings = {
+                isResearchStudioOpen = false
+                controlsInitialSection = ControlsSection.BACKEND
+                isControlsHubOpen = true
+            },
+            onFeedback = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            },
             modifier = Modifier.fillMaxSize()
         )
     }

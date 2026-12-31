@@ -1418,6 +1418,9 @@ export function createSqliteWalletStore(
     listPendingFundingRequests,
     resolveFundingRequest,
     verifyReceipt,
+    resolveWalletSubjectKey,
+    resolveSigningKey,
+    sqliteHandle,
     storeFilePath: sqliteHandle.dbFilePath,
     storageEngine: 'sqlite',
   };

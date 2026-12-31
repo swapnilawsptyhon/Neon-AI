@@ -32,9 +32,11 @@ import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.StopCircle
+import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.WorkspacePremium
@@ -170,7 +172,9 @@ fun NeonTopHeader(
     isDarkTheme: Boolean = true,
     onToggleTheme: () -> Unit = {},
     onOpenControlsHub: () -> Unit = {},
-    onOpenFootballKingdom: () -> Unit = {}
+    onOpenFootballKingdom: () -> Unit = {},
+    onOpenResearch: () -> Unit = {},
+    onOpenHealthTracker: () -> Unit = {}
 ) {
     val palette = LocalNeonPalette.current
     val tierColor = when (membershipTier) {
@@ -300,6 +304,76 @@ fun NeonTopHeader(
                                 modifier = Modifier.size(20.dp)
                             )
                         }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = palette.accentBlue.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, palette.accentBlue.copy(alpha = 0.38f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clickable(onClick = onOpenResearch)
+                        .testTag("header_research_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.TravelExplore,
+                            contentDescription = "Open Intelligence 2.0 Research Studio",
+                            tint = palette.accentBlue,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Research 2.0",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = NeonMint.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.38f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clickable(onClick = onOpenHealthTracker)
+                        .testTag("header_health_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.FavoriteBorder,
+                            contentDescription = "Open on-device Health Tracker",
+                            tint = NeonMint,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Health",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

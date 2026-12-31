@@ -8,6 +8,8 @@ import { createAgentIntentService, validateAgentIntentRequest } from './agentInt
 import { createAiCouncilService, validateAiCouncilRequest } from './aiCouncil.mjs';
 import { createAiChatProxyService, validateAiChatRequest } from './aiProxy.mjs';
 import { createAiHealthTracker, normalizeProviderId } from './aiRouter.mjs';
+import { createResearchEngine, validateResearchRequest } from './researchEngine.mjs';
+import { createPaymentService } from './paymentService.mjs';
 import { assertProductionConfig, loadConfig } from './config.mjs';
 import {
   constantTimeEqualString,
@@ -318,6 +320,7 @@ export function createRequestHandler({
   store,
   quotaStore,
   walletStore = null,
+  paymentService = null,
   revocationStore = null,
   firebaseAuthVerifier = null,
   fetchImpl = globalThis.fetch,
@@ -357,6 +360,15 @@ export function createRequestHandler({
         now,
       }
     );
+
+  const activePaymentService =
+    paymentService ||
+    (activeWalletStore?.sqliteHandle
+      ? createPaymentService(activeWalletStore.sqliteHandle, {
+          signingSecretProvider: () => getActiveConfig().authTokenSecret || '',
+          now,
+        })
+      : null);
 
   const allowRate = createRateLimiter({ limitPerMinute: initialConfig.rateLimitPerMinute, now });
   const allowAuthRate = createRateLimiter({ limitPerMinute: 10, now });
@@ -472,6 +484,13 @@ export function createRequestHandler({
   }
 
   function buildServices(activeConfig) {
+    const aiChatProxyInstance = createAiChatProxyService({
+      aiConfig: activeConfig.ai,
+      fetchImpl,
+      healthTracker: aiHealthTracker,
+      timeoutMs: Math.max(activeConfig.upstreamTimeoutMs, activeConfig.ai?.requestTimeoutMs || 25_000),
+      now,
+    });
     return {
       duffel: createDuffelClient({
         config: activeConfig.duffel,
@@ -500,11 +519,11 @@ export function createRequestHandler({
         fetchImpl,
         timeoutMs: activeConfig.upstreamTimeoutMs,
       }),
-      aiChatProxy: createAiChatProxyService({
-        aiConfig: activeConfig.ai,
+      aiChatProxy: aiChatProxyInstance,
+      research: createResearchEngine({
+        searchConfig: activeConfig.search,
+        aiRouter: aiChatProxyInstance,
         fetchImpl,
-        healthTracker: aiHealthTracker,
-        timeoutMs: Math.max(activeConfig.upstreamTimeoutMs, activeConfig.ai?.requestTimeoutMs || 25_000),
         now,
       }),
       football: getFootballClient(activeConfig),
@@ -1185,6 +1204,7 @@ export function createRequestHandler({
             configured: services.agentIntent.isConfigured,
             model: activeConfig.ai.geminiModel,
           },
+          research: services.research.getSearchCatalog(),
           footballData: {
             configured: services.football.isConfigured,
             provider: services.football.provider,
@@ -1204,6 +1224,7 @@ export function createRequestHandler({
             credentialsRequired: false,
             aiCouncilReadyCount,
             aiIntentReady: services.agentIntent.isConfigured,
+            researchReady: true,
             footballDataReady: services.football.isConfigured,
             freePlanQuotaReady: true,
           },
@@ -1788,6 +1809,208 @@ export function createRequestHandler({
           idempotencyKey: body?.idempotencyKey || '',
         });
         return sendJson(res, 200, credited);
+      }
+
+      // ============================================================
+      // Neon-AI Double-Entry Digital Wallet & Payment Processing API
+      // (Sandbox internal virtual wallet ledger; zero raw card storage)
+      // ============================================================
+      if (pathname.startsWith('/api/v1/')) {
+        if (!activePaymentService) {
+          return sendJson(res, 503, { error: 'Payment processing service is unavailable.' });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/v1/payments/provider-webhooks') {
+          return sendJson(res, 503, {
+            ok: false,
+            code: 'EXTERNAL_PROVIDER_DISABLED',
+            error: 'External card provider webhooks are not enabled in sandbox internal-wallet mode.',
+          });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/v1/admin/ledger/integrity') {
+          if (!requireAdminAuth(req, res, activeConfig)) return;
+          const report = activePaymentService.verifyLedgerIntegrity();
+          return sendJson(res, report.ok ? 200 : 500, report);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/v1/admin/merchants') {
+          if (!requireAdminAuth(req, res, activeConfig)) return;
+          const body = parseJsonBody(await readBoundedBody(req));
+          const created = activePaymentService.registerMerchant({
+            merchantId: body?.merchant_id ?? body?.merchantId,
+            ownerSubject: body?.owner_account_id ?? body?.ownerSubject ?? 'admin_merchant',
+            displayName: body?.display_name ?? body?.displayName,
+            currency: body?.currency || 'USD',
+            maxSinglePaymentCents: body?.max_single_payment_cents ?? body?.maxSinglePaymentCents,
+            actorSubject: 'admin',
+            actorRole: 'admin',
+          });
+          if (!created.ok) {
+            return sendJson(res, created.code === 'MERCHANT_EXISTS' ? 409 : 400, created);
+          }
+          return sendJson(res, 201, created);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/v1/admin/merchants/status') {
+          if (!requireAdminAuth(req, res, activeConfig)) return;
+          const body = parseJsonBody(await readBoundedBody(req));
+          const updated = activePaymentService.setMerchantStatus({
+            merchantId: body?.merchant_id ?? body?.merchantId,
+            status: body?.status,
+            actorSubject: 'admin',
+            actorRole: 'admin',
+          });
+          if (!updated.ok) {
+            return sendJson(res, updated.code === 'MERCHANT_NOT_FOUND' ? 404 : 400, updated);
+          }
+          return sendJson(res, 200, updated);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/v1/admin/wallets/policy') {
+          if (!requireAdminAuth(req, res, activeConfig)) return;
+          const body = parseJsonBody(await readBoundedBody(req));
+          const target = String(body?.account_id ?? body?.accountId ?? '').trim();
+          if (!target) return sendJson(res, 400, { error: 'account_id is required.' });
+          const updated = activePaymentService.setWalletStatus({
+            rawSubject: target,
+            status: body?.status || 'ACTIVE',
+            dailyLimitCents: body?.daily_limit_cents ?? body?.dailyLimitCents ?? null,
+            actorSubject: 'admin',
+            actorRole: 'admin',
+          });
+          if (!updated.ok) return sendJson(res, 400, updated);
+          return sendJson(res, 200, updated);
+        }
+
+        if (req.method === 'GET' && pathname === '/api/v1/merchants') {
+          if (!(await requireClientAuth(req, res, activeConfig))) return;
+          return sendJson(res, 200, {
+            ok: true,
+            merchants: activePaymentService.listMerchants({ activeOnly: true }),
+          });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/v1/wallets/me') {
+          if (!(await requireClientAuth(req, res, activeConfig))) return;
+          if (!isPerUserAuth(req)) {
+            return sendJson(res, 403, { error: 'Verified per-user sign-in is required to view your wallet.' });
+          }
+          const subject = req.authContext.accountId;
+          if (!allowAccountRate(subject)) {
+            res.setHeader('Retry-After', '60');
+            return sendJson(res, 429, { error: 'Too many wallet requests.' });
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            wallet: activePaymentService.getWalletSummary(subject),
+          });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/v1/wallets/me/transactions') {
+          if (!(await requireClientAuth(req, res, activeConfig))) return;
+          if (!isPerUserAuth(req)) {
+            return sendJson(res, 403, { error: 'Verified per-user sign-in is required to view wallet transactions.' });
+          }
+          const subject = req.authContext.accountId;
+          if (!allowAccountRate(subject)) {
+            res.setHeader('Retry-After', '60');
+            return sendJson(res, 429, { error: 'Too many wallet requests.' });
+          }
+          const limit = url.searchParams.get('limit') || 50;
+          const offset = url.searchParams.get('offset') || 0;
+          return sendJson(res, 200, {
+            ok: true,
+            transactions: activePaymentService.getWalletLedgerTransactions(subject, { limit, offset }),
+          });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/v1/payments') {
+          if (!allowCheckoutRate(clientIp)) {
+            res.setHeader('Retry-After', '60');
+            return sendJson(res, 429, { error: 'Too many payment requests. Please wait a moment.' });
+          }
+          if (!(await requireClientAuth(req, res, activeConfig))) return;
+          if (!isPerUserAuth(req)) {
+            activePaymentService.recordSecurityEvent({
+              actorSubject: clientIp,
+              actorRole: 'anonymous',
+              action: 'PAYMENT_UNAUTHENTICATED_OR_SHARED_TOKEN',
+              targetType: 'payment',
+              targetId: '',
+              outcome: 'DENIED',
+              ruleCode: 'PER_USER_AUTH_REQUIRED',
+              decision: 'BLOCK',
+            });
+            return sendJson(res, 403, { error: 'Verified per-user sign-in is required to submit a payment.' });
+          }
+          const subject = req.authContext.accountId;
+          if (!allowAccountCheckoutRate(subject)) {
+            res.setHeader('Retry-After', '60');
+            return sendJson(res, 429, { error: 'Too many payment attempts for this account.' });
+          }
+          const body = parseJsonBody(await readBoundedBody(req));
+          const idemKey = String(
+            body?.idempotency_key || body?.idempotencyKey || req.headers['idempotency-key'] || ''
+          ).trim();
+          const result = activePaymentService.processPayment({
+            authenticatedBuyerSubject: subject,
+            suppliedBuyerId: body?.buyer_id ?? body?.buyerId ?? '',
+            merchantId: body?.merchant_id ?? body?.merchantId ?? '',
+            amount: body?.amount,
+            amountCents: body?.amount_cents ?? body?.amountCents,
+            currency: body?.currency || 'USD',
+            paymentMethod: body?.payment_method ?? body?.paymentMethod ?? '',
+            paymentMethodToken: body?.payment_method_token ?? body?.paymentMethodToken ?? '',
+            idempotencyKey: idemKey,
+          });
+          return sendJson(res, result.statusCode, result.body);
+        }
+
+        const payReceiptMatch = /^\/api\/v1\/payments\/([A-Za-z0-9_-]{4,64})\/receipt$/.exec(pathname);
+        if (req.method === 'GET' && payReceiptMatch) {
+          const isAdmin = hasValidAdminToken(req, activeConfig);
+          let requesterSubject = '';
+          if (!isAdmin) {
+            if (!(await requireClientAuth(req, res, activeConfig))) return;
+            if (!isPerUserAuth(req)) return sendJson(res, 403, { error: 'Verified per-user sign-in is required.' });
+            requesterSubject = req.authContext.accountId;
+          }
+          const result = activePaymentService.getPaymentReceipt(payReceiptMatch[1], { requesterSubject, isAdmin });
+          return sendJson(res, result.statusCode, result.body);
+        }
+
+        const payReverseMatch = /^\/api\/v1\/payments\/([A-Za-z0-9_-]{4,64})\/reverse$/.exec(pathname);
+        if (req.method === 'POST' && payReverseMatch) {
+          const isAdmin = hasValidAdminToken(req, activeConfig);
+          let actorSubject = 'admin';
+          if (!isAdmin) {
+            if (!(await requireClientAuth(req, res, activeConfig))) return;
+            if (!isPerUserAuth(req)) return sendJson(res, 403, { error: 'Verified per-user sign-in is required.' });
+            actorSubject = req.authContext.accountId;
+          }
+          const body = parseJsonBody(await readBoundedBody(req));
+          const result = activePaymentService.reversePayment({
+            transactionId: payReverseMatch[1],
+            actorSubject,
+            isAdmin,
+            reason: body?.reason || 'Authorized reversal',
+          });
+          return sendJson(res, result.statusCode, result.body);
+        }
+
+        const payDetailMatch = /^\/api\/v1\/payments\/([A-Za-z0-9_-]{4,64})$/.exec(pathname);
+        if (req.method === 'GET' && payDetailMatch) {
+          const isAdmin = hasValidAdminToken(req, activeConfig);
+          let requesterSubject = '';
+          if (!isAdmin) {
+            if (!(await requireClientAuth(req, res, activeConfig))) return;
+            if (!isPerUserAuth(req)) return sendJson(res, 403, { error: 'Verified per-user sign-in is required.' });
+            requesterSubject = req.authContext.accountId;
+          }
+          const result = activePaymentService.getPayment(payDetailMatch[1], { requesterSubject, isAdmin });
+          return sendJson(res, result.statusCode, result.body);
+        }
       }
 
       // First-party Google Play Billing purchase verification (authoritative server-side check)
@@ -2570,6 +2793,103 @@ export function createRequestHandler({
               code: err.code || 'UPSTREAM_RATE_LIMIT',
               quota: activeQuotaStore.getStatus(subject),
             });
+          }
+          throw err;
+        }
+      }
+
+      // 6d) Neon-AI Intelligence 2.0 Research Engine ($0 no-key default search + optional free keys + real SSE streaming)
+      if (req.method === 'GET' && pathname === '/v1/research/providers') {
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        return sendJson(res, 200, {
+          ok: true,
+          ...services.research.getSearchCatalog(),
+        });
+      }
+
+      if (req.method === 'POST' && (pathname === '/v1/research' || pathname === '/v1/research/stream')) {
+        if (!allowAiRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many research requests. Please wait a minute.', code: 'RATE_LIMITED' });
+        }
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const { value, error } = validateResearchRequest(body);
+        if (error) return sendJson(res, 400, { error });
+
+        const subject = resolveQuotaSubject(req, clientIp, body, activeConfig);
+        if (!allowAccountAiRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many research requests for this account. Please wait a minute.', code: 'RATE_LIMITED' });
+        }
+        const requestId = resolveQuotaRequestId(req, body);
+        const quota = activeQuotaStore.consumeRequest({
+          rawSubject: subject,
+          requestId,
+          module: 'research',
+        });
+        if (!quota.allowed) {
+          if (quota.status?.resetAtIso) {
+            res.setHeader('Retry-After', String(Math.max(1, Math.ceil((Date.parse(quota.status.resetAtIso) - now()) / 1000))));
+          }
+          return sendJson(res, 429, {
+            error: quota.error,
+            code: quota.code,
+            ...quota.status,
+          });
+        }
+
+        const isStream = pathname === '/v1/research/stream';
+        if (isStream) {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          try {
+            const result = await services.research.runResearch(value, {
+              onStage: (evt) => res.write(`event: stage\ndata: ${JSON.stringify(evt)}\n\n`),
+              onSources: (evt) => res.write(`event: sources\ndata: ${JSON.stringify(evt)}\n\n`),
+              onDelta: (evt) => res.write(`event: delta\ndata: ${JSON.stringify(evt)}\n\n`),
+              onConsensus: (evt) => res.write(`event: consensus\ndata: ${JSON.stringify(evt)}\n\n`),
+            });
+            if (quota.charged) {
+              activeQuotaStore.commitRequest({ rawSubject: subject, requestId });
+            }
+            res.write(
+              `event: done\ndata: ${JSON.stringify({
+                ...result,
+                quota: activeQuotaStore.getStatus(subject),
+              })}\n\n`
+            );
+            res.end();
+            return;
+          } catch (err) {
+            if (quota.charged) {
+              activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+            }
+            res.write(
+              `event: error\ndata: ${JSON.stringify({
+                code: err?.code || 'RESEARCH_ERROR',
+                error: redactSecrets(err?.message || 'Research stream failed.'),
+                quota: activeQuotaStore.getStatus(subject),
+              })}\n\n`
+            );
+            res.end();
+            return;
+          }
+        }
+
+        try {
+          const result = await services.research.runResearch(value);
+          if (quota.charged) {
+            activeQuotaStore.commitRequest({ rawSubject: subject, requestId });
+          }
+          return sendJson(res, 200, {
+            ...result,
+            quota: activeQuotaStore.getStatus(subject),
+          });
+        } catch (err) {
+          if (quota.charged) {
+            activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
           }
           throw err;
         }

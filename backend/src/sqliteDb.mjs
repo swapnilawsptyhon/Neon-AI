@@ -101,6 +101,148 @@ CREATE TABLE IF NOT EXISTS wallet_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS merchants (
+  merchant_id TEXT PRIMARY KEY,
+  owner_subject_key TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'SUSPENDED', 'CLOSED')),
+  currency TEXT NOT NULL DEFAULT 'USD',
+  max_single_payment_cents INTEGER NOT NULL DEFAULT 100000 CHECK (max_single_payment_cents > 0),
+  wallet_subject_key TEXT NOT NULL UNIQUE REFERENCES wallet_accounts(subject_key),
+  created_at_iso TEXT NOT NULL,
+  updated_at_iso TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_merchants_owner ON merchants(owner_subject_key);
+
+CREATE TABLE IF NOT EXISTS payments (
+  transaction_id TEXT PRIMARY KEY,
+  idempotency_key TEXT NOT NULL,
+  buyer_subject_key TEXT NOT NULL REFERENCES wallet_accounts(subject_key),
+  merchant_id TEXT NOT NULL REFERENCES merchants(merchant_id),
+  payment_method TEXT NOT NULL CHECK (payment_method IN ('INTERNAL_WALLET', 'EXTERNAL_TOKEN')),
+  token_hash TEXT NOT NULL DEFAULT '',
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  currency TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('PENDING', 'PROCESSING', 'APPROVED', 'DECLINED', 'FAILED', 'REVERSED')),
+  response_code TEXT NOT NULL DEFAULT '',
+  decline_reason TEXT NOT NULL DEFAULT '',
+  safe_message TEXT NOT NULL DEFAULT '',
+  ledger_tx_id TEXT UNIQUE,
+  receipt_id TEXT UNIQUE,
+  reversed_by_tx_id TEXT,
+  created_at_iso TEXT NOT NULL,
+  updated_at_iso TEXT NOT NULL,
+  UNIQUE (buyer_subject_key, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_payments_buyer ON payments(buyer_subject_key, created_at_iso DESC);
+CREATE INDEX IF NOT EXISTS idx_payments_merchant ON payments(merchant_id, created_at_iso DESC);
+CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(status, created_at_iso DESC);
+
+CREATE TABLE IF NOT EXISTS idempotency_records (
+  scope_key TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  request_fingerprint TEXT NOT NULL,
+  transaction_id TEXT NOT NULL REFERENCES payments(transaction_id),
+  status_code INTEGER NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at_iso TEXT NOT NULL,
+  expires_at_iso TEXT NOT NULL,
+  PRIMARY KEY (scope_key, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS ledger_transactions (
+  ledger_tx_id TEXT PRIMARY KEY,
+  reference_type TEXT NOT NULL CHECK (reference_type IN ('PAYMENT', 'REVERSAL', 'ADJUSTMENT')),
+  reference_id TEXT NOT NULL,
+  currency TEXT NOT NULL,
+  total_amount_cents INTEGER NOT NULL CHECK (total_amount_cents > 0),
+  created_at_iso TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_tx_ref ON ledger_transactions(reference_type, reference_id);
+
+CREATE TABLE IF NOT EXISTS ledger_entries (
+  entry_id TEXT PRIMARY KEY,
+  ledger_tx_id TEXT NOT NULL REFERENCES ledger_transactions(ledger_tx_id),
+  account_subject_key TEXT NOT NULL REFERENCES wallet_accounts(subject_key),
+  direction TEXT NOT NULL CHECK (direction IN ('DEBIT', 'CREDIT')),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  currency TEXT NOT NULL,
+  balance_after_cents INTEGER NOT NULL,
+  created_at_iso TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_entries_tx ON ledger_entries(ledger_tx_id);
+CREATE INDEX IF NOT EXISTS idx_ledger_entries_acct ON ledger_entries(account_subject_key, created_at_iso DESC);
+
+CREATE TRIGGER IF NOT EXISTS trg_ledger_entries_no_update
+BEFORE UPDATE ON ledger_entries
+BEGIN
+  SELECT RAISE(ABORT, 'ledger_entries is immutable; use a reversal transaction');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_ledger_entries_no_delete
+BEFORE DELETE ON ledger_entries
+BEGIN
+  SELECT RAISE(ABORT, 'ledger_entries is immutable; historical entries cannot be deleted');
+END;
+
+CREATE TABLE IF NOT EXISTS payment_receipts (
+  receipt_id TEXT PRIMARY KEY,
+  transaction_id TEXT NOT NULL UNIQUE REFERENCES payments(transaction_id),
+  status TEXT NOT NULL,
+  approval_code TEXT NOT NULL,
+  buyer_subject_key TEXT NOT NULL,
+  merchant_id TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  currency TEXT NOT NULL,
+  receipt_sig TEXT NOT NULL,
+  safe_message TEXT NOT NULL,
+  issued_at_iso TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS risk_events (
+  event_id TEXT PRIMARY KEY,
+  subject_key TEXT NOT NULL,
+  transaction_id TEXT NOT NULL DEFAULT '',
+  rule_code TEXT NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('ALLOW', 'FLAG', 'BLOCK')),
+  metadata_json TEXT NOT NULL,
+  created_at_iso TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_risk_events_subject ON risk_events(subject_key, created_at_iso DESC);
+
+CREATE TABLE IF NOT EXISTS payment_provider_events (
+  provider_event_id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  signature_verified INTEGER NOT NULL CHECK (signature_verified IN (0, 1)),
+  processed_at_iso TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  audit_id TEXT PRIMARY KEY,
+  actor_subject TEXT NOT NULL,
+  actor_role TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  detail_json TEXT NOT NULL,
+  created_at_iso TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_target ON audit_logs(target_type, target_id, created_at_iso DESC);
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_update
+BEFORE UPDATE ON audit_logs
+BEGIN
+  SELECT RAISE(ABORT, 'audit_logs is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_delete
+BEFORE DELETE ON audit_logs
+BEGIN
+  SELECT RAISE(ABORT, 'audit_logs is immutable');
+END;
 `;
 
 /**
@@ -136,6 +278,18 @@ export function openSqliteDb({ persistDir = '', filename = 'neon-ai.db' } = {}) 
   db.exec('PRAGMA busy_timeout = 5000;');
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA_SQL);
+
+  // Additive migration for wallet_accounts status, daily limit, and owner_type
+  const walletCols = new Set(db.prepare('PRAGMA table_info(wallet_accounts);').all().map((c) => c?.name));
+  if (!walletCols.has('status')) {
+    db.exec("ALTER TABLE wallet_accounts ADD COLUMN status TEXT NOT NULL DEFAULT 'ACTIVE';");
+  }
+  if (!walletCols.has('daily_limit_cents')) {
+    db.exec('ALTER TABLE wallet_accounts ADD COLUMN daily_limit_cents INTEGER NOT NULL DEFAULT 250000;');
+  }
+  if (!walletCols.has('owner_type')) {
+    db.exec("ALTER TABLE wallet_accounts ADD COLUMN owner_type TEXT NOT NULL DEFAULT 'BUYER';");
+  }
 
   // Idempotent migration: rebuild pre-existing `orders` table if it still contains legacy `stripe_session_id`.
   const orderCols = db.prepare('PRAGMA table_info(orders);').all();

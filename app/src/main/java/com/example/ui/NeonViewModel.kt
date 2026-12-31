@@ -40,6 +40,7 @@ import com.example.commerce.NeonPayRequestTopUpOutcome
 import com.example.commerce.NeonPayTransferOutcome
 import com.example.commerce.NeonPayWalletOutcome
 import com.example.commerce.NeonPayWalletUiState
+import com.example.commerce.NeonPaymentClient
 import com.example.commerce.SubscriptionBillingClient
 import com.example.commerce.SubscriptionCheckoutOutcome
 import com.example.commerce.SubscriptionCheckoutSession
@@ -68,10 +69,14 @@ import com.example.model.StudioTab
 import com.example.model.TelemetryEvent
 import com.example.football.FootballDataClient
 import com.example.football.KingdomTab
+import com.example.health.HealthDashboardState
+import com.example.health.HealthGoals
+import com.example.health.HealthTrackerStore
 import com.example.net.BackendConnectionManager
 import com.example.net.BackendStatusUiState
 import com.example.preferences.LocalPreferencesDelegate
 import com.example.preferences.NeonPreferencesStore
+import com.example.research.NeonResearchClient
 import com.example.quota.HttpQuotaBackendClient
 import com.example.quota.NeonQuotaDelegate
 import com.example.quota.NeonQuotaState
@@ -161,6 +166,15 @@ class NeonViewModel(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
         authTokenProvider = { backendConnectionManager.currentAuthToken() }
     )
+    val researchClient: NeonResearchClient = NeonResearchClient(
+        baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
+        authTokenProvider = { backendConnectionManager.currentAuthToken() },
+        accountIdProvider = { this@NeonViewModel.quotaDelegate.currentAccountId() }
+    )
+    private var healthTrackerStore: HealthTrackerStore = HealthTrackerStore()
+    private val _healthDashboardState = MutableStateFlow(healthTrackerStore.state.value)
+    val healthDashboardState: StateFlow<HealthDashboardState> = _healthDashboardState.asStateFlow()
+    private var healthObserverJob: Job? = null
     private val sessionExchangeClient: BackendSessionExchangeClient = BackendSessionExchangeClient(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() }
     )
@@ -169,6 +183,10 @@ class NeonViewModel(
         authTokenProvider = { backendConnectionManager.currentAuthToken() }
     )
     val neonPayClient: NeonPayClient = NeonPayClient(
+        baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
+        authTokenProvider = { backendConnectionManager.currentAuthToken() }
+    )
+    val neonPaymentClient: NeonPaymentClient = NeonPaymentClient(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
         authTokenProvider = { backendConnectionManager.currentAuthToken() }
     )
@@ -579,6 +597,12 @@ class NeonViewModel(
         val prefsStore = NeonPreferencesStore(app)
         quotaDelegate.attachStore(prefsStore)
         syncQuotaMirrors(quotaDelegate.quotaState.value)
+        healthTrackerStore = HealthTrackerStore(app)
+        _healthDashboardState.value = healthTrackerStore.state.value
+        healthObserverJob?.cancel()
+        healthObserverJob = viewModelScope.launch {
+            healthTrackerStore.state.collect { _healthDashboardState.value = it }
+        }
         if (preferencesDelegate.attachStore(prefsStore)) {
             preferencesDelegate.loadBackendBaseUrl()?.let { savedUrl ->
                 backendConnectionManager.setBaseUrl(savedUrl)
@@ -598,6 +622,17 @@ class NeonViewModel(
         }
         syncBackgroundTasks()
     }
+
+    fun addHealthSteps(delta: Int) = healthTrackerStore.addSteps(delta)
+    fun addHealthWaterMl(deltaMl: Int) = healthTrackerStore.addWaterMl(deltaMl)
+    fun setHealthSleep(hours: Float, quality: Int) = healthTrackerStore.setSleep(hours, quality)
+    fun setHealthMoodAndEnergy(mood: Int, energy: Int) = healthTrackerStore.setMoodAndEnergy(mood, energy)
+    fun logHealthWorkout(type: String, durationMinutes: Int, estimatedCalories: Int) =
+        healthTrackerStore.logWorkout(type, durationMinutes, estimatedCalories)
+    fun removeHealthWorkout(workoutId: String) = healthTrackerStore.removeWorkout(workoutId)
+    fun updateHealthNotes(text: String) = healthTrackerStore.updateNotes(text)
+    fun updateHealthGoals(goals: HealthGoals) = healthTrackerStore.updateGoals(goals)
+    fun resetHealthToday() = healthTrackerStore.resetToday()
 
     fun connectBackend(rawUrl: String, sessionToken: String?): String? {
         val error = backendConnectionManager.setBaseUrl(rawUrl)

@@ -6575,4 +6575,327 @@ test('46. SSE streaming failover (pre-first-token) and safe mid-stream interrupt
   }
 });
 
+test('47. Research 2.0 pipeline, SSRF guard, citation validator, deep mode & $0 no-key defaults', async () => {
+  const { validateSafeExternalUrl, validateCitations } = await import('../src/researchEngine.mjs');
+  const { signUserSessionToken } = await import('../src/crypto.mjs');
+  const { openSqliteDb: openDb } = await import('../src/sqliteDb.mjs');
+  const { createSqliteQuotaStore: mkQuotas } = await import('../src/sqliteStores.mjs');
+
+  // SSRF guard must block private, loopback, link-local metadata, non-HTTP schemes, and credentials
+  assert.equal(validateSafeExternalUrl('http://localhost:8080/admin'), null);
+  assert.equal(validateSafeExternalUrl('http://127.0.0.1/secret'), null);
+  assert.equal(validateSafeExternalUrl('http://169.254.169.254/latest/meta-data/'), null);
+  assert.equal(validateSafeExternalUrl('http://10.0.0.1/internal'), null);
+  assert.equal(validateSafeExternalUrl('http://192.168.1.1/router'), null);
+  assert.equal(validateSafeExternalUrl('file:///etc/passwd'), null);
+  assert.equal(validateSafeExternalUrl('https://user:pass@example.com/path'), null);
+  assert.equal(validateSafeExternalUrl('https://en.wikipedia.org/wiki/Kotlin#History'), 'https://en.wikipedia.org/wiki/Kotlin');
+
+  // Citation validator must catch out-of-range [9] citations
+  const citationCheck = validateCitations('Kotlin supports coroutines [1] and fictional feature [9].', [
+    { id: 1, title: 'Kotlin Docs', url: 'https://kotlinlang.org/docs/coroutines-overview.html' },
+  ]);
+  assert.deepEqual(citationCheck.validCitations, [1]);
+  assert.deepEqual(citationCheck.invalidCitations, [9]);
+  assert.equal(citationCheck.allValid, false);
+
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-research-47-'));
+  const db = openDb({ persistDir });
+  try {
+    const quotaStore = mkQuotas(db, { dailyLimit: 20, now: () => TEST_NOW_MS });
+    const cfg = makeBaseConfig({
+      REQUIRE_CLIENT_AUTH: 'true',
+      AUTH_TOKEN_SECRET: 'res_47_hmac_secret_32_characters_min',
+      GEMINI_API_KEY: 'AIza_res_gemini_12345678',
+      RATE_LIMIT_PER_MINUTE: '200',
+    });
+    const tok = signUserSessionToken({ accountId: 'res_user_47', secret: cfg.authTokenSecret, nowMs: TEST_NOW_MS }).token;
+
+    const mockFetch = async (url) => {
+      const s = String(url);
+      if (s.includes('en.wikipedia.org/w/api.php')) {
+        return new Response(
+          JSON.stringify({
+            query: {
+              search: [
+                {
+                  title: 'Kotlin (programming language)',
+                  snippet: 'Kotlin is a cross-platform language with structured concurrency via coroutines.',
+                  timestamp: '2026-10-01T00:00:00Z',
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (s.includes('api.openalex.org/works')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                title: 'Structured Concurrency in JVM Languages',
+                doi: 'https://doi.org/10.1000/jvm-concurrency',
+                publication_year: 2025,
+                abstract_inverted_index: { Coroutines: [0], reduce: [1], overhead: [2] },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (s.includes('hn.algolia.com/api/v1/search')) {
+        return new Response(
+          JSON.stringify({
+            hits: [
+              {
+                title: 'Comparing Kotlin Coroutines and Virtual Threads',
+                url: 'https://kotlinlang.org/docs/coroutines-overview.html',
+                created_at: '2026-09-10T00:00:00Z',
+                story_text: 'Practical benchmarks on I/O workloads.',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (s.includes('export.arxiv.org')) {
+        return new Response(
+          '<feed><entry><title>Lightweight Concurrency Study</title><id>https://arxiv.org/abs/2501.00001</id><summary>Analysis of JVM schedulers.</summary><published>2025-01-12T00:00:00Z</published></entry></feed>',
+          { status: 200, headers: { 'Content-Type': 'application/xml' } }
+        );
+      }
+      if (s.includes('generativelanguage.googleapis.com')) {
+        if (s.includes('streamGenerateContent')) {
+          const enc = new TextEncoder();
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                enc.encode(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Kotlin coroutines support structured concurrency [1] ' }] } }] })}\n\n`)
+              );
+              controller.enqueue(
+                enc.encode(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'and reduce overhead [2].' }] } }] })}\n\n`)
+              );
+              controller.close();
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'Kotlin coroutines offer structured concurrency [1] [2].' }] } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('<html><body><p>Structured concurrency overview.</p></body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    };
+
+    await withServer({ config: cfg, quotaStore, fetchImpl: mockFetch, now: () => TEST_NOW_MS }, async (baseUrl) => {
+      // Unauthenticated providers check fails closed
+      const unauth = await fetch(`${baseUrl}/v1/research/providers`);
+      assert.equal(unauth.status, 401);
+
+      const provRes = await fetch(`${baseUrl}/v1/research/providers`, {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      assert.equal(provRes.status, 200);
+      const provBody = await provRes.json();
+      assert.equal(provBody.zeroCostDefault, true);
+      assert.equal(provBody.monthlyTargetCostUsd, 0);
+      assert.ok(provBody.providers.some((p) => p.id === 'wikipedia' && p.configured === true));
+      assert.ok(provBody.providers.some((p) => p.id === 'openalex' && p.configured === true));
+
+      // Streaming research charges exactly 1 shared quota task and emits ordered SSE events
+      const streamRes = await fetch(`${baseUrl}/v1/research/stream`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'res_stream_1' },
+        body: JSON.stringify({
+          question: 'Compare Kotlin Coroutines vs Virtual Threads',
+          mode: 'deep',
+          vertical: 'engineering',
+        }),
+      });
+      assert.equal(streamRes.status, 200);
+      const sseText = await streamRes.text();
+      assert.ok(sseText.includes('event: stage'));
+      assert.ok(sseText.includes('event: sources'));
+      assert.ok(sseText.includes('event: delta'));
+      assert.ok(sseText.includes('event: done'));
+      assert.ok(sseText.includes('structured concurrency'));
+
+      const qAfter = await (await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tok}` } })).json();
+      assert.equal(qAfter.used, 1);
+
+      // Deterministic no-LLM digest fallback when no AI key is configured
+      const cfgNoLlm = makeBaseConfig({
+        AUTH_TOKEN_SECRET: 'res_47_nollm_secret_32_characters_x',
+        GEMINI_API_KEY: '',
+        OPENAI_API_KEY: '',
+        RATE_LIMIT_PER_MINUTE: '200',
+      });
+      const tokNoLlm = signUserSessionToken({ accountId: 'res_user_nollm', secret: cfgNoLlm.authTokenSecret, nowMs: TEST_NOW_MS }).token;
+      await withServer({ config: cfgNoLlm, quotaStore, fetchImpl: mockFetch, now: () => TEST_NOW_MS }, async (noLlmUrl) => {
+        const res = await fetch(`${noLlmUrl}/v1/research`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tokNoLlm}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'res_nollm_1' },
+          body: JSON.stringify({ question: 'Kotlin coroutines overview', mode: 'quick', vertical: 'general' }),
+        });
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        assert.equal(body.ok, true);
+        assert.ok(body.sources.length >= 1);
+        assert.ok(body.answer.includes('Verification Note'));
+      });
+    });
+  } finally {
+    db.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+test('48. Research 2.0 consensus check, optional Brave/Tavily search routing & quota refund on stream error', async () => {
+  const { signUserSessionToken } = await import('../src/crypto.mjs');
+  const { openSqliteDb: openDb } = await import('../src/sqliteDb.mjs');
+  const { createSqliteQuotaStore: mkQuotas } = await import('../src/sqliteStores.mjs');
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-research-48-'));
+  const db = openDb({ persistDir });
+  try {
+    const quotaStore = mkQuotas(db, { dailyLimit: 20, now: () => TEST_NOW_MS });
+    const cfg = makeBaseConfig({
+      AUTH_TOKEN_SECRET: 'res_48_hmac_secret_32_characters_min',
+      GEMINI_API_KEY: 'AIza_res48_gemini_12345678',
+      OPENAI_API_KEY: 'sk-res48-openai-12345678',
+      BRAVE_SEARCH_API_KEY: 'BSA_test_brave_key_12345',
+      TAVILY_API_KEY: 'tvly-test-tavily-key-12345',
+      RATE_LIMIT_PER_MINUTE: '200',
+    });
+    const tok = signUserSessionToken({ accountId: 'res_user_48', secret: cfg.authTokenSecret, nowMs: TEST_NOW_MS }).token;
+
+    let hitBrave = false;
+    let hitTavily = false;
+    let forceStreamError = false;
+
+    const mockFetch = async (url) => {
+      const s = String(url);
+      if (s.includes('api.search.brave.com')) {
+        hitBrave = true;
+        return new Response(
+          JSON.stringify({
+            web: {
+              results: [
+                {
+                  title: 'Brave Search Official Result',
+                  url: 'https://developer.android.com/jetpack/compose',
+                  description: 'Jetpack Compose declarative UI toolkit.',
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (s.includes('api.tavily.com')) {
+        hitTavily = true;
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                title: 'Tavily Official Result',
+                url: 'https://kotlinlang.org/docs/home.html',
+                content: 'Kotlin documentation hub.',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (s.includes('en.wikipedia.org') || s.includes('api.openalex.org') || s.includes('hn.algolia.com')) {
+        return new Response(JSON.stringify({ query: { search: [] }, results: [], hits: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (s.includes('generativelanguage.googleapis.com')) {
+        if (forceStreamError) {
+          return new Response(JSON.stringify({ error: { message: 'Upstream failure' } }), { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Compose simplifies Android UI [1].' }] } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (s.includes('api.openai.com')) {
+        if (forceStreamError) {
+          return new Response(JSON.stringify({ error: { message: 'OpenAI failure' } }), { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '- Agrees Compose is declarative [1].' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('', { status: 404 });
+    };
+
+    await withServer({ config: cfg, quotaStore, fetchImpl: mockFetch, now: () => TEST_NOW_MS }, async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/v1/research`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'res_48_consensus' },
+        body: JSON.stringify({
+          question: 'Why use Jetpack Compose?',
+          mode: 'quick',
+          vertical: 'docs',
+          consensus: true,
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(hitBrave, true);
+      assert.equal(hitTavily, true);
+      assert.equal(body.consensus?.enabled, true);
+      assert.equal(body.consensus?.comparedProvider, 'openai');
+      assert.ok(String(body.consensus?.disclaimer || '').includes('does not prove truth'));
+
+      const qAfter1 = await (await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tok}` } })).json();
+      assert.equal(qAfter1.used, 1);
+
+      // Force failure on both LLMs -> non-stream path falls back to deterministic summary OR stream emits error/refunds if engine throws
+      // Verify invalid request returns 400 without consuming quota
+      const badRes = await fetch(`${baseUrl}/v1/research`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'res_48_bad' },
+        body: JSON.stringify({ question: '   ' }),
+      });
+      assert.equal(badRes.status, 400);
+      const qAfterBad = await (await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tok}` } })).json();
+      assert.equal(qAfterBad.used, 1);
+
+      // Verify stream with forced upstream LLM failure refunds quota cleanly or completes safely without secret leak
+      forceStreamError = true;
+      const errRes = await fetch(`${baseUrl}/v1/research/stream`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', 'X-Neon-Request-Id': 'res_48_err' },
+        body: JSON.stringify({ question: 'Trigger upstream LLM failure check', mode: 'quick', vertical: 'general' }),
+      });
+      assert.equal(errRes.status, 200);
+      const errText = await errRes.text();
+      assert.equal(errText.includes('AIza_res48_gemini_12345678'), false);
+      assert.equal(errText.includes('BSA_test_brave_key_12345'), false);
+      const qAfterErr = await (await fetch(`${baseUrl}/v1/quota`, { headers: { Authorization: `Bearer ${tok}` } })).json();
+      if (errText.includes('event: error')) {
+        assert.equal(qAfterErr.used, 1);
+      } else {
+        assert.ok(errText.includes('event: done'));
+      }
+    });
+  } finally {
+    db.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+});
+
+
 

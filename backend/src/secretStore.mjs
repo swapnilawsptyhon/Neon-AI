@@ -57,6 +57,10 @@ export const SECRET_DEFINITIONS = Object.freeze([
   { key: 'AI_FALLBACK_ENABLED', label: 'Automatic Sequential Fallback (true/false)', group: '6-Provider AI Router & Council', isSecret: false, placeholder: 'true' },
   { key: 'FOOTBALL_DATA_API_KEY', label: 'Football Data API Key (football-data.org)', group: 'Football Data API', isSecret: true, placeholder: 'Free or paid v4 X-Auth-Token' },
   { key: 'FOOTBALL_DATA_API_BASE_URL', label: 'Football Data Base URL', group: 'Football Data API', isSecret: false, placeholder: 'https://api.football-data.org/v4' },
+  { key: 'BRAVE_SEARCH_API_KEY', label: 'Brave Search API Key (Optional Free Tier)', group: 'Research 2.0 ($0 Search)', isSecret: true, placeholder: 'BSA... (optional; no-key search works by default)' },
+  { key: 'TAVILY_API_KEY', label: 'Tavily API Key (Optional Free Tier)', group: 'Research 2.0 ($0 Search)', isSecret: true, placeholder: 'tvly-... (optional)' },
+  { key: 'EXA_API_KEY', label: 'Exa API Key (Optional Free Tier)', group: 'Research 2.0 ($0 Search)', isSecret: true, placeholder: 'Optional free-tier Exa key' },
+  { key: 'SEARXNG_BASE_URL', label: 'Self-Hosted SearXNG Base URL (Optional $0)', group: 'Research 2.0 ($0 Search)', isSecret: false, placeholder: 'https://searx.yourdomain.com' },
 ]);
 
 const ALLOWED_KEYS = new Set(SECRET_DEFINITIONS.map((d) => d.key));

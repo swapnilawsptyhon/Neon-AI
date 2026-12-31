@@ -93,6 +93,7 @@ fun CardsWalletScreen(
     onTransferNeonPayCredits: (String, Int, String) -> Unit = { _, _, _ -> },
     onLaunchGooglePlayCreditPack: (String) -> Unit = {},
     onOpenAccountSettings: () -> Unit = {},
+    paymentClient: com.example.commerce.NeonPaymentClient? = null,
     modifier: Modifier = Modifier
 ) {
     var cardholderName by remember { mutableStateOf("") }
@@ -541,6 +542,19 @@ fun CardsWalletScreen(
                             }
                         }
                     }
+                }
+            }
+
+            if (paymentClient != null) {
+                item(key = "sandbox_merchant_checkout") {
+                    MerchantCheckoutCard(
+                        paymentClient = paymentClient,
+                        hasBackendSession = hasBackendSession,
+                        onPaymentCompleted = { msg ->
+                            onRefreshNeonPayWallet()
+                            onCardAddedFeedback(msg)
+                        }
+                    )
                 }
             }
 

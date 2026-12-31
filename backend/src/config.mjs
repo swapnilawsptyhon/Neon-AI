@@ -133,6 +133,13 @@ export function loadConfig(env = process.env) {
         'https://raw.githubusercontent.com/openfootball/football.json/master'
       ),
     }),
+    search: Object.freeze({
+      braveApiKey: String(env.BRAVE_SEARCH_API_KEY || '').trim(),
+      tavilyApiKey: String(env.TAVILY_API_KEY || '').trim(),
+      exaApiKey: String(env.EXA_API_KEY || '').trim(),
+      searxngBaseUrl: normalizeOptionalHttpsOrLocalBase(env.SEARXNG_BASE_URL || ''),
+      timeoutMs: parsePositiveInt(env.SEARCH_TIMEOUT_MS, 8_000, 1_000, 30_000),
+    }),
   });
 }
 
