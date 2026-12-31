@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Neon AI — Cross-Device Studio</title>
+  <meta name="description" content="Neon AI responsive web app for MacBook, Windows, Chromebook, Linux, iPad, iPhone, and Android browsers." />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="theme-color" content="#0A0C10" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#F4F6FC" media="(prefers-color-scheme: light)" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Neon AI" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/icons/neon-icon.svg" />
+  <link rel="apple-touch-icon" href="/icons/neon-icon.svg" />
+  <link rel="stylesheet" href="/app/app.css" />
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
+
+  <div id="offline-banner" class="offline-banner" role="status" aria-live="polite" hidden>
+    Offline mode — showing app shell. Reconnect to reach the Neon AI backend.
+  </div>
+
+  <div class="app-shell">
+    <!-- Persistent Desktop Sidebar (MacBook / Windows / Chromebook / Linux) & Tablet Rail -->
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="brand-row">
+        <img src="/icons/neon-icon.svg" alt="" class="brand-logo" width="32" height="32" />
+        <div class="brand-meta">
+          <span class="brand-title">Neon AI</span>
+          <span class="brand-subtitle">Universal Studio</span>
+        </div>
+      </div>
+
+      <button type="button" id="cmd-palette-trigger" class="cmd-trigger" aria-label="Open command palette">
+        <span class="cmd-trigger-label">Quick jump</span>
+        <kbd class="kbd-hint" id="cmd-shortcut-label">Ctrl K</kbd>
+      </button>
+
+      <nav class="nav-list" id="sidebar-nav" aria-label="Workspace modules"></nav>
+
+      <div class="sidebar-footer">
+        <div class="quota-card" id="sidebar-quota-card" aria-live="polite">
+          <div class="quota-card-top">
+            <span class="quota-label">Backend</span>
+            <span class="status-pill" id="sidebar-status-pill">Checking…</span>
+          </div>
+          <div class="quota-detail" id="sidebar-quota-detail">Connecting to Neon AI API</div>
+        </div>
+
+        <div class="sidebar-actions">
+          <button type="button" id="theme-cycle-btn" class="icon-pill-btn" aria-label="Cycle theme (Auto, Dark, Light)">
+            <span id="theme-label">Theme: Auto</span>
+          </button>
+          <button type="button" id="account-open-btn" class="icon-pill-btn primary-tint" aria-label="Open account and connection settings">
+            <span id="account-label">Account</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <img src="/icons/neon-icon.svg" alt="" class="brand-logo topbar-mobile-logo" width="28" height="28" />
+          <div class="topbar-title-group">
+            <h1 id="view-title" class="view-title">Studio</h1>
+            <p id="view-subtitle" class="view-subtitle">Smart AI Studio &bull; Streaming chat &amp; attachments</p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span class="badge-pill desktop-only" id="device-hint-pill">Web App</span>
+          <button type="button" id="install-pwa-btn" class="btn-secondary" hidden>Install App</button>
+          <button type="button" id="topbar-cmd-btn" class="btn-icon" aria-label="Search or jump to module (Command K)" title="Command Palette">⌘</button>
+          <button type="button" id="topbar-theme-btn" class="btn-icon mobile-tablet-only" aria-label="Switch theme">◐</button>
+          <button type="button" id="topbar-account-btn" class="btn-secondary" aria-label="Account and backend connection">Sign in</button>
+        </div>
+      </header>
+
+      <main id="main-content" class="main-content" tabindex="-1">
+        <!-- View containers toggled cleanly by app.js -->
+        <section id="view-chat" class="view-panel active" aria-labelledby="view-title"></section>
+        <section id="view-research" class="view-panel" aria-labelledby="view-title" hidden></section>
+        <section id="view-council" class="view-panel" aria-labelledby="view-title" hidden></section>
+        <section id="view-flights" class="view-panel" aria-labelledby="view-title" hidden></section>
+        <section id="view-football" class="view-panel" aria-labelledby="view-title" hidden></section>
+        <section id="view-wallet" class="view-panel" aria-labelledby="view-title" hidden></section>
+        <section id="view-lab" class="view-panel" aria-labelledby="view-title" hidden></section>
+        <section id="view-engine" class="view-panel" aria-labelledby="view-title" hidden></section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Bottom Tab Bar (iPhone / Android / Small Mobile < 600px) -->
+  <nav class="bottom-nav" id="bottom-nav" aria-label="Mobile navigation"></nav>
+
+  <!-- Command Palette Dialog (Cmd+K / Ctrl+K) -->
+  <div id="cmd-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="cmd-modal-title" hidden>
+    <div class="modal-card cmd-card">
+      <div class="modal-header">
+        <h2 id="cmd-modal-title" class="modal-title">Quick Jump</h2>
+        <button type="button" id="cmd-close-btn" class="btn-icon" aria-label="Close command palette">✕</button>
+      </div>
+      <label class="sr-only" for="cmd-search-input">Search modules and actions</label>
+      <input type="search" id="cmd-search-input" class="field-input" placeholder="Type a module, shortcut, or action…" autocomplete="off" />
+      <ul id="cmd-results" class="cmd-results" role="listbox" aria-label="Commands"></ul>
+    </div>
+  </div>
+
+  <!-- Account & Backend Connection Dialog -->
+  <div id="account-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="account-modal-title" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="account-modal-title" class="modal-title">Account &amp; Connection</h2>
+        <button type="button" id="account-close-btn" class="btn-icon" aria-label="Close account settings">✕</button>
+      </div>
+      <div id="account-modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Payment Confirmation Dialog -->
+  <div id="confirm-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="confirm-modal-title" class="modal-title">Confirm Action</h2>
+        <button type="button" id="confirm-close-btn" class="btn-icon" aria-label="Cancel">✕</button>
+      </div>
+      <p id="confirm-modal-text" class="modal-copy"></p>
+      <div class="modal-actions">
+        <button type="button" id="confirm-cancel-btn" class="btn-secondary">Cancel</button>
+        <button type="button" id="confirm-ok-btn" class="btn-primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="/app/app.js"></script>
+</body>
+</html>

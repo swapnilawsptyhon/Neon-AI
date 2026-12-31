@@ -1,0 +1,26 @@
+{
+  "name": "Neon AI",
+  "short_name": "Neon AI",
+  "description": "Cross-device AI studio, Research 2.0, AI Council, Flights, Football Kingdom, and Neon Pay wallet.",
+  "start_url": "/app",
+  "scope": "/app",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0A0C10",
+  "theme_color": "#0A0C10",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    {
+      "src": "/icons/neon-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/neon-icon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

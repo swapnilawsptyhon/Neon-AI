@@ -11,16 +11,28 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CreditCard
@@ -43,7 +55,9 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -52,12 +66,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -377,15 +400,50 @@ fun NeonAiApp(
         LocalOpenMuseHub provides { isMuseOpen = true }
     ) {
     NeonAuroraBackground {
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val useRail = maxWidth >= 600.dp
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .onPreviewKeyEvent { keyEvent ->
+                    if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    if (keyEvent.key == Key.Escape) {
+                        when {
+                            activeWebTarget != null -> { activeWebTarget = null; true }
+                            isMuseOpen -> { isMuseOpen = false; true }
+                            isFootballKingdomOpen -> { isFootballKingdomOpen = false; true }
+                            isControlsHubOpen -> { isControlsHubOpen = false; true }
+                            isHealthTrackerOpen -> { isHealthTrackerOpen = false; true }
+                            isResearchStudioOpen -> { isResearchStudioOpen = false; true }
+                            else -> false
+                        }
+                    } else if (keyEvent.isCtrlPressed || keyEvent.isMetaPressed) {
+                        when (keyEvent.key) {
+                            Key.One -> { viewModel.selectTab(StudioTab.STUDIO); true }
+                            Key.Two -> { viewModel.selectTab(StudioTab.SHOP); true }
+                            Key.Three -> { viewModel.selectTab(StudioTab.CARDS); true }
+                            Key.Four -> { viewModel.selectTab(StudioTab.LAB); true }
+                            Key.Five -> { viewModel.selectTab(StudioTab.ENGINE); true }
+                            Key.K -> {
+                                controlsInitialSection = ControlsSection.PLANNER
+                                isControlsHubOpen = true
+                                true
+                            }
+                            else -> false
+                        }
+                    } else {
+                        false
+                    }
+                }
+        ) {
+            val useExpandedSidebar = maxWidth >= 840.dp
+            val useRail = maxWidth >= 600.dp && !useExpandedSidebar
 
             Scaffold(
                 containerColor = Color.Transparent,
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 bottomBar = {
-                    if (!useRail) {
+                    if (!useRail && !useExpandedSidebar) {
                         NavigationBar(
                             containerColor = palette.surface.copy(alpha = 0.96f),
                             tonalElevation = 0.dp,
@@ -430,10 +488,70 @@ fun NeonAiApp(
                         .fillMaxSize()
                         .padding(innerPadding)
                 ) {
-                    if (useRail) {
+                    if (useExpandedSidebar) {
+                        Surface(
+                            color = palette.surface.copy(alpha = 0.96f),
+                            border = BorderStroke(1.dp, palette.outline.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .width(220.dp)
+                                .fillMaxHeight()
+                                .testTag("expanded_sidebar_nav")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .statusBarsPadding()
+                                    .windowInsetsPadding(WindowInsets.navigationBars)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = 12.dp, vertical = 16.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.brand_title),
+                                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = palette.textPrimary,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                studioDestinations.forEach { dest ->
+                                    val selected = selectedTab == dest.tab
+                                    val label = stringResource(dest.labelRes)
+                                    Surface(
+                                        onClick = { viewModel.selectTab(dest.tab) },
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = if (selected) palette.accentBlue.copy(alpha = 0.16f) else Color.Transparent,
+                                        border = if (selected) BorderStroke(1.dp, palette.accentBlue.copy(alpha = 0.42f)) else null,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .minimumInteractiveComponentSize()
+                                            .testTag(dest.testTag)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                                contentDescription = label,
+                                                tint = if (selected) palette.accentBlue else palette.textSecondary
+                                            )
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = if (selected) palette.textPrimary else palette.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (useRail) {
                         NavigationRail(
-                            containerColor = CyberSurface.copy(alpha = 0.96f),
-                            contentColor = StarlightWhite,
+                            containerColor = palette.surface.copy(alpha = 0.96f),
+                            contentColor = palette.textPrimary,
                             modifier = Modifier
                                 .fillMaxHeight()
                                 .statusBarsPadding()
@@ -454,15 +572,17 @@ fun NeonAiApp(
                                     label = {
                                         Text(
                                             text = label,
-                                            style = MaterialTheme.typography.labelMedium
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     },
                                     colors = NavigationRailItemDefaults.colors(
-                                        selectedIconColor = NeonCyan,
-                                        selectedTextColor = StarlightWhite,
-                                        indicatorColor = NeonCyan.copy(alpha = 0.16f),
-                                        unselectedIconColor = MistSlate,
-                                        unselectedTextColor = MistSlate
+                                        selectedIconColor = palette.accentBlue,
+                                        selectedTextColor = palette.textPrimary,
+                                        indicatorColor = palette.accentBlue.copy(alpha = 0.16f),
+                                        unselectedIconColor = palette.textSecondary,
+                                        unselectedTextColor = palette.textSecondary
                                     ),
                                     modifier = Modifier.testTag(dest.testTag)
                                 )

@@ -34,6 +34,7 @@ import { createQuotaStore, normalizeQuotaSubject } from './quota.mjs';
 import { createRevocationStore } from './revocationStore.mjs';
 import { createSecretStore } from './secretStore.mjs';
 import { renderSetupPage } from './setupPage.mjs';
+import { maybeServeWebApp } from './webApp.mjs';
 import { openSqliteDb } from './sqliteDb.mjs';
 import {
   createSqliteOrderStore,
@@ -998,6 +999,11 @@ export function createRequestHandler({
           : '') ||
         req.socket?.remoteAddress ||
         'unknown';
+
+      // Cross-device responsive Neon-AI Web App & PWA static shell (strict allowlist)
+      if (maybeServeWebApp(req, res, pathname)) {
+        return;
+      }
 
       // Non-env-variable encrypted secret setup dashboard & API
       if (req.method === 'GET' && pathname === '/setup') {
