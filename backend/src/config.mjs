@@ -50,6 +50,11 @@ export function loadConfig(env = process.env) {
       version: String(env.DUFFEL_API_VERSION || 'v2').trim() || 'v2',
       webhookSecret: String(env.DUFFEL_WEBHOOK_SECRET || '').trim(),
     }),
+    hotels: Object.freeze({
+      clientId: String(env.AMADEUS_CLIENT_ID || '').trim(),
+      clientSecret: String(env.AMADEUS_CLIENT_SECRET || '').trim(),
+      baseUrl: normalizeUpstreamBase(env.AMADEUS_API_BASE_URL, 'https://test.api.amadeus.com'),
+    }),
     allowThirdPartyPayments:
       String(env.ALLOW_THIRD_PARTY_PAYMENTS || '').trim().toLowerCase() === 'true',
     defaultPaymentProvider: normalizeDefaultProvider(env.DEFAULT_PAYMENT_PROVIDER),

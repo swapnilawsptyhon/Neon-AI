@@ -86,6 +86,10 @@ import com.example.travel.FlightBookingClient
 import com.example.travel.FlightBookingDelegate
 import com.example.travel.FlightSearchRequest
 import com.example.travel.HostedCheckoutSession
+import com.example.travel.HotelBookingClient
+import com.example.travel.HotelBookingDelegate
+import com.example.travel.HotelSearchRequest
+import com.example.travel.HotelSearchUiState
 import com.example.travel.LiveFlightCheckoutUiState
 import com.example.travel.LiveFlightOffer
 import com.example.travel.LiveFlightSearchUiState
@@ -143,6 +147,11 @@ class NeonViewModel(
     val quotaState: StateFlow<NeonQuotaState> = this.quotaDelegate.quotaState
 
     private val flightBookingClient: FlightBookingClient = flightBookingClient ?: FlightBookingClient(
+        baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
+        authTokenProvider = { backendConnectionManager.currentAuthToken() },
+        accountIdProvider = { this@NeonViewModel.quotaDelegate.currentAccountId() }
+    )
+    private val hotelBookingClient: HotelBookingClient = HotelBookingClient(
         baseUrlProvider = { backendConnectionManager.currentBaseUrl() },
         authTokenProvider = { backendConnectionManager.currentAuthToken() },
         accountIdProvider = { this@NeonViewModel.quotaDelegate.currentAccountId() }
@@ -550,6 +559,14 @@ class NeonViewModel(
 
     val liveFlightCheckoutState: StateFlow<LiveFlightCheckoutUiState> =
         flightBookingDelegate.liveFlightCheckoutState
+
+    private val hotelBookingDelegate = HotelBookingDelegate(
+        scope = viewModelScope,
+        isBackendConfigured = { this@NeonViewModel.hotelBookingClient.isConfigured },
+        searchHotelsCall = { request -> this@NeonViewModel.hotelBookingClient.searchHotels(request) }
+    )
+
+    val hotelSearchState: StateFlow<HotelSearchUiState> = hotelBookingDelegate.searchState
 
     private val _aiCouncilState = MutableStateFlow<AiCouncilUiState>(AiCouncilUiState.Idle)
     val aiCouncilState: StateFlow<AiCouncilUiState> = _aiCouncilState.asStateFlow()
@@ -2282,6 +2299,10 @@ class NeonViewModel(
 
     fun dismissLiveFlightCheckoutState() {
         flightBookingDelegate.dismissLiveFlightCheckoutState()
+    }
+
+    fun searchHotels(request: HotelSearchRequest) {
+        hotelBookingDelegate.searchHotels(request)
     }
 
     fun validateAndAddCard(

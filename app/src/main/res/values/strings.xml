@@ -56,4 +56,14 @@
     <string name="notif_channel_results_desc">Alerts when a background Neon AI response, blueprint, or shopper curation finishes</string>
     <string name="notif_running_title">Neon AI • %1$s</string>
     <string name="background_safe_banner">Background Mode Active • Safe to leave app or switch to a website</string>
+    <string name="travel_hub_title">Neon Travel</string>
+    <string name="travel_hub_subtitle">Flights &amp; Hotels • Authorized Providers</string>
+    <string name="travel_configure_providers">Configure travel backend providers</string>
+    <string name="travel_flights_hero_title">Compare global flights</string>
+    <string name="travel_flights_hero_desc">Round-trip or one-way • smart filters &amp; direct booking</string>
+    <string name="travel_hotels_hero_title">Discover verified stays</string>
+    <string name="travel_hotels_hero_desc">Filter by rate, rating &amp; amenities with transparent pricing</string>
+    <string name="cd_travel_flights_banner">Neon Travel glowing flight routes over globe horizon</string>
+    <string name="cd_travel_hotels_banner">Neon Travel luxury skyline hotel infinity pool at twilight</string>
+    <string name="open_neon_travel">Open Neon Travel</string>
 </resources>

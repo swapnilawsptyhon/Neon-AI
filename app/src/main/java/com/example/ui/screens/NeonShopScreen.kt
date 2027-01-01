@@ -157,6 +157,7 @@ fun NeonShopScreen(
     onLaunchGooglePlaySubscription: (NeonMembershipTier) -> Unit = {},
     onRestoreGooglePlayPurchases: () -> Unit = {},
     onOpenAccountSettings: () -> Unit = {},
+    onOpenTravelHub: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(enabled = isCheckoutOpen) {
@@ -555,6 +556,31 @@ fun NeonShopScreen(
                     if (selectedCategory == NeonShopCategory.FLIGHTS ||
                         (selectedCategory == NeonShopCategory.ALL && quickComposer == QuickComposerMode.CUSTOM_FLIGHT)
                     ) {
+                        item(key = "open_neon_travel_hub_cta") {
+                            Button(
+                                onClick = onOpenTravelHub,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = NeonCyan,
+                                    contentColor = ObsidianVoid
+                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("shop_open_neon_travel_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.AirplanemodeActive,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.open_neon_travel),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                         item(key = "live_flight_booking_card") {
                             LiveFlightBookingCard(
                                 isBackendConfigured = isLiveFlightBackendConfigured,

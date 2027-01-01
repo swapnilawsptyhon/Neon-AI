@@ -142,6 +142,10 @@ export function validateSearchRequest(body, { todayIso = getUtcTodayIso() } = {}
   const preferredCarrierRaw = body.preferredCarrierCode
     ? String(body.preferredCarrierCode).trim().toUpperCase()
     : '';
+  const tripTypeRaw = String(body.tripType || '').trim().toLowerCase();
+  if (tripTypeRaw && tripTypeRaw !== 'one_way' && tripTypeRaw !== 'round_trip') {
+    return { error: 'tripType must be one_way or round_trip.' };
+  }
 
   if (!IATA_REGEX.test(originCode) || !IATA_REGEX.test(destCode)) {
     return { error: 'Use 3-letter airport IATA codes (for example, SFO and HND).' };
@@ -151,6 +155,9 @@ export function validateSearchRequest(body, { todayIso = getUtcTodayIso() } = {}
   }
   const departureError = validateTravelDate(departureDate, todayIso);
   if (departureError) return { error: departureError };
+  if (tripTypeRaw === 'round_trip' && !returnDate) {
+    return { error: 'Return date is required for round-trip searches.' };
+  }
   if (returnDate) {
     const returnError = validateTravelDate(returnDate, todayIso, 'Return date');
     if (returnError) return { error: returnError };
@@ -172,6 +179,7 @@ export function validateSearchRequest(body, { todayIso = getUtcTodayIso() } = {}
       destCode,
       departureDate,
       returnDate: returnDate || null,
+      tripType: tripTypeRaw || (returnDate ? 'round_trip' : 'one_way'),
       cabinClass: formatCabinDisplay(duffelCabin),
       duffelCabin,
       adults,

@@ -16,7 +16,8 @@ data class FlightSearchRequest(
     val cabinClass: String,
     val adults: Int = 1,
     val preferredCarrierCode: String? = null,
-    val returnDate: String? = null
+    val returnDate: String? = null,
+    val tripType: String = if (returnDate.isNullOrBlank()) "one_way" else "round_trip"
 )
 
 data class LiveFlightOffer(

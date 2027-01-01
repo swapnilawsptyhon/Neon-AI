@@ -116,6 +116,7 @@ import com.example.ui.screens.NeonControlsHubScreen
 import com.example.ui.screens.NeonShopScreen
 import com.example.ui.screens.PromptLabScreen
 import com.example.ui.screens.ResearchStudioScreen
+import com.example.ui.travel.NeonTravelScreen
 import com.example.ui.theme.CyberSurface
 import com.example.ui.theme.LocalNeonPalette
 import com.example.ui.theme.MistSlate
@@ -240,6 +241,7 @@ fun NeonAiApp(
     val liveFlightSearchState by viewModel.liveFlightSearchState.collectAsStateWithLifecycle()
     val selectedLiveOffer by viewModel.selectedLiveOffer.collectAsStateWithLifecycle()
     val liveFlightCheckoutState by viewModel.liveFlightCheckoutState.collectAsStateWithLifecycle()
+    val hotelSearchState by viewModel.hotelSearchState.collectAsStateWithLifecycle()
     val aiCouncilState by viewModel.aiCouncilState.collectAsStateWithLifecycle()
     val backgroundExecutionEnabled by viewModel.backgroundExecutionEnabled.collectAsStateWithLifecycle()
     val backgroundTasks by viewModel.backgroundTasks.collectAsStateWithLifecycle()
@@ -369,6 +371,7 @@ fun NeonAiApp(
     var isControlsHubOpen by rememberSaveable { mutableStateOf(false) }
     var isHealthTrackerOpen by rememberSaveable { mutableStateOf(false) }
     var isResearchStudioOpen by rememberSaveable { mutableStateOf(false) }
+    var isNeonTravelOpen by rememberSaveable { mutableStateOf(false) }
     var controlsInitialSection by rememberSaveable { mutableStateOf(ControlsSection.PLANNER) }
     var pendingCouncilTopic by remember { mutableStateOf<String?>(null) }
     val palette = LocalNeonPalette.current
@@ -389,6 +392,7 @@ fun NeonAiApp(
             !isControlsHubOpen &&
             !isHealthTrackerOpen &&
             !isResearchStudioOpen &&
+            !isNeonTravelOpen &&
             activeWebTarget == null &&
             selectedTab != StudioTab.STUDIO
     ) {
@@ -414,6 +418,7 @@ fun NeonAiApp(
                             isControlsHubOpen -> { isControlsHubOpen = false; true }
                             isHealthTrackerOpen -> { isHealthTrackerOpen = false; true }
                             isResearchStudioOpen -> { isResearchStudioOpen = false; true }
+                            isNeonTravelOpen -> { isNeonTravelOpen = false; true }
                             else -> false
                         }
                     } else if (keyEvent.isCtrlPressed || keyEvent.isMetaPressed) {
@@ -612,7 +617,8 @@ fun NeonAiApp(
                             },
                             onOpenFootballKingdom = { isFootballKingdomOpen = true },
                             onOpenResearch = { isResearchStudioOpen = true },
-                            onOpenHealthTracker = { isHealthTrackerOpen = true }
+                            onOpenHealthTracker = { isHealthTrackerOpen = true },
+                            onOpenTravel = { isNeonTravelOpen = true }
                         )
 
                         when (selectedTab) {
@@ -732,6 +738,7 @@ fun NeonAiApp(
                                 onStartLiveCheckout = viewModel::startLiveFlightCheckout,
                                 onVerifyLiveOrder = { viewModel.verifyPendingFlightOrder() },
                                 onDismissLiveCheckoutState = viewModel::dismissLiveFlightCheckoutState,
+                                onOpenTravelHub = { isNeonTravelOpen = true },
                                 hasBackendSession = authState is com.example.auth.NeonAuthState.SignedIn &&
                                     (authState as com.example.auth.NeonAuthState.SignedIn).hasBackendSession,
                                 isStartingSubscription = subscriptionCheckoutBusy,
@@ -1016,6 +1023,32 @@ fun NeonAiApp(
             onFeedback = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
             },
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    if (isNeonTravelOpen) {
+        NeonTravelScreen(
+            isBackendConfigured = !backendBaseUrl.isNullOrBlank(),
+            flightSearchState = liveFlightSearchState,
+            selectedFlightOffer = selectedLiveOffer,
+            flightCheckoutState = liveFlightCheckoutState,
+            hotelSearchState = hotelSearchState,
+            onSearchFlights = viewModel::searchLiveFlights,
+            onSelectFlightOffer = viewModel::selectLiveFlightOffer,
+            onStartFlightCheckout = viewModel::startLiveFlightCheckout,
+            onVerifyFlightOrder = { viewModel.verifyPendingFlightOrder() },
+            onDismissFlightCheckoutState = viewModel::dismissLiveFlightCheckoutState,
+            onSearchHotels = viewModel::searchHotels,
+            onOpenBackendSettings = {
+                isNeonTravelOpen = false
+                controlsInitialSection = ControlsSection.BACKEND
+                isControlsHubOpen = true
+            },
+            onFeedback = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            },
+            onClose = { isNeonTravelOpen = false },
             modifier = Modifier.fillMaxSize()
         )
     }

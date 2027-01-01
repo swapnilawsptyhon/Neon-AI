@@ -461,6 +461,9 @@ class FlightBookingClient(
             put("departureDate", request.departureDate.trim())
             put("cabinClass", request.cabinClass.trim())
             put("adults", request.adults)
+            put("tripType", request.tripType.trim().lowercase(Locale.US).ifEmpty {
+                if (request.returnDate.isNullOrBlank()) "one_way" else "round_trip"
+            })
             request.returnDate?.trim()?.takeIf { it.isNotEmpty() }?.let { put("returnDate", it) }
             request.preferredCarrierCode?.trim()?.uppercase(Locale.US)
                 ?.takeIf { it.isNotEmpty() }

@@ -21,6 +21,7 @@ import {
   verifyUserSessionToken,
 } from './crypto.mjs';
 import { createDuffelClient, getCarrierCheckInUrl, toPublicOffer } from './duffel.mjs';
+import { createHotelsClient, validateHotelSearchRequest } from './hotels.mjs';
 import { createFirebaseAuthVerifier } from './firebaseAuth.mjs';
 import { createFootballDataClient, FOOTBALL_COMPETITIONS } from './footballData.mjs';
 import {
@@ -379,6 +380,7 @@ export function createRequestHandler({
   const allowAccountAiRate = createRateLimiter({ limitPerMinute: Math.min(initialConfig.rateLimitPerMinute, 30), now });
   const allowAccountCheckoutRate = createRateLimiter({ limitPerMinute: Math.min(initialConfig.rateLimitPerMinute, 15), now });
   const searchCache = createShortTtlSearchCache({ ttlMs: 30_000, maxEntries: 100, now });
+  const hotelSearchCache = createShortTtlSearchCache({ ttlMs: 60_000, maxEntries: 100, now });
   const inFlightIssuance = new Set();
   const inFlightCheckoutKeys = new Set();
   const inFlightTopUpKeys = new Set();
@@ -497,6 +499,12 @@ export function createRequestHandler({
         config: activeConfig.duffel,
         fetchImpl,
         timeoutMs: activeConfig.upstreamTimeoutMs,
+      }),
+      hotels: createHotelsClient({
+        config: activeConfig.hotels,
+        fetchImpl,
+        timeoutMs: activeConfig.upstreamTimeoutMs,
+        now,
       }),
       googlePlay: createGooglePlayClient({
         googlePlayConfig: activeConfig.googlePlay,
@@ -1217,6 +1225,10 @@ export function createRequestHandler({
             apiKeyConfigured: services.football.footballDataOrgConfigured,
             competitions: FOOTBALL_COMPETITIONS.map((c) => c.code),
           },
+          hotels: {
+            configured: services.hotels.isConfigured,
+            provider: services.hotels.provider,
+          },
           freePlan: {
             dailyLimit: activeQuotaStore.dailyLimit,
             quotaStoreEnabled: Boolean(activeQuotaStore.storeFilePath),
@@ -1225,6 +1237,7 @@ export function createRequestHandler({
             flightBookingReady: activeConfig.allowThirdPartyPayments
               ? services.duffel.isConfigured && services.paypal.isConfigured && publicUrlOk
               : false,
+            hotelSearchReady: services.hotels.isConfigured,
             subscriptionBillingReady: true,
             neonPayReady: true,
             credentialsRequired: false,
@@ -2256,6 +2269,34 @@ export function createRequestHandler({
         return sendJson(res, 200, {
           offers: offers.map(toPublicOffer),
           cached: Boolean(cachedOffers),
+        });
+      }
+
+      // 1b) Live hotel search (Amadeus official API when configured; honest 503 otherwise)
+      if (req.method === 'POST' && pathname === '/v1/hotels/search') {
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const { value, error } = validateHotelSearchRequest(body, { todayIso: getUtcTodayIso(now()) });
+        if (error) return sendJson(res, 400, { error });
+
+        const cacheKey = JSON.stringify([
+          value.cityCode || value.destination.toLowerCase(),
+          value.checkIn,
+          value.checkOut,
+          value.guests,
+          value.rooms,
+          value.currency,
+        ]);
+        const cachedHotels = hotelSearchCache.get(cacheKey);
+        const hotels = cachedHotels || (await services.hotels.searchHotels(value));
+        if (!cachedHotels) {
+          hotelSearchCache.set(cacheKey, hotels);
+        }
+        return sendJson(res, 200, {
+          hotels,
+          provider: services.hotels.provider,
+          nights: value.nights,
+          cached: Boolean(cachedHotels),
         });
       }
 

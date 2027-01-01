@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.FlightTakeoff
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.StopCircle
@@ -176,7 +177,8 @@ fun NeonTopHeader(
     onOpenControlsHub: () -> Unit = {},
     onOpenFootballKingdom: () -> Unit = {},
     onOpenResearch: () -> Unit = {},
-    onOpenHealthTracker: () -> Unit = {}
+    onOpenHealthTracker: () -> Unit = {},
+    onOpenTravel: () -> Unit = {}
 ) {
     val palette = LocalNeonPalette.current
     val tierColor = when (membershipTier) {
@@ -375,6 +377,37 @@ fun NeonTopHeader(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "Health",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = NeonCyan.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clickable(onClick = onOpenTravel)
+                        .testTag("header_travel_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.FlightTakeoff,
+                            contentDescription = "Open Neon Travel Flights and Hotels",
+                            tint = NeonCyan,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Travel",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = palette.textPrimary,
                             maxLines = 1,
