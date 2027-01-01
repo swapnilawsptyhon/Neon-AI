@@ -484,14 +484,25 @@ function renderChatView() {
       const bubble = el('article', { className: `msg-bubble ${m.role}${m.isError ? ' error' : ''}` }, [
         el('div', { className: 'msg-meta' }, [
           el('span', { textContent: m.role === 'user' ? 'You' : `Neon AI • ${m.provider || 'Router'}` }),
-          m.role === 'assistant' && m.text
-            ? el('button', {
-                type: 'button',
-                className: 'pill-tag',
-                textContent: 'Copy',
-                onClick: () => copyText(m.text),
-              })
-            : null,
+          el('span', { className: 'composer-left' }, [
+            m.role === 'assistant' && m.isError && m.retryPrompt
+              ? el('button', {
+                  type: 'button',
+                  className: 'pill-tag amber',
+                  textContent: 'Retry',
+                  disabled: state.chatBusy,
+                  onClick: () => submitChatPrompt(m.retryPrompt),
+                })
+              : null,
+            m.role === 'assistant' && m.text && !m.isError
+              ? el('button', {
+                  type: 'button',
+                  className: 'pill-tag',
+                  textContent: 'Copy',
+                  onClick: () => copyText(m.text),
+                })
+              : null,
+          ]),
         ]),
         el('p', { className: 'msg-text', textContent: m.text || (m.streaming ? 'Thinking…' : '') }),
         m.previewUrl
@@ -598,18 +609,56 @@ async function handleAttachmentSelected(event) {
   reader.readAsDataURL(file);
 }
 
+function processSseFrame(rawFrame, reply) {
+  const lines = rawFrame.split('\n');
+  let eventName = 'message';
+  const dataLines = [];
+  for (const line of lines) {
+    if (line.startsWith('event:')) eventName = line.slice(6).trim();
+    else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+  }
+  if (!dataLines.length) return false;
+  const raw = dataLines.join('\n');
+  if (!raw || raw === '[DONE]') return false;
+  const evt = JSON.parse(raw);
+  let sawQuota = false;
+  if (evt.provider) reply.provider = evt.provider;
+  if (evt.quota) {
+    state.quota = evt.quota;
+    sawQuota = true;
+    updateStatusSidebar();
+  }
+  if (eventName === 'error' || evt.error) {
+    const err = new Error(evt.error || 'AI stream interrupted.');
+    err.interrupted = Boolean(evt.interrupted);
+    throw err;
+  }
+  if (typeof evt.delta === 'string') reply.text += evt.delta;
+  else if (eventName === 'done' && typeof evt.text === 'string' && !reply.text) reply.text = evt.text;
+  return sawQuota;
+}
+
 async function submitChatPrompt(rawText) {
   const prompt = String(rawText || '').trim();
   if (!prompt || state.chatBusy) return;
   const attachment = state.pendingAttachment;
   state.pendingAttachment = null;
 
+  // Build bounded multi-turn history prior to pushing the new user turn
+  const history = state.messages
+    .filter((m) => !m.isError && !m.streaming && typeof m.text === 'string' && m.text.trim())
+    .slice(-16)
+    .map((m) => ({
+      role: m.role === 'user' ? 'user' : 'model',
+      text: m.text.slice(0, 4000),
+    }));
+
   state.messages.push({
     role: 'user',
     text: prompt,
     previewUrl: attachment?.previewUrl || '',
   });
-  const reply = { role: 'assistant', text: '', provider: state.chatProvider, streaming: true };
+  const reply = { role: 'assistant', text: '', provider: state.chatProvider, streaming: true, retryPrompt: prompt };
   state.messages.push(reply);
   state.chatBusy = true;
   renderChatView();
@@ -618,8 +667,9 @@ async function submitChatPrompt(rawText) {
     const payload = {
       prompt,
       requestId: randomId('webchat'),
+      ...(history.length > 0 ? { history } : {}),
       ...(state.chatProvider !== 'auto' ? { provider: state.chatProvider } : {}),
-      ...(attachment ? { attachments: [{ mimeType: attachment.mimeType, dataBase64: attachment.dataBase64 }] } : {}),
+      ...(attachment ? { attachment: { mimeType: attachment.mimeType, dataBase64: attachment.dataBase64 } } : {}),
     };
 
     const res = await fetch(apiUrl('/v1/ai/chat/stream'), {
@@ -643,6 +693,7 @@ async function submitChatPrompt(rawText) {
     }
 
     const contentType = res.headers.get('content-type') || '';
+    let gotQuotaInStream = false;
     if (contentType.includes('text/event-stream') && res.body) {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -654,30 +705,35 @@ async function submitChatPrompt(rawText) {
         const parts = buffer.split('\n\n');
         buffer = parts.pop() || '';
         for (const chunk of parts) {
-          const line = chunk.split('\n').find((l) => l.startsWith('data:'));
-          if (!line) continue;
-          const raw = line.slice(5).trim();
-          if (!raw || raw === '[DONE]') continue;
           try {
-            const evt = JSON.parse(raw);
-            if (evt.provider) reply.provider = evt.provider;
-            if (typeof evt.delta === 'string') reply.text += evt.delta;
-            else if (typeof evt.text === 'string' && !reply.text) reply.text = evt.text;
-            if (evt.error) throw new Error(evt.error);
+            if (processSseFrame(chunk, reply)) gotQuotaInStream = true;
           } catch (inner) {
-            if (inner.message && inner.name !== 'SyntaxError') throw inner;
+            if (inner.name !== 'SyntaxError') throw inner;
           }
         }
         updateStreamingMessageUi();
+      }
+      // Flush any trailing SSE frame without terminating double newline
+      if (buffer.trim()) {
+        try {
+          if (processSseFrame(buffer, reply)) gotQuotaInStream = true;
+        } catch (inner) {
+          if (inner.name !== 'SyntaxError') throw inner;
+        }
       }
     } else {
       const json = await res.json();
       reply.text = json?.text || json?.reply || json?.content || 'No response text returned.';
       reply.provider = json?.provider || reply.provider;
+      if (json?.quota) {
+        state.quota = json.quota;
+        gotQuotaInStream = true;
+        updateStatusSidebar();
+      }
     }
 
     reply.streaming = false;
-    await refreshQuota();
+    if (!gotQuotaInStream) await refreshQuota();
   } catch (err) {
     reply.streaming = false;
     reply.isError = true;
@@ -748,6 +804,7 @@ function renderResearchView() {
   if (state.researchResult) {
     const r = state.researchResult;
     const sources = Array.isArray(r.sources) ? r.sources : Array.isArray(r.citations) ? r.citations : [];
+    const citeMeta = r.citations && typeof r.citations === 'object' ? r.citations : null;
     const citeList = el('ul', { className: 'citation-list' });
     for (const s of sources) {
       const safeHref = safeExternalUrl(s.url || s.link);
@@ -761,18 +818,46 @@ function renderResearchView() {
       );
     }
 
+    const summaryCardChildren = [
+      el('div', { className: 'msg-meta' }, [
+        el('span', { textContent: r.providerName || r.provider || 'RESEARCH ENGINE' }),
+        citeMeta
+          ? el('span', { className: 'pill-tag mint', textContent: `${citeMeta.referencedCount ?? 0}/${sources.length} cited` })
+          : null,
+      ]),
+      el('h3', { className: 'card-title', textContent: 'Verified Summary' }),
+      el('p', { className: 'msg-text', textContent: r.answer || r.summary || 'No summary returned.' }),
+    ];
+    if (r.latencyMs) {
+      summaryCardChildren.push(
+        el('p', { className: 'card-subtitle mono', textContent: `${r.latencyMs}ms • ${r.zeroCostNotice || 'Grounded in retrieved sources'}` })
+      );
+    }
+
     container.appendChild(
       el('div', { className: 'grid-2' }, [
-        el('div', { className: 'card' }, [
-          el('h3', { className: 'card-title', textContent: 'Verified Summary' }),
-          el('p', { className: 'msg-text', textContent: r.answer || r.summary || 'No summary returned.' }),
-        ]),
+        el('div', { className: 'card' }, summaryCardChildren),
         el('div', { className: 'card' }, [
           el('h3', { className: 'card-title', textContent: `Sources (${sources.length})` }),
           sources.length ? citeList : el('p', { className: 'card-subtitle', textContent: 'No external sources returned.' }),
         ]),
       ])
     );
+
+    if (r.consensus && r.consensus.summary) {
+      container.appendChild(
+        el('div', { className: 'card' }, [
+          el('div', { className: 'msg-meta' }, [
+            el('span', { textContent: `CONSENSUS CHECK • ${r.consensus.comparedProvider || 'Secondary model'}` }),
+            el('span', { className: 'pill-tag blue', textContent: 'Cross-Model' }),
+          ]),
+          el('p', { className: 'msg-text', textContent: r.consensus.summary }),
+          r.consensus.disclaimer
+            ? el('p', { className: 'card-subtitle', textContent: r.consensus.disclaimer })
+            : null,
+        ])
+      );
+    }
   }
 }
 
@@ -838,17 +923,36 @@ function renderCouncilView() {
   );
 
   if (state.councilResult) {
-    const responses = state.councilResult.responses || state.councilResult.results || [];
+    const cr = state.councilResult;
+    const responses = cr.responses || cr.results || [];
+    const synth = cr.synthesis && typeof cr.synthesis === 'object' ? cr.synthesis : null;
+
+    if (synth && synth.summary) {
+      container.appendChild(
+        el('article', { className: 'card-elevated' }, [
+          el('div', { className: 'msg-meta' }, [
+            el('span', { textContent: `CONSENSUS SYNTHESIS • ${synth.providerName || synth.provider || 'Council'}` }),
+            el('span', {
+              className: `pill-tag ${cr.degraded ? 'amber' : 'mint'}`,
+              textContent: `${cr.completedCount ?? 0}/${cr.totalRequested ?? responses.length} responded`,
+            }),
+          ]),
+          el('p', { className: 'msg-text', textContent: synth.summary }),
+        ])
+      );
+    }
+
     const grid = el('div', { className: 'grid-auto' });
     if (Array.isArray(responses) && responses.length > 0) {
       for (const r of responses) {
+        const isOk = r.status ? r.status === 'ok' : r.ok !== false;
         grid.appendChild(
           el('article', { className: 'card' }, [
             el('div', { className: 'msg-meta' }, [
-              el('span', { textContent: r.platform || r.provider || 'Provider' }),
-              el('span', { className: `pill-tag ${r.ok === false ? 'coral' : 'mint'}`, textContent: r.ok === false ? 'Unavailable' : 'Ready' }),
+              el('span', { textContent: r.name || r.platformName || r.platform || r.provider || 'Provider' }),
+              el('span', { className: `pill-tag ${isOk ? 'mint' : 'coral'}`, textContent: isOk ? (r.model || 'Ready') : 'Unavailable' }),
             ]),
-            el('p', { className: 'msg-text', textContent: r.text || r.error || 'No response.' }),
+            el('p', { className: 'msg-text', textContent: r.reply || r.text || r.error || 'No response.' }),
           ])
         );
       }
@@ -856,7 +960,7 @@ function renderCouncilView() {
     } else {
       container.appendChild(
         el('div', { className: 'card' }, [
-          el('p', { className: 'msg-text', textContent: state.councilResult.error || state.councilResult.synthesis || 'No council responses returned.' }),
+          el('p', { className: 'msg-text', textContent: cr.error || synth?.summary || 'No council responses returned.' }),
         ])
       );
     }
@@ -1556,11 +1660,14 @@ function renderEngineView() {
 
   const providerGrid = el('div', { className: 'grid-auto' });
   for (const p of state.providers) {
+    const circuit = p.circuitState || p.health?.circuitState || '';
+    const tone = !p.configured ? '' : circuit === 'open' ? 'coral' : circuit === 'half_open' ? 'amber' : 'mint';
+    const statusText = !p.configured ? 'Unconfigured' : circuit && circuit !== 'closed' ? `Circuit: ${circuit}` : 'Healthy';
     providerGrid.appendChild(
       el('div', { className: 'card' }, [
         el('div', { className: 'msg-meta' }, [
-          el('span', { textContent: p.label || p.id }),
-          el('span', { className: `pill-tag ${p.configured ? 'mint' : ''}`, textContent: p.configured ? 'Configured' : 'Unconfigured' }),
+          el('span', { textContent: p.name || p.label || p.id }),
+          el('span', { className: `pill-tag ${tone}`, textContent: statusText }),
         ]),
         el('p', { className: 'card-subtitle mono', textContent: p.model || p.defaultModel || 'Default model' }),
       ])

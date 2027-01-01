@@ -13,10 +13,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -127,7 +127,7 @@ fun MerchantCheckoutCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Outlined.ReceiptLong, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(20.dp))
+                Icon(Icons.AutoMirrored.Outlined.ReceiptLong, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(20.dp))
                 Text(
                     text = "Merchant Checkout (Sandbox Ledger)",
                     style = MaterialTheme.typography.titleSmall,

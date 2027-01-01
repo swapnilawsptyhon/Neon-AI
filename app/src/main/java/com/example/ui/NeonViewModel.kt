@@ -2589,7 +2589,6 @@ class NeonViewModel(
                     val msg = when (proxyResult) {
                         is BackendChatResult.AuthRejected -> proxyResult.message
                         is BackendChatResult.Failure -> proxyResult.message
-                        else -> "Backend AI error."
                     }
                     throw IllegalStateException(msg)
                 }
