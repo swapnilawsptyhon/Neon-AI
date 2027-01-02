@@ -237,6 +237,7 @@ fun modelLogoUrlFor(modelId: String): String = when {
     modelId.contains("gpt", ignoreCase = true) || modelId.contains("openai", ignoreCase = true) ||
         modelId.contains("astra", ignoreCase = true) -> GPT_ASTRA_LOGO_URL
     modelId.contains("hydrogen", ignoreCase = true) -> GEMINI_HYDROGEN_LOGO_URL
+    modelId.contains("banana", ignoreCase = true) -> GEMINI_LOGO_URL
     modelId.contains("neon", ignoreCase = true) || modelId.contains("flash", ignoreCase = true) ||
         modelId.contains("gemini", ignoreCase = true) -> GEMINI_LOGO_URL
     else -> GEMINI_HYDROGEN_LOGO_URL
@@ -251,6 +252,8 @@ fun modelAccentFor(modelId: String): Color = when {
         modelId.contains("astra", ignoreCase = true) -> NeonMint
     modelId.contains("grok", ignoreCase = true) || modelId.contains("xai", ignoreCase = true) -> StarlightWhite
     modelId.contains("groq", ignoreCase = true) || modelId.contains("llama", ignoreCase = true) -> NeonCyan
+    modelId.contains("banana-3", ignoreCase = true) -> NeonAmber
+    modelId.contains("banana", ignoreCase = true) -> NeonMint
     modelId.contains("hydrogen", ignoreCase = true) -> Ultraviolet
     modelId.contains("neon", ignoreCase = true) -> NeonMagenta
     else -> NeonCyan

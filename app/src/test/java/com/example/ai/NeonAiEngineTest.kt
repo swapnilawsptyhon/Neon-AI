@@ -234,4 +234,120 @@ class NeonAiEngineTest {
         assertEquals("Research {topic}", plan.summary)
         assertEquals("Kotlin flows", plan.research?.topic)
     }
+
+    @Test
+    fun `image model constants use nano banana 3 primary and nano banana 2 backup within 45s SLA`() {
+        assertEquals("gemini-nano-banana-3", IMAGE_PRIMARY_MODEL_NAME)
+        assertEquals("gemini-nano-banana-2.1", IMAGE_FALLBACK_MODEL_NAME)
+        assertEquals(45_000L, IMAGE_TOTAL_TIMEOUT_MS)
+        assertEquals(28_000L, IMAGE_PRIMARY_TIMEOUT_MS)
+        assertEquals(17_000L, IMAGE_FALLBACK_TIMEOUT_MS)
+        assertEquals(IMAGE_TOTAL_TIMEOUT_MS, IMAGE_PRIMARY_TIMEOUT_MS + IMAGE_FALLBACK_TIMEOUT_MS)
+        assertEquals("gemini-nano-banana-3", EngineUsed.NANO_BANANA_3.modelId)
+        assertEquals("gemini-nano-banana-2.1", EngineUsed.NANO_BANANA_2.modelId)
+        assertFalse(EngineUsed.NANO_BANANA_3.isBackup)
+        assertTrue(EngineUsed.NANO_BANANA_2.isBackup)
+    }
+
+    @Test
+    fun `image generation intent detection and speed prompt optimizer`() {
+        assertTrue(NeonAiEngine.isImageGenerationPrompt("make a image of a glowing neon city"))
+        assertTrue(NeonAiEngine.isImageGenerationPrompt("Can you generate an image of a soccer ball in space?"))
+        assertTrue(NeonAiEngine.isImageGenerationPrompt("draw a futuristic dragon"))
+        assertTrue(NeonAiEngine.isImageGenerationPrompt("/image cyber samurai portrait"))
+        assertFalse(NeonAiEngine.isImageGenerationPrompt("how do I create an image in Jetpack Compose?"))
+        assertFalse(NeonAiEngine.isImageGenerationPrompt("write code to generate an image in Python"))
+        assertFalse(NeonAiEngine.isImageGenerationPrompt("analyze this image and describe key details"))
+        assertFalse(NeonAiEngine.isImageGenerationPrompt("what is the capital of France?"))
+
+        assertEquals(
+            "a glowing neon city",
+            NeonAiEngine.optimizeImagePromptForSpeed("Please can you make an image of   a glowing   neon city")
+        )
+        assertEquals(
+            "cyber samurai portrait",
+            NeonAiEngine.optimizeImagePromptForSpeed("/image   cyber samurai portrait")
+        )
+        val longPrompt = "a ".repeat(300)
+        assertTrue(NeonAiEngine.optimizeImagePromptForSpeed(longPrompt).length <= 400)
+    }
+
+    @Test
+    fun `image generation succeeds on nano banana 3 when healthy`() = runTest {
+        var fallbackCalled = false
+        val result = engine.executeImageGenerationWithFailover(
+            runPrimary = { "img-nb3" },
+            runFallback = {
+                fallbackCalled = true
+                "img-nb2"
+            }
+        )
+
+        assertFalse(fallbackCalled)
+        assertEquals("img-nb3", result.value)
+        assertEquals(EngineUsed.NANO_BANANA_3, result.engineUsed)
+        assertFalse(result.fallbackTriggered)
+    }
+
+    @Test
+    fun `image generation falls back to nano banana 2 on primary timeout`() = runTest {
+        val statusChanges = mutableListOf<Pair<EngineUsed, Boolean>>()
+        val result = engine.executeImageGenerationWithFailover(
+            totalTimeoutMs = 500L,
+            primaryTimeoutMs = 80L,
+            fallbackTimeoutMs = 400L,
+            onAttemptEngine = { used, isFallback, _ -> statusChanges.add(used to isFallback) },
+            runPrimary = {
+                delay(400L)
+                "late-nb3"
+            },
+            runFallback = { "fast-nb2-backup" }
+        )
+
+        assertEquals("fast-nb2-backup", result.value)
+        assertEquals(EngineUsed.NANO_BANANA_2, result.engineUsed)
+        assertTrue(result.fallbackTriggered)
+        assertEquals(
+            listOf(
+                EngineUsed.NANO_BANANA_3 to false,
+                EngineUsed.NANO_BANANA_2 to true
+            ),
+            statusChanges
+        )
+    }
+
+    @Test
+    fun `image generation falls back to nano banana 2 on transient 503 or null image`() = runTest {
+        val from503 = engine.executeImageGenerationWithFailover(
+            runPrimary = { throw IllegalStateException("HTTP 503 overloaded") },
+            runFallback = { "nb2-after-503" }
+        )
+        assertEquals("nb2-after-503", from503.value)
+        assertEquals(EngineUsed.NANO_BANANA_2, from503.engineUsed)
+        assertTrue(from503.fallbackTriggered)
+
+        val fromNull = engine.executeImageGenerationWithFailover(
+            runPrimary = { null },
+            runFallback = { "nb2-after-null" }
+        )
+        assertEquals("nb2-after-null", fromNull.value)
+        assertEquals(EngineUsed.NANO_BANANA_2, fromNull.engineUsed)
+        assertTrue(fromNull.fallbackTriggered)
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun `image generation does not swallow non-transient 403 app check errors`() = runTest {
+        engine.executeImageGenerationWithFailover(
+            runPrimary = { throw IllegalStateException("HTTP 403 App Check token invalid") },
+            runFallback = { "should-not-mask-403" }
+        )
+    }
+
+    @Test(expected = CancellationException::class)
+    fun `image generation rethrows cooperative CancellationException`() = runTest {
+        engine.executeImageGenerationWithFailover(
+            runPrimary = { throw CancellationException("User cancelled") },
+            runFallback = { "should-not-run" }
+        )
+    }
 }

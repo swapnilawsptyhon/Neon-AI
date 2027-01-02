@@ -45,6 +45,10 @@ import androidx.compose.ui.unit.dp
 import com.example.ai.ERROR_CHECK_FALLBACK_MODEL_ID
 import com.example.ai.ERROR_CHECK_PRIMARY_MODEL_ID
 import com.example.ai.FALLBACK_MODEL_NAME
+import com.example.ai.IMAGE_FALLBACK_MODEL_NAME
+import com.example.ai.IMAGE_PRIMARY_MODEL_NAME
+import com.example.ai.IMAGE_PRIMARY_TIMEOUT_MS
+import com.example.ai.IMAGE_TOTAL_TIMEOUT_MS
 import com.example.ai.PRIMARY_MODEL_NAME
 import com.example.ai.RESEARCH_FALLBACK_MODEL_ID
 import com.example.ai.RESEARCH_PRIMARY_MODEL_ID
@@ -359,6 +363,67 @@ fun EngineMonitorScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // Image generation failover summary card
+            item {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = CyberSurfaceElevated.copy(alpha = 0.88f),
+                    border = BorderStroke(
+                        1.dp,
+                        Brush.horizontalGradient(
+                            listOf(NeonAmber.copy(alpha = 0.65f), NeonMint.copy(alpha = 0.65f))
+                        )
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("nano_banana_monitor_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "IMAGE GENERATION • NANO BANANA",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = NeonAmber
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = NeonMint.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.55f))
+                            ) {
+                                Text(
+                                    text = "${IMAGE_TOTAL_TIMEOUT_MS / 1000}s MAX",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = NeonMint,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = "Primary: Nano Banana 3 ($IMAGE_PRIMARY_MODEL_NAME) • MINIMAL thinking • 1K image-only • ${IMAGE_PRIMARY_TIMEOUT_MS / 1000}s window",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StarlightWhite
+                        )
+                        Text(
+                            text = "Backup: Nano Banana 2 ($IMAGE_FALLBACK_MODEL_NAME) • Uses remaining budget up to ${IMAGE_TOTAL_TIMEOUT_MS / 1000}s total on timeout, 429/5xx, or empty output.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MistSlate
+                        )
+                        Text(
+                            text = "Trigger in Studio Chat with /image <prompt> or phrases like \"make an image of…\". Prompts are auto-tightened for speed.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NeonCyan
+                        )
                     }
                 }
             }

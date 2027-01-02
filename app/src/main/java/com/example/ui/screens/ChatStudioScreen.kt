@@ -228,7 +228,7 @@ fun ChatStudioScreen(
         }
     }
     val streamStageKey = when (streamState) {
-        is ChatStreamState.Connecting -> "connecting_${streamState.pipelineStage.name}"
+        is ChatStreamState.Connecting -> "connecting_${streamState.targetEngine.name}_${streamState.pipelineStage.name}_${streamState.statusMessage.orEmpty()}"
         is ChatStreamState.Streaming -> "streaming_${streamState.partialText.length / 120}"
         is ChatStreamState.Error -> "error_${streamState.message}"
         ChatStreamState.Idle -> "idle"
@@ -503,7 +503,8 @@ fun ChatStudioScreen(
                                 item(key = "connecting_card", contentType = "connecting") {
                                     NeonConnectingCard(
                                         targetEngine = streamState.targetEngine,
-                                        pipelineStage = streamState.pipelineStage
+                                        pipelineStage = streamState.pipelineStage,
+                                        statusMessage = streamState.statusMessage
                                     )
                                 }
                             }

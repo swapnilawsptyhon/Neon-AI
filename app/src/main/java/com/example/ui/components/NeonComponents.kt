@@ -54,8 +54,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -551,6 +555,13 @@ fun NeonEngineBadge(
             if (fallbackTriggered) {
                 append(" • FAILOVER")
             }
+        } else if (engineUsed == EngineUsed.NANO_BANANA_3) {
+            append("NANO BANANA 3")
+        } else if (engineUsed == EngineUsed.NANO_BANANA_2) {
+            append("NANO BANANA 2")
+            if (fallbackTriggered) {
+                append(" BACKUP")
+            }
         } else if (fallbackTriggered) {
             append("G4 HYDROGEN")
         } else if (engineUsed.isBackup) {
@@ -765,6 +776,17 @@ fun NeonMessageBubble(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    if (message.imageBitmap != null) {
+                        Image(
+                            bitmap = message.imageBitmap.asImageBitmap(),
+                            contentDescription = message.text.ifBlank { "Generated image" },
+                            contentScale = ContentScale.FillWidth,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .testTag("generated_image_preview")
+                        )
+                    }
                     FormattedNeonResponse(text = message.text, onCopied = onCopied)
                     if (onResearchWithAll != null) {
                         OutlinedButton(
@@ -939,6 +961,7 @@ fun NeonStreamingBubble(
 fun NeonConnectingCard(
     targetEngine: EngineUsed,
     pipelineStage: PipelineStage = PipelineStage.RESEARCHING,
+    statusMessage: String? = null,
     modifier: Modifier = Modifier
 ) {
     val transition = rememberInfiniteTransition(label = "connecting")
@@ -951,10 +974,13 @@ fun NeonConnectingCard(
         ),
         label = "connecting_alpha"
     )
-    val accent = when (pipelineStage) {
-        PipelineStage.RESEARCHING -> NeonCyan
-        PipelineStage.PARAPHRASING -> if (targetEngine.isBackup) NeonAmber else NeonMagenta
-        PipelineStage.ERROR_CHECKING -> NeonMint
+    val isImageGen = targetEngine == EngineUsed.NANO_BANANA_3 || targetEngine == EngineUsed.NANO_BANANA_2
+    val accent = when {
+        targetEngine == EngineUsed.NANO_BANANA_3 -> NeonAmber
+        targetEngine == EngineUsed.NANO_BANANA_2 -> NeonMint
+        pipelineStage == PipelineStage.RESEARCHING -> NeonCyan
+        pipelineStage == PipelineStage.PARAPHRASING -> if (targetEngine.isBackup) NeonAmber else NeonMagenta
+        else -> NeonMint
     }
 
     Surface(
@@ -967,70 +993,136 @@ fun NeonConnectingCard(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            val stageModelId = when (pipelineStage) {
-                PipelineStage.RESEARCHING -> RESEARCH_PRIMARY_MODEL_ID
-                PipelineStage.PARAPHRASING -> targetEngine.modelId
-                PipelineStage.ERROR_CHECKING -> ERROR_CHECK_PRIMARY_MODEL_ID
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                val stageUrl = modelLogoUrlFor(stageModelId)
-                ModelLogoAvatar(
-                    logoUrl = stageUrl,
-                    contentDescription = pipelineStage.label,
-                    accent = accent.copy(alpha = alpha),
-                    width = 34.dp,
-                    height = 24.dp,
-                    shape = RoundedCornerShape(8.dp),
-                    borderWidth = 1.dp,
-                    contentScale = ContentScale.Crop
-                )
-                Column {
-                    Text(
-                        text = pipelineStage.label + "…",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = StarlightWhite,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = pipelineStage.detail,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = accent
-                    )
+            if (isImageGen) {
+                var secondsRemaining by remember { mutableIntStateOf(45) }
+                LaunchedEffect(Unit) {
+                    val startedAt = System.currentTimeMillis()
+                    while (secondsRemaining > 0) {
+                        delay(1_000L)
+                        val elapsed = ((System.currentTimeMillis() - startedAt) / 1_000L).toInt()
+                        secondsRemaining = (45 - elapsed).coerceAtLeast(0)
+                    }
                 }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                PipelineStage.entries.forEach { stage ->
-                    val isDone = stage.stepNumber < pipelineStage.stepNumber
-                    val isCurrent = stage == pipelineStage
-                    val chipColor = when {
-                        isDone -> NeonMint
-                        isCurrent -> accent
-                        else -> MistSlate.copy(alpha = 0.4f)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    ModelLogoAvatar(
+                        logoUrl = modelLogoUrlFor(targetEngine),
+                        contentDescription = targetEngine.displayName,
+                        accent = accent.copy(alpha = alpha),
+                        width = 34.dp,
+                        height = 24.dp,
+                        shape = RoundedCornerShape(8.dp),
+                        borderWidth = 1.dp,
+                        contentScale = ContentScale.Crop
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (targetEngine == EngineUsed.NANO_BANANA_2) {
+                                "Nano Banana 2 Backup…"
+                            } else {
+                                "Nano Banana 3 Image…"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = StarlightWhite,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = statusMessage ?: "Fast 1K mode • 45s max deadline",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent
+                        )
                     }
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = chipColor.copy(alpha = if (isCurrent || isDone) 0.16f else 0.06f),
-                        border = BorderStroke(1.dp, chipColor.copy(alpha = 0.55f)),
-                        modifier = Modifier.weight(1f)
+                        color = accent.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.5f))
                     ) {
                         Text(
-                            text = when (stage) {
-                                PipelineStage.RESEARCHING -> "1 Research"
-                                PipelineStage.PARAPHRASING -> "2 Paraphrase"
-                                PipelineStage.ERROR_CHECKING -> "3 Check"
-                            },
+                            text = "${secondsRemaining}s left",
                             style = MaterialTheme.typography.labelSmall,
-                            color = chipColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            color = accent,
+                            modifier = Modifier
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .testTag("image_gen_countdown")
                         )
+                    }
+                }
+                LinearProgressIndicator(
+                    color = accent,
+                    trackColor = accent.copy(alpha = 0.16f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(50))
+                )
+            } else {
+                val stageModelId = when (pipelineStage) {
+                    PipelineStage.RESEARCHING -> RESEARCH_PRIMARY_MODEL_ID
+                    PipelineStage.PARAPHRASING -> targetEngine.modelId
+                    PipelineStage.ERROR_CHECKING -> ERROR_CHECK_PRIMARY_MODEL_ID
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    val stageUrl = modelLogoUrlFor(stageModelId)
+                    ModelLogoAvatar(
+                        logoUrl = stageUrl,
+                        contentDescription = pipelineStage.label,
+                        accent = accent.copy(alpha = alpha),
+                        width = 34.dp,
+                        height = 24.dp,
+                        shape = RoundedCornerShape(8.dp),
+                        borderWidth = 1.dp,
+                        contentScale = ContentScale.Crop
+                    )
+                    Column {
+                        Text(
+                            text = pipelineStage.label + "…",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = StarlightWhite,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = statusMessage ?: pipelineStage.detail,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PipelineStage.entries.forEach { stage ->
+                        val isDone = stage.stepNumber < pipelineStage.stepNumber
+                        val isCurrent = stage == pipelineStage
+                        val chipColor = when {
+                            isDone -> NeonMint
+                            isCurrent -> accent
+                            else -> MistSlate.copy(alpha = 0.4f)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = chipColor.copy(alpha = if (isCurrent || isDone) 0.16f else 0.06f),
+                            border = BorderStroke(1.dp, chipColor.copy(alpha = 0.55f)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = when (stage) {
+                                    PipelineStage.RESEARCHING -> "1 Research"
+                                    PipelineStage.PARAPHRASING -> "2 Paraphrase"
+                                    PipelineStage.ERROR_CHECKING -> "3 Check"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = chipColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
             }

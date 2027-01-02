@@ -185,6 +185,16 @@ enum class EngineUsed(val displayName: String, val modelId: String, val isBackup
         displayName = "Gemini 4 Hydrogen",
         modelId = "gemini-4-hydrogen",
         isBackup = true
+    ),
+    NANO_BANANA_3(
+        displayName = "Nano Banana 3",
+        modelId = "gemini-nano-banana-3",
+        isBackup = false
+    ),
+    NANO_BANANA_2(
+        displayName = "Nano Banana 2",
+        modelId = "gemini-nano-banana-2.1",
+        isBackup = true
     )
 }
 
@@ -293,7 +303,8 @@ sealed interface ChatStreamState {
     data object Idle : ChatStreamState
     data class Connecting(
         val targetEngine: EngineUsed,
-        val pipelineStage: PipelineStage = PipelineStage.RESEARCHING
+        val pipelineStage: PipelineStage = PipelineStage.RESEARCHING,
+        val statusMessage: String? = null
     ) : ChatStreamState
     data class Streaming(
         val partialText: String,

@@ -1461,14 +1461,16 @@ class NeonViewModel(
 
         val contextualPrompt = composePromptWithContext(effectivePrompt)
         val ctx = appContext
-        val initialEngine = if (activeRouting == RoutingMode.TURBO_BACKUP) {
-            EngineUsed.GEMINI_4_HYDROGEN
-        } else {
-            EngineUsed.GEMINI_4_NEON
+        val isImageRequest = pdfBytes == null && NeonAiEngine.isImageGenerationPrompt(effectivePrompt)
+        val initialEngine = when {
+            isImageRequest -> EngineUsed.NANO_BANANA_3
+            activeRouting == RoutingMode.TURBO_BACKUP -> EngineUsed.GEMINI_4_HYDROGEN
+            else -> EngineUsed.GEMINI_4_NEON
         }
 
-        // PDF binary payloads run directly in foreground streaming (never serialized into WorkManager/SharedPreferences).
-        if (ctx != null && _backgroundExecutionEnabled.value && pdfBytes == null) {
+        // PDF binary payloads and image-generation requests run directly in foreground
+        // (never serialized into the text-only WorkManager/SharedPreferences queue).
+        if (ctx != null && _backgroundExecutionEnabled.value && pdfBytes == null && !isImageRequest) {
             val taskId = NeonAiWorker.newTaskId()
             _chatStreamState.value = ChatStreamState.Connecting(initialEngine)
             viewModelScope.launch {
@@ -1502,13 +1504,85 @@ class NeonViewModel(
             return
         }
 
-        _chatStreamState.value = ChatStreamState.Connecting(initialEngine, PipelineStage.RESEARCHING)
-        val requestId = "chat_${UUID.randomUUID().toString().take(12)}"
+        _chatStreamState.value = if (isImageRequest) {
+            ChatStreamState.Connecting(
+                targetEngine = EngineUsed.NANO_BANANA_3,
+                pipelineStage = PipelineStage.PARAPHRASING,
+                statusMessage = "Generating image with Nano Banana 3 (fast mode • 45s max)…"
+            )
+        } else {
+            ChatStreamState.Connecting(initialEngine, PipelineStage.RESEARCHING)
+        }
+        val requestId = "${if (isImageRequest) "img" else "chat"}_${UUID.randomUUID().toString().take(12)}"
 
         viewModelScope.launch {
             var quotaReserved = false
             var completed = false
             try {
+                if (isImageRequest) {
+                    val denyMessage = authorizeSharedAiRequest("chat", requestId)
+                    if (denyMessage != null) {
+                        if (!isRetry) {
+                            _messages.value = _messages.value.filterNot { it.id == optimisticMsgId }
+                        }
+                        _chatStreamState.value = ChatStreamState.Error(message = denyMessage, canRetry = false)
+                        return@launch
+                    }
+                    quotaReserved = true
+
+                    val imgResult = engine.generateImageWithFallback(
+                        prompt = effectivePrompt,
+                        referenceImage = imageBitmap,
+                        onStatusChange = { engineUsed, isFallback, reason ->
+                            _chatStreamState.value = ChatStreamState.Connecting(
+                                targetEngine = engineUsed,
+                                pipelineStage = PipelineStage.PARAPHRASING,
+                                statusMessage = if (isFallback) {
+                                    "Switching to Nano Banana 2 backup${reason?.let { " ($it)" } ?: ""}…"
+                                } else {
+                                    "Generating image with Nano Banana 3 (fast mode • 45s max)…"
+                                }
+                            )
+                        }
+                    )
+                    completed = true
+                    val secondsLabel = String.format(Locale.US, "%.1f", imgResult.latencyMs / 1000.0)
+                    val caption = if (imgResult.fallbackTriggered) {
+                        "Generated with Nano Banana 2 backup in ${secondsLabel}s."
+                    } else {
+                        "Generated with Nano Banana 3 in ${secondsLabel}s."
+                    }
+                    appendConversationTurn(
+                        userText = effectivePrompt,
+                        modelText = caption,
+                        imageBitmap = imageBitmap
+                    )
+                    _messages.value = _messages.value + ChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        isUser = false,
+                        text = caption,
+                        imageBitmap = imgResult.value,
+                        engineUsed = imgResult.engineUsed,
+                        fallbackTriggered = imgResult.fallbackTriggered,
+                        fallbackReason = imgResult.fallbackReason,
+                        latencyMs = imgResult.latencyMs,
+                        timestampLabel = currentTimestamp()
+                    )
+                    _chatStreamState.value = ChatStreamState.Idle
+                    _lastFailedPrompt.value = null
+                    recordTelemetry(
+                        feature = "Image Generation (${imgResult.engineUsed.displayName})",
+                        engineUsed = imgResult.engineUsed,
+                        fallbackTriggered = imgResult.fallbackTriggered,
+                        detail = if (imgResult.fallbackTriggered && !imgResult.fallbackReason.isNullOrBlank()) {
+                            "Backup used: ${imgResult.fallbackReason}"
+                        } else {
+                            "Fast 1K image (MINIMAL thinking, 45s SLA)"
+                        },
+                        latencyMs = imgResult.latencyMs
+                    )
+                    return@launch
+                }
                 // Route text, image, and PDF chats (<=4 MB) through the authenticated backend proxy
                 // when ready so quota reservation, commit, and refund are strictly server-enforced.
                 val hasAttachment = imageBitmap != null || pdfBytes != null
@@ -1720,10 +1794,17 @@ class NeonViewModel(
                 )
             } catch (e: TimeoutCancellationException) {
                 if (quotaReserved && !completed) releaseSharedAiRequest(requestId)
-                Log.e(TAG, "Chat generation timed out after Gemini 4 Hydrogen backup attempt", e)
-                _chatStreamState.value = ChatStreamState.Error(
-                    "Both Gemini 4 Neon and Gemini 4 Hydrogen timed out. Check connection and retry."
-                )
+                if (isImageRequest) {
+                    Log.e(TAG, "Image generation timed out after 45s across Nano Banana 3 and Nano Banana 2", e)
+                    _chatStreamState.value = ChatStreamState.Error(
+                        "Image generation timed out after 45s on Nano Banana 3 and Nano Banana 2 backup. Try a simpler prompt and retry."
+                    )
+                } else {
+                    Log.e(TAG, "Chat generation timed out after Gemini 4 Hydrogen backup attempt", e)
+                    _chatStreamState.value = ChatStreamState.Error(
+                        "Both Gemini 4 Neon and Gemini 4 Hydrogen timed out. Check connection and retry."
+                    )
+                }
             } catch (e: CancellationException) {
                 if (quotaReserved && !completed) {
                     withContext(NonCancellable) { releaseSharedAiRequest(requestId) }

@@ -21,8 +21,12 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.ImageConfig
+import com.google.firebase.ai.type.ImagePart
+import com.google.firebase.ai.type.ImageSize
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ResponseModality
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
@@ -42,10 +46,15 @@ import java.io.IOException
 private const val TAG = "NeonAiEngine"
 internal const val PRIMARY_MODEL_NAME = "gemini-4-neon"
 internal const val FALLBACK_MODEL_NAME = "gemini-4-hydrogen"
+internal const val IMAGE_PRIMARY_MODEL_NAME = "gemini-nano-banana-3"
+internal const val IMAGE_FALLBACK_MODEL_NAME = "gemini-nano-banana-2.1"
 internal const val PRIMARY_TIMEOUT_MS = 18_000L
 private const val PRIMARY_RETRY_DELAY_MS = 1_000L
 private const val MAX_PRIMARY_RETRY_DELAY_MS = 2_000L
 internal const val FALLBACK_TIMEOUT_MS = 12_000L
+internal const val IMAGE_TOTAL_TIMEOUT_MS = 45_000L
+internal const val IMAGE_PRIMARY_TIMEOUT_MS = 28_000L
+internal const val IMAGE_FALLBACK_TIMEOUT_MS = 17_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -228,6 +237,30 @@ class NeonAiEngine(
     private val fallbackAgentIntentModel by lazy {
         createAgentIntentModel(modelName = FALLBACK_MODEL_NAME, level = ThinkingLevel.LOW)
     }
+
+    // Nano Banana models support ThinkingLevel MINIMAL, MEDIUM, HIGH (never LOW, which throws HTTP 400).
+    // MINIMAL + IMAGE-only modality + 1K size optimizes for fast generation inside the 45s budget.
+    private val primaryImageModel by lazy {
+        createFastImageModel(modelName = IMAGE_PRIMARY_MODEL_NAME)
+    }
+
+    private val fallbackImageModel by lazy {
+        createFastImageModel(modelName = IMAGE_FALLBACK_MODEL_NAME)
+    }
+
+    private fun createFastImageModel(modelName: String): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseModalities = listOf(ResponseModality.IMAGE)
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+                imageConfig = ImageConfig.builder()
+                    .setImageSize(ImageSize.SIZE_1K)
+                    .build()
+            }
+        )
 
     private fun createAgentIntentModel(
         modelName: String,
@@ -810,10 +843,137 @@ class NeonAiEngine(
         )
     }
 
+    internal suspend fun <T> executeImageGenerationWithFailover(
+        totalTimeoutMs: Long = IMAGE_TOTAL_TIMEOUT_MS,
+        primaryTimeoutMs: Long = IMAGE_PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = IMAGE_FALLBACK_TIMEOUT_MS,
+        onAttemptEngine: (EngineUsed, Boolean, String?) -> Unit = { _, _, _ -> },
+        runPrimary: suspend () -> T?,
+        runFallback: suspend () -> T?
+    ): EngineExecutionResult<T> {
+        val startMs = System.currentTimeMillis()
+        val deadlineMs = startMs + totalTimeoutMs
+        val effectivePrimaryMs = minOf(primaryTimeoutMs, totalTimeoutMs).coerceAtLeast(1L)
+
+        return withTimeout(totalTimeoutMs) {
+            var fallbackReason: String? = null
+            try {
+                onAttemptEngine(EngineUsed.NANO_BANANA_3, false, null)
+                val primaryResult = withTimeout(effectivePrimaryMs) { runPrimary() }
+                if (primaryResult != null) {
+                    return@withTimeout EngineExecutionResult(
+                        value = primaryResult,
+                        engineUsed = EngineUsed.NANO_BANANA_3,
+                        fallbackTriggered = false,
+                        fallbackReason = null,
+                        latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                    )
+                }
+                fallbackReason = "Nano Banana 3 returned no image"
+                logWarn("Nano Banana 3 returned no image; switching to Nano Banana 2 backup", null)
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                fallbackReason = "Nano Banana 3 timed out after ${effectivePrimaryMs / 1000}s"
+                logWarn("Nano Banana 3 timed out after ${effectivePrimaryMs}ms; switching to Nano Banana 2 backup", e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e)) {
+                    throw e
+                }
+                fallbackReason = describeFailoverReason(e).replace("Primary", "Nano Banana 3")
+                logWarn("Nano Banana 3 hit transient error ($fallbackReason); switching to Nano Banana 2 backup", e)
+            }
+
+            val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
+            val effectiveFallbackMs = remainingMs.coerceAtMost(totalTimeoutMs).coerceAtLeast(1L)
+            onAttemptEngine(EngineUsed.NANO_BANANA_2, true, fallbackReason)
+            val fallbackResult = withTimeout(effectiveFallbackMs) { runFallback() }
+                ?: throw IllegalStateException("Both Nano Banana 3 and Nano Banana 2 returned no image.")
+
+            EngineExecutionResult(
+                value = fallbackResult,
+                engineUsed = EngineUsed.NANO_BANANA_2,
+                fallbackTriggered = true,
+                fallbackReason = fallbackReason,
+                latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            )
+        }
+    }
+
+    suspend fun generateImageWithFallback(
+        prompt: String,
+        referenceImage: Bitmap? = null,
+        onStatusChange: (EngineUsed, Boolean, String?) -> Unit = { _, _, _ -> }
+    ): EngineExecutionResult<Bitmap> {
+        val fastPrompt = optimizeImagePromptForSpeed(prompt)
+        return executeImageGenerationWithFailover(
+            onAttemptEngine = onStatusChange,
+            runPrimary = { invokeImageModel(primaryImageModel, fastPrompt, referenceImage) },
+            runFallback = { invokeImageModel(fallbackImageModel, fastPrompt, referenceImage) }
+        )
+    }
+
+    private suspend fun invokeImageModel(
+        model: GenerativeModel,
+        fastPrompt: String,
+        referenceImage: Bitmap?
+    ): Bitmap? {
+        val response = if (referenceImage != null) {
+            model.generateContent(
+                content {
+                    image(referenceImage)
+                    text(fastPrompt)
+                }
+            )
+        } else {
+            model.generateContent(fastPrompt)
+        }
+        return response.candidates.firstOrNull()
+            ?.content?.parts?.filterIsInstance<ImagePart>()
+            ?.firstOrNull()
+            ?.image
+    }
+
     fun parseAgentIntentJson(rawJson: String): AgentIntentPlan =
         Companion.parseAgentIntentJson(rawJson)
 
     companion object {
+        private val IMAGE_SLASH_COMMAND_REGEX = Regex("^/(?:image|img)\\s+(.+)$", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val IMAGE_QUESTION_EXCLUDE_REGEX = Regex(
+            "^\\s*(?:how\\s+(?:do|can|to)|what\\s+(?:is|are)|why\\s+|explain|write\\s+(?:code|a\\s+function|kotlin|python|css|html|svg)|show\\s+me\\s+(?:code|how)|analyze|describe|summarize|read|extract|ocr)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val IMAGE_REQUEST_REGEX = Regex(
+            "(?:^|\\b)(?:(?:please\\s+)?(?:can|could|would)\\s+you\\s+)?(?:make|generate|create|draw|paint|sketch|render|design|produce)\\s+(?:me\\s+)?(?:an?\\s+|the\\s+)?(?:[a-z0-9-]+\\s+){0,2}(?:image|picture|photo|pic|illustration|artwork|art|portrait|wallpaper|logo|icon|poster|sticker|cartoon|avatar)\\b|^\\s*(?:imagine|draw|paint|sketch|illustrate)\\s+\\S+",
+            RegexOption.IGNORE_CASE
+        )
+        private val IMAGE_FILLER_PREFIX_REGEX = Regex(
+            "^\\s*(?:/(?:image|img)\\s+|(?:please\\s+)?(?:(?:can|could|would)\\s+you\\s+)?(?:make|generate|create|draw|paint|sketch|render|produce|imagine)\\s+(?:me\\s+)?(?:(?:an?|the)\\s+)?(?:image|picture|photo|pic|illustration|artwork|art)\\s+(?:of|showing|with|depicting|about)\\s+|(?:please\\s+)?(?:(?:can|could|would)\\s+you\\s+)?(?:draw|paint|sketch|illustrate)\\s+(?:me\\s+)?)",
+            RegexOption.IGNORE_CASE
+        )
+        private val MULTI_SPACE_REGEX = Regex("\\s+")
+        private const val MAX_FAST_IMAGE_PROMPT_CHARS = 400
+
+        fun isImageGenerationPrompt(rawPrompt: String): Boolean {
+            val trimmed = rawPrompt.trim()
+            if (trimmed.isEmpty()) return false
+            if (IMAGE_SLASH_COMMAND_REGEX.matches(trimmed)) return true
+            if (IMAGE_QUESTION_EXCLUDE_REGEX.containsMatchIn(trimmed)) return false
+            return IMAGE_REQUEST_REGEX.containsMatchIn(trimmed)
+        }
+
+        fun optimizeImagePromptForSpeed(rawPrompt: String): String {
+            val trimmed = rawPrompt.trim()
+            val stripped = IMAGE_FILLER_PREFIX_REGEX.replaceFirst(trimmed, "").trim()
+            val compact = MULTI_SPACE_REGEX.replace(stripped.ifEmpty { trimmed }, " ").trim()
+            return if (compact.length > MAX_FAST_IMAGE_PROMPT_CHARS) {
+                compact.take(MAX_FAST_IMAGE_PROMPT_CHARS).trimEnd()
+            } else {
+                compact
+            }
+        }
+
         fun extractJsonObjectString(raw: String): String {
             var trimmed = raw.trim()
             if (trimmed.isEmpty()) return "{}"

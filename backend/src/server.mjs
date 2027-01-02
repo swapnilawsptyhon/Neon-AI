@@ -8,6 +8,7 @@ import { createAgentIntentService, validateAgentIntentRequest } from './agentInt
 import { createAiCouncilService, validateAiCouncilRequest } from './aiCouncil.mjs';
 import { createAiChatProxyService, validateAiChatRequest } from './aiProxy.mjs';
 import { createAiHealthTracker, normalizeProviderId } from './aiRouter.mjs';
+import { createImageGenerationService, validateImageGenRequest } from './imageGen.mjs';
 import { createResearchEngine, validateResearchRequest } from './researchEngine.mjs';
 import { createPaymentService } from './paymentService.mjs';
 import { assertProductionConfig, loadConfig } from './config.mjs';
@@ -529,6 +530,11 @@ export function createRequestHandler({
         timeoutMs: activeConfig.upstreamTimeoutMs,
       }),
       aiChatProxy: aiChatProxyInstance,
+      imageGen: createImageGenerationService({
+        aiConfig: activeConfig.ai,
+        fetchImpl,
+        now,
+      }),
       research: createResearchEngine({
         searchConfig: activeConfig.search,
         aiRouter: aiChatProxyInstance,
@@ -2837,6 +2843,74 @@ export function createRequestHandler({
             }
             return sendJson(res, 429, {
               error: redactSecrets(err.message || 'Upstream AI rate limit reached. Try again shortly.'),
+              code: err.code || 'UPSTREAM_RATE_LIMIT',
+              quota: activeQuotaStore.getStatus(subject),
+            });
+          }
+          throw err;
+        }
+      }
+
+      // 6c-ii) Authenticated Nano Banana 3 -> Nano Banana 2 fast image generation (45s SLA)
+      if (req.method === 'POST' && pathname === '/v1/ai/image') {
+        if (!allowAiRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many AI requests. Please wait a minute.', code: 'RATE_LIMITED' });
+        }
+        if (!(await requireClientAuth(req, res, activeConfig))) return;
+        const body = parseJsonBody(await readBoundedBody(req, MAX_AI_CHAT_BODY_BYTES));
+        const { value, error } = validateImageGenRequest(body);
+        if (error) return sendJson(res, 400, { error });
+
+        if (!services.imageGen.isConfigured) {
+          return sendJson(res, 503, {
+            error: 'GEMINI_API_KEY is not configured on the backend server.',
+            code: 'NOT_CONFIGURED',
+          });
+        }
+
+        const subject = resolveQuotaSubject(req, clientIp, body, activeConfig);
+        if (!allowAccountAiRate(subject)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many AI requests for this account. Please wait a minute.', code: 'RATE_LIMITED' });
+        }
+        const requestId = resolveQuotaRequestId(req, body);
+        const quota = activeQuotaStore.consumeRequest({
+          rawSubject: subject,
+          requestId,
+          module: 'image',
+        });
+        if (!quota.allowed) {
+          if (quota.status?.resetAtIso) {
+            res.setHeader('Retry-After', String(Math.max(1, Math.ceil((Date.parse(quota.status.resetAtIso) - now()) / 1000))));
+          }
+          return sendJson(res, 429, {
+            error: quota.error,
+            code: quota.code,
+            ...quota.status,
+          });
+        }
+
+        try {
+          const result = await services.imageGen.generateImage(value);
+          if (quota.charged) {
+            activeQuotaStore.commitRequest({ rawSubject: subject, requestId });
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            ...result,
+            quota: activeQuotaStore.getStatus(subject),
+          });
+        } catch (err) {
+          if (quota.charged) {
+            activeQuotaStore.releaseRequest({ rawSubject: subject, requestId });
+          }
+          if (err?.statusCode === 429) {
+            if (err.retryAfterSeconds) {
+              res.setHeader('Retry-After', String(err.retryAfterSeconds));
+            }
+            return sendJson(res, 429, {
+              error: redactSecrets(err.message || 'Upstream image generation rate limit reached.'),
               code: err.code || 'UPSTREAM_RATE_LIMIT',
               quota: activeQuotaStore.getStatus(subject),
             });
